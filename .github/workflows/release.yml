@@ -100,13 +100,16 @@ permissions:
 
 jobs:
   release:
-    # Pinned to the min-supported macOS (bundle.macOS.minimumSystemVersion in
-    # tauri.conf.json), not macos-latest. Building on a newer macOS lets the
-    # compiled bundle — MLX's libmlx.dylib in particular — pick up libc++/SDK
-    # symbols absent on the floor OS, which dlopen-fails for those users. The
-    # "Verify build runner matches min-macOS floor" step below fails the build
-    # if this pin drifts from the declared floor.
-    runs-on: macos-14
+    # Builds on a macOS newer than the app's minimum
+    # (bundle.macOS.minimumSystemVersion in tauri.conf.json): GitHub no longer
+    # hosts an image for the minimum itself. A binary built for the build
+    # machine's macOS can fail to load on the minimum, so the product is
+    # checked instead of the machine: scripts/check_bundle_min_macos.py fails
+    # the build if any binary declares a minimum macOS above the configured
+    # one. It runs on the bundled Python (inside setup-bundled-python.sh,
+    # before anything is uploaded) and on the whole .app (the "Minimum macOS
+    # of every binary in the .app" step below).
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       # fetch-depth: 0 pulls the full git history + all tags. The "Set
@@ -125,21 +128,6 @@ jobs:
       # runner's python3 with no setup.
       - name: Trust-surface gates
         run: python3 scripts/trust_gates.py
-
-      # Keep the runner pin (runs-on above) honest against the single source
-      # of truth for the floor. If someone bumps minimumSystemVersion without
-      # bumping runs-on, fail here rather than ship a bundle built on the wrong
-      # macOS.
-      - name: Verify build runner matches min-macOS floor
-        run: |
-          set -euo pipefail
-          FLOOR=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['bundle']['macOS']['minimumSystemVersion'])")
-          RUNNER_VERSION=$(sw_vers -productVersion)
-          echo "floor=$FLOOR runner=$RUNNER_VERSION"
-          if [[ "${RUNNER_VERSION%%.*}" != "${FLOOR%%.*}" ]]; then
-            echo "::error::Build runner is macOS $RUNNER_VERSION but the declared floor is $FLOOR. Building on a newer macOS than the floor risks embedding libc++/SDK symbols absent on the min-supported OS. Set runs-on to macos-${FLOOR%%.*} (or update minimumSystemVersion to match the runner)."
-            exit 1
-          fi
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -274,6 +262,28 @@ jobs:
       # would `statSync` / `readFileSync` a missing .sig and crash. Our
       # post-staple step regenerates everything anyway and re-uploads to
       # GH via `gh release upload --clobber`.
+      # The build step below uploads to whatever release carries this tag,
+      # draft or not. A re-run for a tag whose release is already public would
+      # put new, unchecked files on it, so refuse: a published version is
+      # final, and a fix ships as a new version.
+      - name: Refuse a tag whose release is already published
+        if: github.event_name == 'push'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # List the releases and match the tag here. A failed lookup stops
+          # the job (set -e); it is never read as "no release yet".
+          FLAGS=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .draft")
+          for flag in $FLAGS; do
+            if [ "$flag" != "true" ]; then
+              echo "::error::A release for $GITHUB_REF_NAME is already published (draft=$flag). Cut a new version instead of re-running this one."
+              exit 1
+            fi
+          done
+          echo "release for $GITHUB_REF_NAME: ${FLAGS:-none yet} (true = draft)"
+
       - name: Build and release (sign only, skip notarize)
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5  # action-v0.6.2
         env:
@@ -302,7 +312,11 @@ jobs:
           tagName: ${{ github.event_name == 'push' && github.ref_name || '' }}
           releaseName: ${{ github.event_name == 'push' && format('BaseVault {0}', github.ref_name) || '' }}
           releaseBody: ""
-          releaseDraft: false
+          # A draft: these first uploads are not yet notarized and the checks
+          # on the .app have not run. The last step of the job publishes the
+          # release, after the final artifacts are on GitHub and on S3; a
+          # failure before that leaves a draft nobody can see.
+          releaseDraft: true
           prerelease: false
           updaterJsonKeepUniversal: true
           includeUpdaterJson: false
@@ -327,6 +341,12 @@ jobs:
           echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
           echo "APP_PARENT=$APP_PARENT" >> "$GITHUB_ENV"
           echo "APP_NAME=$APP_NAME" >> "$GITHUB_ENV"
+
+      # Every binary in the .app (the app's own binary and everything in the
+      # bundled Python) must declare a minimum macOS at or below the
+      # configured one. Runs before signing, notarization and the S3 publish.
+      - name: Minimum macOS of every binary in the .app
+        run: python3 scripts/check_bundle_min_macos.py "$APP_PATH"
 
       # Trust-surface bundle assert — closes #860 (1). The dev-only
       # eval tree under testing/ carries Fireworks
@@ -669,3 +689,12 @@ jobs:
             aws s3 cp /tmp/manifest.json s3://basevault-releases/latest.json
             aws s3 cp /tmp/manifest.json s3://basevault-releases/latest-rc.json
           fi
+
+      # Last, and only on a real tag push: make the draft release public. By
+      # now the .app passed its checks and the notarized artifacts are on
+      # GitHub and on S3.
+      - name: Publish the GitHub release
+        if: github.event_name == 'push'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

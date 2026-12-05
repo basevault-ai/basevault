@@ -370,6 +370,20 @@ def test_carryover_refs_reject_a_list_with_a_malformed_entry():
         assert chatbot.carryover_refs(history, "set:vault") == []
 
 
+def test_carryover_refs_a_hole_seeds_nothing_and_no_older_answer():
+    """The panel sends an empty entry where a bracket with no source took
+    a number. The newest cited answer then seeds nothing, and the walk
+    does not fall back to an older one."""
+    good = {"kind": "fact", "record_id": "f-b", "fingerprint": "fp-b"}
+    history = [
+        {"role": "assistant", "content": "older", "cited_refs": [good],
+         "cited_run": "set:vault"},
+        {"role": "assistant", "content": "newer", "cited_refs": [{}, good],
+         "cited_run": "set:vault"},
+    ]
+    assert chatbot.carryover_refs(history, "set:vault") == []
+
+
 def _real_store(path, rows):
     from engine.rag_vector_store import EMBEDDING_DIM, open_store
     with open_store(path) as store:
