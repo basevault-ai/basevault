@@ -1,7 +1,7 @@
 /**
  * Golden-equivalence parity tests for obsidianRenderer.js.
  *
- * The fixtures under `engine/tests/fixtures/obsidian_renderer/<size>/`
+ * The fixtures under `python/engine/tests/fixtures/obsidian_renderer/<size>/`
  * pin the byte-for-byte output of the legacy Python `vault_exporter.py`
  * exporter — they were generated once at the cutover with
  * `dump_obsidian_fixtures.py` running both the Python exporter and the
@@ -19,11 +19,11 @@ import { describe, test, expect } from "vitest";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 
-import { exportRun } from "./obsidianRenderer.js";
+import { exportRun, renderVaultFiles } from "./obsidianRenderer.js";
 
 const REPO_ROOT = join(__dirname, "..");
 const FIXTURE_DIR = join(
-  REPO_ROOT, "engine", "tests", "fixtures", "obsidian_renderer",
+  REPO_ROOT, "python", "engine", "tests", "fixtures", "obsidian_renderer",
 );
 
 const FIXTURES = ["small", "medium", "large"];
@@ -60,9 +60,10 @@ function loadFixtureInputs(fixtureName) {
       inputs[fileId] = readFileSync(p, "utf8");
     }
   }
-  // Mirror the prod regenVault wiring: runName == runId so wikilinks
-  // come out prefixed `<runId>/…`. The fixture's runId is fixed per
-  // size so the goldens that bake it in stay reproducible.
+  // Pin the renderer's prefixed-wikilink path against the
+  // vault_exporter.py goldens: a non-empty runName prefixes every link
+  // `<runName>/…`. The fixture's runName is fixed per size so the
+  // goldens that bake it in stay reproducible.
   const runName = `2026-05-02T12-10-32Z-${fixtureName}`;
   return {
     factsByTopic: facts,
@@ -315,5 +316,110 @@ describe("exportRun: insight numbering + clickable action refs", () => {
     expect(out).toMatch(/Insight \[\[[^\]]*4-insights#\^cross-domain-1\|1\]\]/);
     expect(out).toMatch(/insight \[\[[^\]]*4-insights#\^critical-1\|3\]\]/);
     expect(out).toContain("arr[2]");
+  });
+});
+
+describe("renderVaultFiles — whole-vault snapshot assembly", () => {
+  // A fact citing its input file (evidence offsets) so we can prove the
+  // fact→input link resolves at the leaf-prefixed path.
+  const factCitingInput = {
+    type: "event", summary: "S", occurred_at_text: "2026", entities: [],
+    evidence: [{ text: "t", file_path: "doc", file_offset: 3, file_length: 4 }],
+    topics: ["work"], tags: [], confidence: 0.9,
+  };
+  // A mock `invoke` serving per-source read_source_* payloads.
+  function mockInvoke(bySource) {
+    return async (cmd, { source } = {}) => {
+      const p = bySource[source] || {};
+      switch (cmd) {
+        case "read_source_facts_all": return p.facts || {};
+        case "read_source_entities": return p.entities || null;
+        case "read_source_patterns_all": return p.patterns || {};
+        case "read_source_insights": return p.insights || null;
+        case "read_source_actions": return p.actions || { actions: [] };
+        case "read_source_preprocessed_inputs": return p.inputs || {};
+        default: return undefined;
+      }
+    };
+  }
+
+  test("nests each per-file source under 0-inputs/<key>/ with resolving links", async () => {
+    const invoke = mockInvoke({
+      "set:vault": { facts: { work: [factCitingInput] }, inputs: { doc: "the text" } },
+      "file:file-a.txt": { facts: { work: [factCitingInput] }, inputs: { doc: "the text" } },
+    });
+    const leaf = "2026-05-02T12-10-32Z-vault";
+    const files = await renderVaultFiles({
+      invoke, runName: leaf, source: "set:vault",
+      perFileSources: [{ key: "file-a.txt" }],
+    });
+    const keys = Object.keys(files);
+    // Consolidated at the leaf root.
+    expect(keys).toContain("1-facts/work.md");
+    expect(keys).toContain("0-inputs/doc.md");
+    // Per-file breakdown nested under 0-inputs/<file-stripped key>/.
+    expect(keys).toContain("0-inputs/a.txt/1-facts/work.md");
+    expect(keys).toContain("0-inputs/a.txt/0-inputs/doc.md");
+    // Consolidated fact→input link is leaf-prefixed and resolves to the
+    // consolidated input doc.
+    expect(files["1-facts/work.md"]).toContain(`[[${leaf}/0-inputs/doc`);
+    // Per-file fact→input link is prefixed with the file's nested path.
+    expect(files["0-inputs/a.txt/1-facts/work.md"])
+      .toContain(`[[${leaf}/0-inputs/a.txt/0-inputs/doc`);
+  });
+
+  test("per-file dir is suffixed when it would collide with a raw markdown input", async () => {
+    // A markdown input: consolidated emits the raw doc as a FILE at
+    // `0-inputs/README.md`; the per-file subtree would be a DIR at the
+    // same path. The dir must be suffixed so file and dir don't clash.
+    const invoke = mockInvoke({
+      "set:vault": { facts: { work: [factCitingInput] }, inputs: { README: "# readme" } },
+      "file:file-README.md": { facts: { work: [factCitingInput] }, inputs: { README: "# readme" } },
+    });
+    const files = await renderVaultFiles({
+      invoke, runName: "L-vault", source: "set:vault",
+      perFileSources: [{ key: "file-README.md" }],
+    });
+    const keys = Object.keys(files);
+    // Raw doc stays a file at 0-inputs/README.md.
+    expect(keys).toContain("0-inputs/README.md");
+    // Per-file subtree moved under the suffixed dir — no file/dir clash.
+    expect(keys.some((k) => k.startsWith("0-inputs/README.md (records)/"))).toBe(true);
+    expect(keys.some((k) => k.startsWith("0-inputs/README.md/"))).toBe(false);
+  });
+
+  test("two same-basename inputs get distinct subtrees (no manifest overwrite)", async () => {
+    // Two vault files both named README.md from different folders — the
+    // vault dedups them on disk as `file-README.md` / `file-README.md (2)`.
+    // Their per-file subtrees must not collide (the second would overwrite
+    // the first in the manifest if both keyed off the display basename).
+    const a = { type: "note", summary: "A", occurred_at_text: "2026", entities: [],
+      evidence: [], topics: ["work"], tags: [], confidence: 0.9 };
+    const b = { ...a, summary: "B" };
+    const invoke = mockInvoke({
+      "set:vault": { facts: { work: [a, b] }, inputs: {} },
+      "file:file-README.md": { facts: { work: [a] }, inputs: {} },
+      "file:file-README.md (2)": { facts: { work: [b] }, inputs: {} },
+    });
+    const files = await renderVaultFiles({
+      invoke, runName: "L-vault", source: "set:vault",
+      perFileSources: [{ key: "file-README.md" }, { key: "file-README.md (2)" }],
+    });
+    // Distinct subtrees — one per member, neither clobbered.
+    expect(files["0-inputs/README.md/1-facts/work.md"]).toContain("A");
+    expect(files["0-inputs/README.md (2)/1-facts/work.md"]).toContain("B");
+    expect(files["0-inputs/README.md/1-facts/work.md"])
+      .not.toEqual(files["0-inputs/README.md (2)/1-facts/work.md"]);
+  });
+
+  test("no per-file sources (single-file vault) yields only the root tree", async () => {
+    const invoke = mockInvoke({
+      "file:file-a.txt": { facts: { work: [factCitingInput] }, inputs: { doc: "x" } },
+    });
+    const files = await renderVaultFiles({
+      invoke, runName: "L-vault", source: "file:file-a.txt", perFileSources: [],
+    });
+    expect(Object.keys(files).some((k) => k.startsWith("0-inputs/a.txt/"))).toBe(false);
+    expect(Object.keys(files)).toContain("1-facts/work.md");
   });
 });

@@ -19,19 +19,18 @@ import pytest
 from engine import runner
 
 
-@pytest.fixture(autouse=True)
-def _reset_run_state(tmp_path):
-    runner._run_state = None
-    runner._run_dir = tmp_path
-    yield
-    runner._run_state = None
-    runner._run_dir = None
+@pytest.fixture()
+def rs(tmp_path):
+    """A fresh per-run state (#1043 seam) pointed at tmp."""
+    state = runner.RunState()
+    state.run_dir = tmp_path
+    return state
 
 
-def _seed_run_state(extra: dict | None = None) -> dict:
-    """Populate `runner._run_state` with a representative shape so the
+def _seed_run_state(rs, extra: dict | None = None) -> dict:
+    """Populate `rs.run_state` with a representative shape so the
     helpers under test have something to project. Mirrors the structure
-    `_init_run_json` produces post-init."""
+    `init_run_json` produces post-init."""
     base = {
         # Static — should land in config.json.
         "run_id": "2026-05-07T12-00-00Z-abcd",
@@ -59,7 +58,7 @@ def _seed_run_state(extra: dict | None = None) -> dict:
     }
     if extra:
         base.update(extra)
-    runner._run_state = base
+    rs.run_state = base
     return base
 
 
@@ -67,10 +66,9 @@ class TestConfigJsonSchema:
     """The static field set is the on-disk contract. Adding a field is a
     schema bump for old readers; these tests pin the contract."""
 
-    def test_config_contains_only_whitelisted_static_fields(self, tmp_path):
-        runner._run_dir = tmp_path
-        _seed_run_state()
-        runner._write_run_config_once()
+    def test_config_contains_only_whitelisted_static_fields(self, tmp_path, rs):
+        _seed_run_state(rs)
+        rs.write_run_config_once()
         cfg = json.loads((tmp_path / "config.json").read_text())
         # Every key landed must be in the static set.
         for k in cfg.keys():
@@ -78,10 +76,9 @@ class TestConfigJsonSchema:
                 f"unexpected dynamic field {k!r} in config.json"
             )
 
-    def test_config_excludes_known_dynamic_fields(self, tmp_path):
-        runner._run_dir = tmp_path
-        _seed_run_state()
-        runner._write_run_config_once()
+    def test_config_excludes_known_dynamic_fields(self, tmp_path, rs):
+        _seed_run_state(rs)
+        rs.write_run_config_once()
         cfg = json.loads((tmp_path / "config.json").read_text())
         for k in ("status", "progress", "duration_ms", "error", "pid",
                   "warnings", "llm_cache", "resumed_at", "updated_at"):
@@ -89,9 +86,8 @@ class TestConfigJsonSchema:
                 f"dynamic field {k!r} leaked into config.json"
             )
 
-    def test_config_includes_full_run_config_snapshot(self, tmp_path):
-        runner._run_dir = tmp_path
-        _seed_run_state(extra={
+    def test_config_includes_full_run_config_snapshot(self, tmp_path, rs):
+        _seed_run_state(rs, extra={
             "run_config": {
                 "mode": "tee",
                 "primary_model": "kimi-k2-6",
@@ -105,7 +101,7 @@ class TestConfigJsonSchema:
                 "app_version": "0.1.0",
             },
         })
-        runner._write_run_config_once()
+        rs.write_run_config_once()
         cfg = json.loads((tmp_path / "config.json").read_text())
         assert cfg["run_config"]["primary_model"] == "kimi-k2-6"
         assert cfg["run_config"]["stage_models"] == {"extract": "kimi-k2-6"}
@@ -116,12 +112,11 @@ class TestConfigJsonAtomicity:
     """Atomic write: tmp+rename so a SIGKILL mid-write can't leave a
     half-serialized JSON on disk that breaks readers."""
 
-    def test_write_uses_tmp_then_rename(self, tmp_path, monkeypatch):
+    def test_write_uses_tmp_then_rename(self, tmp_path, monkeypatch, rs):
         # Monkeypatch tmp.replace to capture the staging path so we
         # can prove tmp+rename is the path taken.
         observed: dict = {}
-        runner._run_dir = tmp_path
-        _seed_run_state()
+        _seed_run_state(rs)
         orig_replace = Path.replace
 
         def spy_replace(self, target):
@@ -131,7 +126,7 @@ class TestConfigJsonAtomicity:
             return orig_replace(self, target)
 
         monkeypatch.setattr(Path, "replace", spy_replace)
-        runner._write_run_config_once()
+        rs.write_run_config_once()
         assert observed.get("tmp_existed") is True
         assert observed.get("target_name") == "config.json"
         # Tmp must not linger after the rename.
@@ -143,33 +138,31 @@ class TestConfigJsonIdempotent:
     """Write-once: a second call must be a no-op so resume cycles don't
     overwrite the original time-zero capture."""
 
-    def test_second_write_does_not_overwrite(self, tmp_path):
-        runner._run_dir = tmp_path
-        _seed_run_state()
-        runner._write_run_config_once()
+    def test_second_write_does_not_overwrite(self, tmp_path, rs):
+        _seed_run_state(rs)
+        rs.write_run_config_once()
         original_mtime = (tmp_path / "config.json").stat().st_mtime_ns
         original_text = (tmp_path / "config.json").read_text()
         # Mutate the in-memory state in a way a real second cycle would
         # (e.g. resumed_at, new pid). Then call write again — config.json
         # should be untouched.
-        runner._run_state["resumed_at"] = "2026-05-07T13:00:00Z"
-        runner._run_state["pid"] = 99999
+        rs.run_state["resumed_at"] = "2026-05-07T13:00:00Z"
+        rs.run_state["pid"] = 99999
         # Even if a future reviewer adds provider mid-run, idempotency
         # protects the original.
-        runner._run_state["model"] = "different-model-DO-NOT-PERSIST"
-        runner._write_run_config_once()
+        rs.run_state["model"] = "different-model-DO-NOT-PERSIST"
+        rs.write_run_config_once()
         assert (tmp_path / "config.json").read_text() == original_text
         assert (tmp_path / "config.json").stat().st_mtime_ns == original_mtime
 
-    def test_no_op_when_run_state_unset(self, tmp_path):
-        runner._run_dir = tmp_path
-        runner._run_state = None
-        runner._write_run_config_once()
+    def test_no_op_when_run_state_unset(self, tmp_path, rs):
+        rs.run_state = None
+        rs.write_run_config_once()
         assert not (tmp_path / "config.json").exists()
 
-    def test_no_op_when_run_dir_unset(self, tmp_path):
-        runner._run_dir = None
-        _seed_run_state()
-        runner._write_run_config_once()
+    def test_no_op_when_run_dir_unset(self, tmp_path, rs):
+        rs.run_dir = None
+        _seed_run_state(rs)
+        rs.write_run_config_once()
         # Nothing was written anywhere.
         assert not list(tmp_path.iterdir())

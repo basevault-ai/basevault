@@ -47,16 +47,17 @@ class LlmResponse:
     prompt_tokens: int
     completion_tokens: int
     reasoning_tokens: int
+    cached_prompt_tokens: int
     ttft: float | None
     duration: float | None
 
     @staticmethod
     def empty() -> LlmResponse:
-        return LlmResponse(None, None, None, 0, 0, 0, None, None)
+        return LlmResponse(None, None, None, 0, 0, 0, 0, None, None)
 
     @staticmethod
     def from_status(status: LlmStatus, duration: float) -> LlmResponse:
-        return LlmResponse(status, None, None, 0, 0, 0, None, duration)
+        return LlmResponse(status, None, None, 0, 0, 0, 0, None, duration)
 
 
 @dataclass
@@ -304,6 +305,10 @@ class Phase(ABC):
             call.context,
         )
 
+    @final
+    def priority(self) -> int:
+        return self.job.priority()
+
     @abstractmethod
     def name(self) -> PhaseName:
         pass
@@ -342,8 +347,13 @@ class Phase(ABC):
         pass
 
 
-# A job can be either a pipeline or a single chat turn.
 class Job(ABC):
+    """
+    Represents a set of work phases to be executed in sequence (e.g. a pipeline or a single chat turn).
+    All of a job's logic must be implemented in phases, and must be invoked via the final job.run method.
+    Phase logic cannot be run directly.
+    """
+
     def __init__(self):
         self.cancellation_manager = CancellationManager()
         self.id: PermaId = PermaId.new()
@@ -361,5 +371,14 @@ class Job(ABC):
         pass
 
     @abstractmethod
+    def priority(self) -> int:
+        """Relative priority of this job; lower is better."""
+        pass
+
+    @abstractmethod
     def generate_phases(self) -> list[Phase]:
+        pass
+
+    @abstractmethod
+    def phase_names(self) -> list[PhaseName]:
         pass

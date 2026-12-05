@@ -8,9 +8,9 @@ extraction phase imports ``content_extractor._build_prompt`` /
 retry / halve / cache PLUMBING, which the kernel owns
 (``BoundExecutionEnv.run`` + ``RetryPolicy`` + ``CachingHook``).
 
-The model + provider wiring lives in ``phases.model_specs`` (kernel
-``ModelSpec`` wrappers around the production ``llm.ModelSpec`` registry,
-plus the local ``ollama_provider`` / ``mlx_provider``). Tinfoil stays in
+The model + provider wiring lives in ``engine.models`` (THE model
+module: vocabulary + spec registry), with the local backends in
+``engine.ollama_provider`` / ``engine.mlx_provider``. Tinfoil stays in
 ``kernel/``; the eval-only non-attested provider stays under
 ``testing/``.
 """

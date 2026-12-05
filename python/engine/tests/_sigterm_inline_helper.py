@@ -30,9 +30,9 @@ from pathlib import Path
 
 
 def _main() -> None:
-
-    from engine import llm
-    from engine.runner import _write_llm_stats, _reset_llm_stats_dump_state
+    from engine import llm_log
+    from engine.models import Mode
+    from engine.run_stats import _write_llm_stats, _reset_llm_stats_dump_state
 
     out_dir = Path(os.environ["TEST_OUT_DIR"]).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -41,8 +41,8 @@ def _main() -> None:
         if p.exists():
             p.unlink()
 
-    llm.reset_stat_records()
-    llm.set_calls_jsonl_path(jsonl_path)
+    llm_log.reset_stat_records()
+    llm_log.set_calls_jsonl_path(jsonl_path)
     _reset_llm_stats_dump_state()
 
     _atexit_kwargs = dict(
@@ -55,7 +55,7 @@ def _main() -> None:
     # path that would otherwise block atexit past the SIGKILL grace.
     def _sigterm_flush_and_exit(_signum, _frame):
         try:
-            _write_llm_stats(out_dir, llm.Mode.TEE, **_atexit_kwargs)
+            _write_llm_stats(out_dir, Mode.TEE, **_atexit_kwargs)
         except BaseException:
             pass
         os._exit(0)
@@ -66,15 +66,15 @@ def _main() -> None:
     # graceful shutdown. The wrapper opens a begin_stat_record but
     # never finalizes (the call_id stays unmatched in the .jsonl).
     for i in range(3):
-        cid = llm.begin_stat_record(
+        cid = llm_log.begin_stat_record(
             "extract", f"cat-{i}", "gpt-oss-120b", attempt=1)
-        llm.finalize_stat_record(cid, success=True, duration_ms=10 + i)
+        llm_log.finalize_stat_record(cid, success=True, duration_ms=10 + i)
 
     def _slow_worker(slot: int):
         # Pretend to start an extract call — emit a begin event but
         # don't finalize. This becomes a cancelled record in the
         # rollup.
-        llm.begin_stat_record(
+        llm_log.begin_stat_record(
             "extract", f"inflight-{slot}", "gpt-oss-120b", attempt=1)
         # Block for 30 seconds — well past the 5s SIGTERM grace.
         # If the production handler weren't using inline-write +

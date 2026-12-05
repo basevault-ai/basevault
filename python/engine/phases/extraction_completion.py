@@ -17,6 +17,8 @@ from kernel.abstractions import Job, LlmCall, Phase, PhaseResult
 from kernel.enums import PhaseName
 from kernel.execution_env import BoundExecutionEnv
 
+from engine.phases.stage_run import fire_stage_done
+
 
 def _sort_key(it):
     ev = it.evidence[0] if it.evidence else None
@@ -71,4 +73,13 @@ class ExtractionCompletionPhase(Phase):
         facts_by_topic = {
             topic: sorted(items, key=_sort_key) for topic, items in by_topic.items()
         }
-        return PhaseResult({**self._state, "facts_by_topic": facts_by_topic})
+        # Phase logic lives IN the phase: canonical topic + item ordering
+        # (#339 phase-boundary normalization) so downstream grouping and
+        # prompt cache keys are identical on the segment path, the flat
+        # one-Job.run path, and resume. In-function import: extraction.py
+        # hosts the stage helpers this module's siblings also share.
+        from engine.phases.extraction import _normalize_facts_by_topic
+        facts_by_topic = _normalize_facts_by_topic(facts_by_topic)
+        out_state = {**self._state, "facts_by_topic": facts_by_topic}
+        fire_stage_done(self._state, PhaseName.EXTRACTION_COMPLETION, out_state)
+        return PhaseResult(out_state)

@@ -63,14 +63,11 @@ def _fake_complete(messages, **kwargs):
 # ── Test ──────────────────────────────────────────────────────────────────────
 
 def _redirect_roots(monkeypatch, tmp_path):
-    """Point runner's _LOGS_ROOT / _VAULT_ROOT at tmp and clear any
+    """Point the jobs root and runner's _VAULT_ROOT at tmp and clear any
     pre-existing run env vars so each test gets a fresh run."""
     from engine import runner
-    monkeypatch.setattr(runner, "_LOGS_ROOT", tmp_path / "logs")
+    monkeypatch.setenv("BASEVAULT_JOBS_ROOT", str(tmp_path / "jobs"))
     monkeypatch.setattr(runner, "_VAULT_ROOT", tmp_path / "vault")
-    # Legacy aliases some callers still touch.
-    monkeypatch.setattr(runner, "_RUN_ROOT", tmp_path / "logs")
-    monkeypatch.setattr(runner, "_OUTPUT_ROOT", tmp_path / "logs")
     for k in (
         "BASEVAULT_SESSION", "BASEVAULT_EVAL_ID",
         "BASEVAULT_RUN_NAME", "BASEVAULT_AGENT", "BASEVAULT_SWEEP_ID",
@@ -105,21 +102,23 @@ def test_budget_header_survives_str_extension_mode(tmp_path, monkeypatch):
     as a bare `str` and pins a str-tagged provider. The Mode-enum modes
     (local/tee) never hit this; the str-mode path died at the header.
 
-    Drives run() with a minimal str-keyed extension mode + bare-string
-    provider — the exact shape testing/eval/_eval_specs registers for its
+    Drives run() with a minimal str-keyed extension mode + non-production
+    provider — the shape testing/eval/_eval_specs registers for its
     non-attested cloud backend, reproduced inline so the lock doesn't
     depend on the eval tree. An empty fixture yields zero parents (no LLM
-    stage calls, no dispatcher needed), but the run still walks the full
+    stage calls, nothing dispatched), but the run still walks the full
     preflight + Budget-header block where the bug lived. Pre-fix:
     AttributeError; post-fix: clean."""
-    from engine.llm import ModelSpec, MODE_SPEC, register_mode
+    from engine.ollama_provider import OllamaProvider
+    from engine.models import (
+        _EXTENSION_MODE_SPECS,
+        PipelineModelSpec,
+        register_mode_spec,
+    )
 
     label = "test-ext-961"
-    register_mode(label, ModelSpec(
-        provider="ext-fake",          # bare str, not a Provider enum
-        model_id="ext/fake-model",
-        context_window=8_000,
-        require_streaming=False,
+    register_mode_spec(label, PipelineModelSpec(
+        OllamaProvider(), "ext/fake-model", 8_000, max_parallelism=1,
     ))
     try:
         _redirect_roots(monkeypatch, tmp_path)
@@ -132,7 +131,7 @@ def test_budget_header_survives_str_extension_mode(tmp_path, monkeypatch):
         from engine import runner
         runner.run([str(fixture)], label, subject="Alice")
     finally:
-        MODE_SPEC.pop(label, None)
+        _EXTENSION_MODE_SPECS.pop(label, None)
 
 
 
@@ -252,3 +251,192 @@ def _two_entity_fake_complete(messages, **kwargs):
 
 
 
+
+
+# ── Content e2e: the full seam path (regression: #1029 missing returns) ──────
+
+def test_pipeline_content_reaches_done_through_all_segments(tmp_path, monkeypatch):
+    """Drive runner.run() with CONTENT (not an empty fixture) through every
+    stage segment on a scripted kernel provider, and assert the run reaches
+    the terminal marker with real stage artifacts on disk.
+
+    Locks the seam contract the empty-input tests can't: each
+    run_*_stage/segment function must RETURN its stage output — a segment
+    that falls off its end hands None to the next stage and a live run
+    dies mid-pipeline while the empty-input paths stay green (exactly how
+    the missing-return bug shipped)."""
+    import json as _json
+    from kernel.abstractions import InferenceProvider, LlmResponse
+    from kernel.enums import PhaseName
+    from engine.models import (
+        _EXTENSION_MODE_SPECS,
+        PipelineModelSpec,
+        register_mode_spec,
+    )
+
+    envelope = _json.dumps({
+        "split_summaries": [{"id": "d", "summary": "gist"}],
+        "items": [{
+            "type": "fact",
+            "summary": "Alice signed the Acme contract",
+            "evidence": [{"text": "Alice signed the Acme contract.",
+                          "source_ref": "fixture"}],
+            "entities": [{"name": "Acme", "entity_type": "org",
+                          "role": "employer"}],
+            "topics": ["work"],
+            "affect": [],
+            "confidence": 0.9,
+        }],
+    })
+
+    class _Scripted(InferenceProvider):
+        def name(self):
+            return "scripted-e2e"
+
+        def run(self, call, execution_env) -> LlmResponse:
+            phase = execution_env.phase.name()
+            if phase == PhaseName.EMBEDDINGS:
+                n = len(call.batch_texts) if getattr(call, "batch_texts", None) else 1
+                return LlmResponse(None, [[1.0, 0.0, 0.0]] * n, None, 0, 0, 0, 0, 0.0, 0.0)
+            if phase == PhaseName.EXTRACTION_LLM:
+                return LlmResponse(None, envelope, None, 0, 0, 0, 0, 0.0, 0.0)
+            if phase == PhaseName.ENTITY_SUMMARIZE:
+                return LlmResponse(None, '{"entities": []}', None, 0, 0, 0, 0, 0.0, 0.0)
+            if phase == PhaseName.ENTITY_DEDUPE:
+                return LlmResponse(None, '{"merges": []}', None, 0, 0, 0, 0, 0.0, 0.0)
+            if phase == PhaseName.INSIGHTS:
+                return LlmResponse(None, '{"cross_domain": [], "critical": []}',
+                                   None, 0, 0, 0, 0, 0.0, 0.0)
+            if phase == PhaseName.ACTIONS:
+                return LlmResponse(None, '{"actions": []}', None, 0, 0, 0, 0, 0.0, 0.0)
+            return LlmResponse(None, "[]", None, 0, 0, 0, 0, 0.0, 0.0)
+
+        def attestations(self, models):
+            return []
+
+        def inject_errors(self, phase, errors):
+            pass
+
+    label = "test-e2e-content"
+    register_mode_spec(label, PipelineModelSpec(
+        _Scripted(), "scripted/e2e", 131_000, max_parallelism=2,
+    ))
+    try:
+        _redirect_roots(monkeypatch, tmp_path)
+        monkeypatch.setenv("BASEVAULT_RUN_NAME", "content-e2e")
+        monkeypatch.setenv("BASEVAULT_AGENT", "experiment")
+
+        fixture = tmp_path / "journal.txt"
+        fixture.write_text(
+            "Alice signed the Acme contract. " * 30, encoding="utf-8")
+
+        from engine import runner
+        runner.run([str(fixture)], label, subject="Alice")
+
+        run_dirs = list((tmp_path / "jobs" / "full-pipeline").iterdir())
+        assert len(run_dirs) == 1
+        rd = run_dirs[0]
+        # Terminal record: cycle_end is emitted at interpreter exit
+        # (atexit) so it can't be asserted in-process; the reliable
+        # in-process signals are (a) NO cycle_error event and (b) the
+        # run.log DONE banner the terminal path writes.
+        events = [
+            _json.loads(line).get("event")
+            for line in (rd / "llm-calls.jsonl").read_text(
+                encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert "cycle_error" not in events, events[-5:]
+        assert "── DONE:" in (rd / "run.log").read_text(encoding="utf-8")
+        # Every segment left its stage artifact.
+        assert (rd / "stages" / "03-extraction" / "phase_1_marker.json").exists()
+        assert (rd / "stages" / "03-extraction" / "facts" / "work.jsonl").exists()
+        assert (rd / "stages" / "04-entities" / "phase_1_marker.json").exists()
+        assert (rd / "stages" / "05-patterns" / "phase_1_marker.json").exists()
+        assert (rd / "stages" / "06-insights" / "phase_1_marker.json").exists()
+        assert (rd / "stages" / "07-actions" / "phase_1_marker.json").exists()
+        assert (rd / "stages" / "08-embeddings" / "phase_1_marker.json").exists()
+        assert (rd / "stages" / "08-embeddings" / "vectors.db").exists()
+    finally:
+        _EXTENSION_MODE_SPECS.pop(label, None)
+
+
+def test_extract_empty_aborts_remaining_phases(tmp_path, monkeypatch):
+    """The extract-empty early terminal, end-to-end through the one
+    Job.run: when the splitter yields no documents, the splitter
+    boundary hook aborts the job's remaining phases via the kernel
+    cancellation manager and the root closes out completed-empty —
+    the done-line with zero counts, run marked completed, NO downstream
+    stage artifacts, no cycle_error. This is the load-bearing terminal
+    the dissolution rides on the pre-existing aborted() guard."""
+    import json as _json
+    from kernel.abstractions import InferenceProvider, LlmResponse
+    from engine.models import (
+        _EXTENSION_MODE_SPECS,
+        PipelineModelSpec,
+        register_mode_spec,
+    )
+
+    class _NeverCalled(InferenceProvider):
+        def name(self):
+            return "scripted-empty"
+
+        def run(self, call, execution_env) -> LlmResponse:
+            raise AssertionError(
+                "no LLM call may fire after the extract-empty abort"
+            )
+
+        def attestations(self, models):
+            return []
+
+        def inject_errors(self, phase, errors):
+            pass
+
+    label = "test-extract-empty"
+    register_mode_spec(label, PipelineModelSpec(
+        _NeverCalled(), "scripted/empty", 131_000, max_parallelism=2,
+    ))
+    try:
+        _redirect_roots(monkeypatch, tmp_path)
+        monkeypatch.setenv("BASEVAULT_RUN_NAME", "extract-empty-e2e")
+        monkeypatch.setenv("BASEVAULT_AGENT", "experiment")
+        # Deterministic trigger: the splitter yields nothing (the
+        # abort path under test starts at its boundary hook).
+        import engine.phases.ingestion_splitter as _splitter_phase
+        monkeypatch.setattr(
+            _splitter_phase, "split_documents", lambda *a, **k: [])
+
+        fixture = tmp_path / "journal.txt"
+        fixture.write_text("Some content that splits to nothing.",
+                           encoding="utf-8")
+
+        import io
+        from contextlib import redirect_stdout
+        from engine import runner
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            runner.run([str(fixture)], label, subject="Alice")
+
+        # The completed-empty done-line printed with zero counts.
+        done_lines = [
+            _json.loads(line) for line in buf.getvalue().splitlines()
+            if line.strip().startswith("{") and '"stage": "done"' in line
+        ]
+        assert done_lines and done_lines[-1]["facts"] == 0, buf.getvalue()[-500:]
+
+        run_dirs = list((tmp_path / "jobs" / "full-pipeline").iterdir())
+        assert len(run_dirs) == 1
+        rd = run_dirs[0]
+        # No downstream stage artifacts — the phases after the splitter
+        # were aborted, not run.
+        assert not (rd / "stages" / "04-entities" / "phase_3_marker.json").exists()
+        assert not (rd / "stages" / "08-embeddings" / "vectors.db").exists()
+        events = [
+            _json.loads(line).get("event")
+            for line in (rd / "llm-calls.jsonl").read_text(
+                encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert "cycle_error" not in events, events[-5:]
+    finally:
+        _EXTENSION_MODE_SPECS.pop(label, None)

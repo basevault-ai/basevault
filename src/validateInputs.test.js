@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { validateInputs, MAX_FILE_SIZE } from "./validateInputs";
+import {
+  validateInputs, MAX_FILE_SIZE, MAX_FILE_SIZE_TEXT,
+  SUPPORTED_EXTS, ACCEPTED_FAMILIES, familyOfExt,
+} from "./validateInputs";
 
 // validateInputs is the single helper called by all three input
 // entry points (picker / folder / drop). The classifier order
@@ -99,6 +102,18 @@ describe("validateInputs — per-reason classification", () => {
   });
 });
 
+describe("validateInputs — stat says not a file", () => {
+  it("rejects a path stat found no regular file at, even with a whitelisted name", () => {
+    const { accepted, rejected } = validateInputs([
+      { path: "/u/notes.md", size: 0, exists: false },
+      { path: "/u/a.md", size: 100, exists: true },
+      { path: "/u/b.md", size: 100 },
+    ]);
+    expect(accepted).toEqual(["/u/a.md", "/u/b.md"]);
+    expect(rejected).toEqual([{ path: "/u/notes.md", reason: "not a readable file" }]);
+  });
+});
+
 describe("validateInputs — check ordering", () => {
   it("system file wins over the extension classifier", () => {
     // .DS_Store has no whitelisted extension, so without ordering it
@@ -169,5 +184,40 @@ describe("validateInputs — batch shapes", () => {
       "system file (.DS_Store)",
       "unsupported extension (.dmg)",
     ]);
+  });
+});
+
+// The empty state tells a cold-start user which formats work.
+// That copy is only trustworthy while it tracks the whitelist that would
+// actually accept or reject the drop — these pin the lockstep.
+describe("accepted-format vocabulary (empty-state copy)", () => {
+  it("every supported extension is covered by a displayed family", () => {
+    const uncovered = [...SUPPORTED_EXTS].filter((ext) => !familyOfExt(ext));
+    expect(uncovered).toEqual([]);
+  });
+
+  it("every displayed family is one a real extension maps to", () => {
+    // Guards the other direction: a family listed in the copy that no
+    // extension produces would promise a format that gets rejected.
+    const real = new Set([...SUPPORTED_EXTS].map(familyOfExt));
+    const phantom = ACCEPTED_FAMILIES.filter((f) => !real.has(f));
+    expect(phantom).toEqual([]);
+  });
+
+  it("lists every family exactly once", () => {
+    expect(new Set(ACCEPTED_FAMILIES).size).toBe(ACCEPTED_FAMILIES.length);
+    const real = new Set([...SUPPORTED_EXTS].map(familyOfExt));
+    expect(new Set(ACCEPTED_FAMILIES)).toEqual(real);
+  });
+
+  it("the size text is derived from the cap, not written twice", () => {
+    expect(MAX_FILE_SIZE_TEXT).toBe(
+      `${Math.round(MAX_FILE_SIZE / 1024 / 1024)} MB`,
+    );
+    // The rejection reason quotes the same derived text.
+    const { rejected } = validateInputs([
+      { path: "/u/huge.pdf", size: MAX_FILE_SIZE + 1 },
+    ]);
+    expect(rejected[0].reason).toContain(`> ${MAX_FILE_SIZE_TEXT} limit`);
   });
 });

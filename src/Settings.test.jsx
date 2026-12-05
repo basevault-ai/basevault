@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, cleanup, waitFor, within, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
-import { confirm as askConfirm } from "@tauri-apps/plugin-dialog";
+import { askConfirm } from "./confirmDialog";
 import Settings from "./Settings";
 
 afterEach(() => cleanup());
@@ -59,10 +59,10 @@ describe("Settings — load + render", () => {
     expect(screen.getByText("Your name")).toBeTruthy();
     expect(screen.getByText("Insight + action tone")).toBeTruthy();
     // Local + Private Cloud headers live under their own tabs.
-    expect(screen.queryByText("Local processing (Ollama)")).toBeNull();
+    expect(screen.queryByText("Local processing")).toBeNull();
     expect(screen.queryByText("Private Cloud mode (TEE)")).toBeNull();
     await switchToTab("Local");
-    expect(screen.getByText("Local processing (Ollama)")).toBeTruthy();
+    expect(screen.getByText("Local processing")).toBeTruthy();
     await switchToTab("Private Cloud");
     expect(screen.getByText("Private Cloud mode (TEE)")).toBeTruthy();
     // Obsidian integration was demoted out of Settings in #77 — the
@@ -224,7 +224,8 @@ describe("Settings — sentiment dropdown (PR #37)", () => {
         // every VISIBLE_STAGES row, including vision (added for #115's
         // Settings addendum) and entities_dedupe (PR #43).
         stage_models: {
-          vision:          { model: "kimi-k2-6", reasoning: false },
+          vision:          { model: "gemma4-31b", reasoning: false },
+          timeprop:        { model: "deepseek-v4-1-flash", reasoning: false },
           extract:         { model: "gpt-oss-120b", reasoning: false },
           entities:        { model: "gpt-oss-120b", reasoning: false },
           entities_dedupe: { model: "gpt-oss-120b", reasoning: false },
@@ -256,6 +257,97 @@ describe("Settings — sentiment dropdown (PR #37)", () => {
 
 });
 
+describe("Settings — Reload all files", () => {
+  it("saves a pending model change first, then reloads every file", async () => {
+    const events = [];
+    stubInvoke({
+      settings: { tinfoil_key_set: true },
+      config: { subject: "User", tee_provider: "tinfoil", tee_model: "gpt-oss-120b" },
+      override: (cmd) => {
+        if (cmd === "update_config") events.push("save");
+        return undefined;
+      },
+    });
+    const onReloadAll = vi.fn(() => events.push("reload"));
+    await renderAndHydrate({ tab: "tee", onReloadAll });
+    const reasoning = screen
+      .getAllByRole("checkbox")
+      .find((el) => el.parentElement?.textContent?.includes("reasoning"));
+    fireEvent.click(reasoning); // a model change, inside the auto-save wait
+    fireEvent.click(screen.getByRole("button", { name: "Reload all files" }));
+    await waitFor(() => expect(onReloadAll).toHaveBeenCalledTimes(1));
+    expect(events.indexOf("save")).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf("save")).toBeLessThan(events.indexOf("reload"));
+  });
+
+  it("is unavailable while a save is in flight, and reloads once it has landed", async () => {
+    let land;
+    stubInvoke({
+      settings: { tinfoil_key_set: true },
+      config: { subject: "User", tee_provider: "tinfoil", tee_model: "gpt-oss-120b" },
+      override: (cmd) => {
+        // The first save waits; later ones (this stub's get_config never
+        // reflects a save, so the change stays unsaved) land at once.
+        if (cmd === "update_config")
+          return land ? Promise.resolve({}) : new Promise((r) => (land = r));
+        return undefined;
+      },
+    });
+    const onReloadAll = vi.fn();
+    await renderAndHydrate({ tab: "tee", onReloadAll });
+    const reasoning = screen
+      .getAllByRole("checkbox")
+      .find((el) => el.parentElement?.textContent?.includes("reasoning"));
+    fireEvent.click(reasoning);
+    await waitFor(() => expect(land).toBeTypeOf("function"), { timeout: 2500 }); // auto-save started
+    const button = screen.getByRole("button", { name: "Reload all files" });
+    await waitFor(() => expect(button.disabled).toBe(true));
+    fireEvent.click(button);
+    expect(onReloadAll).not.toHaveBeenCalled();
+    land({});
+    await waitFor(() => expect(button.disabled).toBe(false));
+    fireEvent.click(button);
+    await waitFor(() => expect(onReloadAll).toHaveBeenCalledTimes(1));
+  });
+
+  it("is unavailable while a model change cannot be saved", async () => {
+    stubInvoke({
+      settings: { tinfoil_key_set: true },
+      config: { subject: "User", tee_provider: "tinfoil", tee_model: "gpt-oss-120b" },
+    });
+    const onReloadAll = vi.fn();
+    await renderAndHydrate({ onReloadAll });
+    fireEvent.change(screen.getByDisplayValue("User"), { target: { value: "" } }); // no name: nothing saves
+    await switchToTab("Private Cloud");
+    const reasoning = screen
+      .getAllByRole("checkbox")
+      .find((el) => el.parentElement?.textContent?.includes("reasoning"));
+    fireEvent.click(reasoning);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Reload all files" }).disabled).toBe(true));
+  });
+
+  it("does not reload when saving the model change fails", async () => {
+    stubInvoke({
+      settings: { tinfoil_key_set: true },
+      config: { subject: "User", tee_provider: "tinfoil", tee_model: "gpt-oss-120b" },
+      override: (cmd) => {
+        if (cmd === "update_config") return Promise.reject(new Error("disk full"));
+        return undefined;
+      },
+    });
+    const onReloadAll = vi.fn();
+    await renderAndHydrate({ tab: "tee", onReloadAll });
+    const reasoning = screen
+      .getAllByRole("checkbox")
+      .find((el) => el.parentElement?.textContent?.includes("reasoning"));
+    fireEvent.click(reasoning);
+    fireEvent.click(screen.getByRole("button", { name: "Reload all files" }));
+    await waitFor(() => expect(screen.getByText(/disk full/)).toBeTruthy());
+    expect(onReloadAll).not.toHaveBeenCalled();
+  });
+});
+
 describe("Settings — per-stage rows (PR #36)", () => {
   it("renders one per-stage row per VISIBLE_STAGES entry on tinfoil", async () => {
     stubInvoke({
@@ -271,12 +363,11 @@ describe("Settings — per-stage rows (PR #36)", () => {
     expect(screen.getByText("Actions")).toBeTruthy();
   });
 
-  it("exposes glm-5-2 as a selectable per-stage model option", async () => {
-    // glm-5-2 has a backend ModelSpec (llm.py) but was never wired into
-    // the JS selector. Confirm the component actually renders it as a
-    // dropdown <option> (not merely that the data structure lists it):
-    // the per-stage model selects each carry the glm-5.2 option, with
-    // the display name from MODEL_DISPLAY_NAMES.
+  it("exposes glm-5-3 as a selectable per-stage model option", async () => {
+    // Confirm the component actually renders it as a dropdown <option>
+    // (not merely that the data structure lists it): the per-stage model
+    // selects each carry the glm-5.3 option, with the display name from
+    // MODEL_DISPLAY_NAMES.
     stubInvoke({
       settings: { tinfoil_key_set: true },
       config: { subject: "User", tee_provider: "tinfoil", tee_model: "gpt-oss-120b" },
@@ -284,17 +375,14 @@ describe("Settings — per-stage rows (PR #36)", () => {
     await renderAndHydrate({ tab: "tee" });
     const glmOptions = screen
       .getAllByRole("option")
-      .filter((opt) => opt.value === "glm-5-2");
+      .filter((opt) => opt.value === "glm-5-3");
     expect(glmOptions.length).toBeGreaterThan(0);
-    expect(glmOptions[0].textContent).toContain("glm-5.2");
+    expect(glmOptions[0].textContent).toContain("glm-5.3");
   });
 
   it("forces reasoning OFF when switching to a model not in REASONING_TOGGLE_MODELS", async () => {
-    // Every model in the ship default map (gpt-oss-120b, gemma4-31b,
-    // kimi-k2-6) is in REASONING_TOGGLE_MODELS, so every per-stage
-    // row renders with the reasoning toggle live. With the dedicated
-    // vision model dropped, every selectable model now carries a
-    // verified reasoning control, so no row greys the toggle out.
+    // Every model in the ship default map is in REASONING_TOGGLE_MODELS,
+    // so every per-stage row renders with the reasoning toggle live.
     stubInvoke({
       settings: { tinfoil_key_set: true },
       config: { subject: "User", tee_provider: "tinfoil", tee_model: "gpt-oss-120b" },
@@ -305,11 +393,9 @@ describe("Settings — per-stage rows (PR #36)", () => {
       .filter((el) => el.parentElement?.textContent?.includes("reasoning"));
     // 7 visible stages: vision, extract, entities, entities_dedupe,
     // patterns, insights, actions. Plus 1 chat-section row (chatbot).
-    expect(reasoningCheckboxes.length).toBe(8);
+    expect(reasoningCheckboxes.length).toBe(9);
     const disabled = reasoningCheckboxes.filter((cb) => cb.disabled);
-    const enabled = reasoningCheckboxes.filter((cb) => !cb.disabled);
     expect(disabled.length).toBe(0);
-    expect(enabled.length).toBe(8);
   });
 
   it("hydrates per-stage rows from config.stage_models", async () => {
@@ -320,12 +406,12 @@ describe("Settings — per-stage rows (PR #36)", () => {
         tee_provider: "tinfoil",
         tee_model: "gpt-oss-120b",
         stage_models: {
-          extract: { model: "kimi-k2-6", reasoning: true },
+          extract: { model: "glm-5-3", reasoning: true },
           entities: { model: "gemma4-31b", reasoning: false },
           // Pinned so the row doesn't fall through to the ship default
           // (which has entities_dedupe reasoning ON) and inflate the
           // checked-count below.
-          entities_dedupe: { model: "kimi-k2-6", reasoning: false },
+          entities_dedupe: { model: "glm-5-3", reasoning: false },
           patterns: { model: "gemma4-31b", reasoning: false },
           insights: { model: "gemma4-31b", reasoning: true },
           actions: { model: "gpt-oss-120b", reasoning: false },
@@ -355,13 +441,13 @@ describe("Settings — per-stage rows (PR #36)", () => {
         // single model, chatbot reasoning ON. Only the chatbot toggle is
         // checked pre-reset (1).
         stage_models: {
-          vision:          { model: "kimi-k2-6", reasoning: false },
-          extract:         { model: "kimi-k2-6", reasoning: false },
-          entities:        { model: "kimi-k2-6", reasoning: false },
-          entities_dedupe: { model: "kimi-k2-6", reasoning: false },
-          patterns:        { model: "kimi-k2-6", reasoning: false },
-          insights:        { model: "kimi-k2-6", reasoning: false },
-          actions:         { model: "kimi-k2-6", reasoning: false },
+          vision:          { model: "gemma4-31b", reasoning: false },
+          extract:         { model: "glm-5-3", reasoning: false },
+          entities:        { model: "glm-5-3", reasoning: false },
+          entities_dedupe: { model: "glm-5-3", reasoning: false },
+          patterns:        { model: "glm-5-3", reasoning: false },
+          insights:        { model: "glm-5-3", reasoning: false },
+          actions:         { model: "glm-5-3", reasoning: false },
         },
         chatbot: { model: "gpt-oss-120b", reasoning: true },
       },
@@ -379,12 +465,11 @@ describe("Settings — per-stage rows (PR #36)", () => {
     vi.mocked(askConfirm).mockResolvedValue(true);
     await user.click(screen.getByTestId("reset-models-to-defaults"));
 
-    // Post-reset: the 4 reasoning-ON ship-default stages (extract,
-    // entities, entities_dedupe, patterns) are checked; chatbot snaps
-    // back to its reasoning-OFF ship default.
-    await waitFor(() => expect(checkedNow()).toBe(4));
+    // Post-reset: no ship-default stage runs reasoning ON; the chatbot
+    // snaps back to its reasoning-OFF ship default, so nothing is checked.
+    await waitFor(() => expect(checkedNow()).toBe(0));
     expect(screen.getByTestId("chatbot-reasoning-toggle").checked).toBe(false);
-    expect(screen.getByTestId("chatbot-model-select").value).toBe("glm-5-2");
+    expect(screen.getByTestId("chatbot-model-select").value).toBe("glm-5-3");
   });
 });
 
@@ -406,14 +491,14 @@ describe("Settings — chatbot row (issue #422)", () => {
     expect(toggle.checked).toBe(true);
   });
 
-  it("defaults to glm-5-2 reasoning-OFF when config has no chatbot field", async () => {
+  it("defaults to glm-5-3 reasoning-OFF when config has no chatbot field", async () => {
     stubInvoke({
       settings: { tinfoil_key_set: true },
       config: { subject: "User", tee_provider: "tinfoil", tee_model: "gpt-oss-120b" },
     });
     await renderAndHydrate({ tab: "tee" });
     const select = screen.getByTestId("chatbot-model-select");
-    expect(select.value).toBe("glm-5-2");
+    expect(select.value).toBe("glm-5-3");
     const toggle = screen.getByTestId("chatbot-reasoning-toggle");
     // Ship-default for the interactive chatbot is reasoning-OFF
     // (reasoning-on was too slow live); it stays an opt-in.
@@ -718,6 +803,8 @@ describe("Settings — LLM prompt cache section", () => {
     expect(message).toMatch(/2\.0 KB/);
     expect(opts.title).toMatch(/Wipe LLM prompt cache/);
     expect(opts.kind).toBe("warning");
+    // Tagged with the button that asked (the dev harness binds answers to it).
+    expect(opts.origin).toBe(btn.getAttribute("data-testid"));
   });
 
   it("on confirm, invokes wipe_llm_cache and resets the displayed stats to 0", async () => {
@@ -910,7 +997,7 @@ describe("Settings — Updates section (issue #50)", () => {
 // toggle defaults OFF and persists to
 // app_config.dev_full_prompt_logging.<stage>.<input|output>.
 describe("Settings — Development tab", () => {
-  it("renders the disclaimer banner + 14 toggles in canonical stage order", async () => {
+  it("renders the disclaimer banner + 16 toggles in canonical stage order", async () => {
     stubInvoke({
       settings: { tinfoil_key_set: true },
       config: { subject: "User", tee_provider: "tinfoil" },
@@ -920,21 +1007,21 @@ describe("Settings — Development tab", () => {
     expect(screen.getByText(/Development settings/i)).toBeTruthy();
     expect(screen.getByText(/These are not for typical use/i)).toBeTruthy();
     expect(screen.getByText(/100MB\+/)).toBeTruthy();
-    // 7 stages × 2 toggles = 14 checkboxes; order matches VISIBLE_STAGES
+    // 8 stages × 2 toggles = 16 checkboxes; order matches VISIBLE_STAGES
     // (vision first, actions last).
     const tbody = document.querySelector(".dev-full-prompt-table tbody");
     expect(tbody).toBeTruthy();
     const rows = tbody.querySelectorAll("tr");
-    expect(rows.length).toBe(7);
+    expect(rows.length).toBe(8);
     const stageNames = Array.from(rows).map((r) =>
       r.querySelector("td:first-child").textContent.trim()
     );
     expect(stageNames).toEqual([
-      "Vision", "Extract", "Entities", "Entities dedupe",
+      "Vision", "Time propagation", "Extract", "Entities", "Entities dedupe",
       "Patterns", "Insights", "Actions",
     ]);
     const checkboxes = tbody.querySelectorAll('input[type="checkbox"]');
-    expect(checkboxes.length).toBe(14);
+    expect(checkboxes.length).toBe(16);
     Array.from(checkboxes).forEach((cb) => expect(cb.checked).toBe(false));
   });
 
@@ -1156,7 +1243,7 @@ describe("Settings — Categories section (issue #166)", () => {
     });
     await renderAndHydrate();
     // Trigger reset via the button — askConfirm is mocked to true.
-    const { confirm } = await import("@tauri-apps/plugin-dialog");
+    const { askConfirm: confirm } = await import("./confirmDialog");
     vi.mocked(confirm).mockResolvedValue(true);
     await user.click(screen.getByTestId("category-reset"));
     await waitFor(

@@ -108,7 +108,7 @@ def build_dedupe_materialize_s1(entities_mod) -> str:
 
 
 def build_dedupe_merge(entities_mod) -> str:
-    from engine.llm import Mode
+    from engine.models import Mode
     # Two records that merge; their alias LISTS each carry half the
     # collision pairs so the union built inside _apply_merges_to_records
     # (a set) holds both surface forms and must sort them totally.
@@ -168,8 +168,8 @@ def build_context_block(entities_mod) -> str:
 def build_extract(_unused) -> list:
     """content_extractor per-doc prompt. Exercises the batched-entries
     branch and the `_topics_for_run()` join."""
-    from engine.content_extractor import _SYSTEM, _build_prompt
-    from engine.ingestor import Document, SourceType
+    from engine.phases.extraction import _SYSTEM, _build_prompt
+    from engine.schema import Document, SourceType
     doc = Document(
         id="fixture.md",
         source_path="fixture.md",
@@ -198,11 +198,9 @@ def build_patterns(_unused) -> list:
     """Per-topic patterns messages. `entities_context` is produced by
     the entities stage's own context block over collision-laden records
     so an entities-side leak would also surface through this builder."""
-    from engine import entities as entities_mod
-    from engine.patterns import _build_messages
-    from engine.content_extractor import (
-        ExtractedItem, EvidenceSpan, EntityRef, Entity,
-    )
+    from engine.phases import entities as entities_mod
+    from engine.phases.patterns import _build_messages
+    from engine.schema import ExtractedItem, EvidenceSpan, EntityRef, Entity
     ctx = build_context_block(entities_mod)
     facts = [
         ExtractedItem(
@@ -238,11 +236,11 @@ def build_patterns(_unused) -> list:
 def build_insights(_unused) -> list:
     """Insights single call. `patterns_by_topic` keys are inserted in
     scrambled order to prove the `sorted(keys)` render holds."""
-    from engine.insights import (
+    from engine.phases.insights import (
         _SYSTEM, _SUBJECT_DISCIPLINE, _EVENT_VS_INSIGHT,
         _SENTIMENT_FRAMING, _SENTIMENT_BIAS_CLAUSES, _build_prompt,
     )
-    from engine.patterns import Pattern
+    from engine.schema import Pattern
     patterns_by_topic = {
         "work": [Pattern(name="Diligent reporter",
                          description="Files reports on time.", domain="work",
@@ -277,12 +275,12 @@ def build_insights(_unused) -> list:
 def build_actions(_unused) -> list:
     """Actions single call. Multiple cross-domain + critical insights,
     each with multiple domains / proposed actions (all list-ordered)."""
-    from engine.actions import (
+    from engine.phases.actions import (
         _SYSTEM, _SUBJECT_DISCIPLINE, _EVENT_VS_HORIZON,
         _SENTIMENT_FRAMING, _SENTIMENT_BIAS_CLAUSES, _HARM_CLAUSE,
         _build_prompt,
     )
-    from engine.insights import Insight, InsightOutput
+    from engine.schema import Insight, InsightOutput
     insight_output = InsightOutput(
         cross_domain=[
             Insight(
@@ -350,7 +348,7 @@ _BUILDERS = {
 
 
 def main() -> None:
-    from engine import entities as entities_mod
+    from engine.phases import entities as entities_mod
 
     key = sys.argv[1]
     result = _BUILDERS[key](entities_mod)

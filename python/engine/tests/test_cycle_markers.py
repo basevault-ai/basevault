@@ -19,7 +19,7 @@ import re
 from pathlib import Path
 
 
-from engine import llm  # noqa: E402
+from engine import llm_log  # noqa: E402
 from engine import runner  # noqa: E402
 
 
@@ -76,9 +76,9 @@ class TestIsoZEmitFormat:
 class TestEmitCycleEvent:
     def test_emit_writes_cycle_start_with_v1_schema(self, tmp_path):
         path = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(path)
+        llm_log.set_calls_jsonl_path(path)
         try:
-            llm.emit_cycle_event("cycle_start", {
+            llm_log.emit_cycle_event("cycle_start", {
                 "ts": "2026-04-30T00:00:00Z",
                 "run_id": "test-run-1",
                 "is_resume": False,
@@ -92,13 +92,13 @@ class TestEmitCycleEvent:
             assert events[0]["cycle_seq"] == 1
             assert events[0]["schema"] == "llm-calls/v1"
         finally:
-            llm.set_calls_jsonl_path(None)
+            llm_log.set_calls_jsonl_path(None)
 
     def test_emit_cycle_end_carries_reason(self, tmp_path):
         path = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(path)
+        llm_log.set_calls_jsonl_path(path)
         try:
-            llm.emit_cycle_event("cycle_end", {
+            llm_log.emit_cycle_event("cycle_end", {
                 "ts": "2026-04-30T00:01:00Z",
                 "reason": "atexit",
             })
@@ -106,14 +106,14 @@ class TestEmitCycleEvent:
             assert events[-1]["event"] == "cycle_end"
             assert events[-1]["reason"] == "atexit"
         finally:
-            llm.set_calls_jsonl_path(None)
+            llm_log.set_calls_jsonl_path(None)
 
     def test_emit_rejects_unknown_event(self, tmp_path):
         path = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(path)
+        llm_log.set_calls_jsonl_path(path)
         try:
             try:
-                llm.emit_cycle_event("frobnicate", {})
+                llm_log.emit_cycle_event("frobnicate", {})
             except ValueError as e:
                 assert "frobnicate" in str(e)
             else:
@@ -121,63 +121,63 @@ class TestEmitCycleEvent:
                     "emit_cycle_event should reject unknown event names"
                 )
         finally:
-            llm.set_calls_jsonl_path(None)
+            llm_log.set_calls_jsonl_path(None)
 
     def test_emit_no_op_when_path_unset(self):
         # No jsonl path configured → no-op (mirrors _append_event_jsonl
         # behavior for tests / ad-hoc scripts).
-        llm.set_calls_jsonl_path(None)
+        llm_log.set_calls_jsonl_path(None)
         # Should not raise.
-        llm.emit_cycle_event("cycle_start", {"ts": "x", "run_id": "y"})
+        llm_log.emit_cycle_event("cycle_start", {"ts": "x", "run_id": "y"})
 
 
 class TestCountCycleStartsInJsonl:
     def test_zero_when_no_file(self, tmp_path):
         # Path set but file doesn't exist yet → returns 0.
-        llm.set_calls_jsonl_path(tmp_path / "missing.jsonl")
+        llm_log.set_calls_jsonl_path(tmp_path / "missing.jsonl")
         try:
-            assert llm.count_cycle_starts_in_jsonl() == 0
+            assert llm_log.count_cycle_starts_in_jsonl() == 0
         finally:
-            llm.set_calls_jsonl_path(None)
+            llm_log.set_calls_jsonl_path(None)
 
     def test_zero_when_path_unset(self):
-        llm.set_calls_jsonl_path(None)
-        assert llm.count_cycle_starts_in_jsonl() == 0
+        llm_log.set_calls_jsonl_path(None)
+        assert llm_log.count_cycle_starts_in_jsonl() == 0
 
     def test_counts_only_cycle_start_events(self, tmp_path):
         path = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(path)
+        llm_log.set_calls_jsonl_path(path)
         try:
             # Mix of every event type the jsonl carries — only
             # cycle_start events should count, not begin/end/counts/
             # cycle_end.
-            llm.emit_cycle_event("cycle_start", {"ts": "t1", "run_id": "r"})
-            llm._append_event_jsonl("begin", {"call_id": "0001"})
-            llm._append_event_jsonl("end", {"call_id": "0001"})
-            llm._append_event_jsonl("counts", {"call_id": "0001"})
-            llm.emit_cycle_event("cycle_end", {"ts": "t2", "reason": "atexit"})
-            llm.emit_cycle_event("cycle_start", {"ts": "t3", "run_id": "r"})
-            llm._append_event_jsonl("begin", {"call_id": "0002"})
-            llm.emit_cycle_event("cycle_end", {"ts": "t4", "reason": "atexit"})
-            assert llm.count_cycle_starts_in_jsonl() == 2
+            llm_log.emit_cycle_event("cycle_start", {"ts": "t1", "run_id": "r"})
+            llm_log._append_event_jsonl("begin", {"call_id": "0001"})
+            llm_log._append_event_jsonl("end", {"call_id": "0001"})
+            llm_log._append_event_jsonl("counts", {"call_id": "0001"})
+            llm_log.emit_cycle_event("cycle_end", {"ts": "t2", "reason": "atexit"})
+            llm_log.emit_cycle_event("cycle_start", {"ts": "t3", "run_id": "r"})
+            llm_log._append_event_jsonl("begin", {"call_id": "0002"})
+            llm_log.emit_cycle_event("cycle_end", {"ts": "t4", "reason": "atexit"})
+            assert llm_log.count_cycle_starts_in_jsonl() == 2
         finally:
-            llm.set_calls_jsonl_path(None)
+            llm_log.set_calls_jsonl_path(None)
 
     def test_skips_malformed_lines(self, tmp_path):
         # Real jsonl files in the wild can carry the occasional
         # truncated tail line (SIGKILL mid-write) — counter should
         # tolerate, not crash.
         path = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(path)
+        llm_log.set_calls_jsonl_path(path)
         try:
-            llm.emit_cycle_event("cycle_start", {"ts": "t1", "run_id": "r"})
+            llm_log.emit_cycle_event("cycle_start", {"ts": "t1", "run_id": "r"})
             # Append a half-written line by hand.
             with open(path, "a", encoding="utf-8") as f:
                 f.write('{"event": "cycle_start", "ts":\n')
-            llm.emit_cycle_event("cycle_start", {"ts": "t2", "run_id": "r"})
-            assert llm.count_cycle_starts_in_jsonl() == 2
+            llm_log.emit_cycle_event("cycle_start", {"ts": "t2", "run_id": "r"})
+            assert llm_log.count_cycle_starts_in_jsonl() == 2
         finally:
-            llm.set_calls_jsonl_path(None)
+            llm_log.set_calls_jsonl_path(None)
 
 
 class TestCycleSeqMatchesOnDiskCount:
@@ -188,20 +188,20 @@ class TestCycleSeqMatchesOnDiskCount:
 
     def test_two_cycle_sequence(self, tmp_path):
         path = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(path)
+        llm_log.set_calls_jsonl_path(path)
         try:
             # Cycle 1.
-            assert llm.count_cycle_starts_in_jsonl() == 0
-            llm.emit_cycle_event("cycle_start", {
+            assert llm_log.count_cycle_starts_in_jsonl() == 0
+            llm_log.emit_cycle_event("cycle_start", {
                 "ts": "t1", "run_id": "r", "is_resume": False, "cycle_seq": 1,
             })
-            llm.emit_cycle_event("cycle_end", {"ts": "t1e", "reason": "atexit"})
+            llm_log.emit_cycle_event("cycle_end", {"ts": "t1e", "reason": "atexit"})
             # Cycle 2 (resume). The next cycle_seq is 1-indexed so it
             # equals on-disk count + 1.
-            assert llm.count_cycle_starts_in_jsonl() == 1
-            llm.emit_cycle_event("cycle_start", {
+            assert llm_log.count_cycle_starts_in_jsonl() == 1
+            llm_log.emit_cycle_event("cycle_start", {
                 "ts": "t2", "run_id": "r", "is_resume": True,
-                "cycle_seq": llm.count_cycle_starts_in_jsonl() + 1,
+                "cycle_seq": llm_log.count_cycle_starts_in_jsonl() + 1,
             })
             events = _read_events(path)
             cycle_starts = [e for e in events if e["event"] == "cycle_start"]
@@ -211,7 +211,7 @@ class TestCycleSeqMatchesOnDiskCount:
             assert cycle_starts[1]["cycle_seq"] == 2
             assert cycle_starts[1]["is_resume"] is True
         finally:
-            llm.set_calls_jsonl_path(None)
+            llm_log.set_calls_jsonl_path(None)
 
 
 # ── Issue #353: every line carries an ISO-Z `ts` ─────────────────────────
@@ -228,38 +228,38 @@ class TestEveryLineHasIsoZTimestamp:
 
     def test_every_kind_gets_emit_time_ts(self, tmp_path):
         path = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(path)
+        llm_log.set_calls_jsonl_path(path)
         try:
             # The five event kinds that the Python emitter writes today
             # (begin / end / counts / stream_progress via
             # `_append_event_jsonl` directly, plus cycle markers via
             # `emit_cycle_event`). New kinds added later inherit the
             # stamp for free.
-            llm._append_event_jsonl("begin", {"call_id": "0001"})
-            llm._append_event_jsonl("end", {"call_id": "0001"})
-            llm._append_event_jsonl("counts", {"call_id": "0001"})
-            llm._append_event_jsonl("stream_progress", {"call_id": "0001"})
-            llm.emit_cycle_event("cycle_start", {"run_id": "r", "cycle_seq": 1})
-            llm.emit_cycle_event("cycle_end", {"reason": "atexit"})
-            llm.emit_cycle_event("progress_tick", {"stage": "preflight"})
+            llm_log._append_event_jsonl("begin", {"call_id": "0001"})
+            llm_log._append_event_jsonl("end", {"call_id": "0001"})
+            llm_log._append_event_jsonl("counts", {"call_id": "0001"})
+            llm_log._append_event_jsonl("stream_progress", {"call_id": "0001"})
+            llm_log.emit_cycle_event("cycle_start", {"run_id": "r", "cycle_seq": 1})
+            llm_log.emit_cycle_event("cycle_end", {"reason": "atexit"})
+            llm_log.emit_cycle_event("progress_tick", {"stage": "preflight"})
             for ev in _read_events(path):
                 assert "ts" in ev, f"missing ts on {ev['event']!r}: {ev}"
                 assert _ISO_Z_RE.match(ev["ts"]), (
                     f"ts on {ev['event']!r} not ISO-Z form: {ev['ts']!r}"
                 )
         finally:
-            llm.set_calls_jsonl_path(None)
+            llm_log.set_calls_jsonl_path(None)
 
     def test_caller_supplied_ts_wins(self, tmp_path):
         # Test fixtures pin literal `ts` values across emits to assert
         # ordering ("t1" before "t2"). The central stamp respects them
         # when present so those tests don't regress.
         path = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(path)
+        llm_log.set_calls_jsonl_path(path)
         try:
-            llm.emit_cycle_event("cycle_start", {"ts": "fixed-1", "run_id": "r"})
-            llm._append_event_jsonl("begin", {"ts": "fixed-2", "call_id": "0001"})
+            llm_log.emit_cycle_event("cycle_start", {"ts": "fixed-1", "run_id": "r"})
+            llm_log._append_event_jsonl("begin", {"ts": "fixed-2", "call_id": "0001"})
             events = _read_events(path)
             assert [e["ts"] for e in events] == ["fixed-1", "fixed-2"]
         finally:
-            llm.set_calls_jsonl_path(None)
+            llm_log.set_calls_jsonl_path(None)

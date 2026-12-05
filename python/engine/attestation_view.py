@@ -18,6 +18,7 @@ for every real inference call regardless of what this view reports.
 """
 from __future__ import annotations
 
+import copy
 import time
 from typing import Any
 
@@ -47,8 +48,8 @@ def build_attestation_env():
     so one SDK init attests them all in a single batch."""
     from kernel.execution_env import ExecutionEnv
 
-    from engine.llm import Mode
-    from engine.phases.model_specs import chat_spec_for_mode, spec_for_stage
+    from engine.models import Mode
+    from engine.models import chat_spec_for_mode, spec_for_stage
 
     env = ExecutionEnv()
     for phase in PhaseName:
@@ -268,3 +269,75 @@ def attest_tinfoil_pipeline() -> dict[str, Any]:
     except Exception as e:  # noqa: BLE001 — surface any failure as a result
         return _failure(f"attestation unavailable: {e}")
     return result_from_attestations(attestations)
+
+
+def _record_debug(result: dict[str, Any]) -> dict[str, Any]:
+    """The attestation result, trimmed for PERSISTENCE on the job record.
+
+    Drops the bulky raw-quote blobs (``raw_quote_hex`` — 2× the raw bytes —
+    and ``raw_quote_b64gz``) from every enclave. They are multi-KB each, and
+    the whole record is read + parsed by ``list_jobs`` on every poll while
+    attestation records accumulate unpruned, so persisting the quotes would
+    bloat that hot path by tens of MB. Everything the panel's main view needs
+    stays — measurement chain, fingerprints, failure_class, transient, the
+    error/traceback, enclave identity; only the raw-quote-hex deep-details
+    modal is empty for a *historical* record, an acceptable trade for a past
+    run. Deep-copied so the LIVE result returned to the caller keeps its
+    quotes (and so the top-level ``enclaves`` / ``constituents[].enclaves``
+    aliases — the same list object in the single-constituent case — become
+    independent, trimmed copies rather than one blob serialized twice)."""
+    trimmed = copy.deepcopy(result)
+
+    def _scrub(enc: Any) -> None:
+        if isinstance(enc, dict):
+            enc.pop("raw_quote_hex", None)
+            enc.pop("raw_quote_b64gz", None)
+
+    _scrub(trimmed.get("router"))
+    for enc in trimmed.get("enclaves") or []:
+        _scrub(enc)
+    for constituent in trimmed.get("constituents") or []:
+        for enc in (constituent.get("enclaves") or []):
+            _scrub(enc)
+    return trimmed
+
+
+def attest_and_record() -> dict[str, Any]:
+    """Run one attestation verification, stamp a per-job record (#1064) so the
+    run shows in the unified jobs list, and return the verify result verbatim.
+
+    The verification itself — ``attest_tinfoil_pipeline`` and everything it
+    calls (enclave-pin transport, fail-closed) — is byte-for-byte unchanged;
+    this only ADDS a representation record derived from the result. Each of the
+    three sanctioned trigger sites reaches this via ``verify_attestation``, so
+    every run records uniformly. Record-write failure is swallowed: it can
+    never alter the attestation outcome the UI acts on."""
+    result = attest_tinfoil_pipeline()
+    try:
+        from engine import job_records
+        from engine.jobs.attestation_job import AttestationJob
+
+        job = AttestationJob()
+        job_records.write_completed(
+            job.STORE_DIR,
+            job.JOB_TYPE,
+            job.name().value,
+            [p.value for p in job.phase_names()],
+            ok=bool(result.get("ok")),
+            mode="tee",
+            error=result.get("error"),
+            task_details=job.phase_details(),
+            # Persist the panel-shaped result (#1185) so opening the
+            # attestation job renders the same AttestationPanel the button
+            # does — measurement chain, transient/failure_class, error,
+            # enclave identity. Raw-quote blobs are stripped (see
+            # `_record_debug`) to keep the jobs-list hot path small. No API
+            # key and no vault content ride here; on a failed enclave the
+            # `error`/traceback may carry local file paths (same string
+            # `error` already persisted pre-#1185) — it is diagnostics, not
+            # user data, and never leaves the machine.
+            debug=_record_debug(result),
+        )
+    except Exception:  # noqa: BLE001 — recording is advisory, never fatal
+        pass
+    return result

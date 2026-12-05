@@ -41,11 +41,12 @@ from engine.chatbot_tools import (
     MAX_TOTAL_RESULTS,
     ToolCall,
     ToolCallError,
+    WEB_KIND,
 )
-from engine.phases.embeddings import embed_texts
-from engine.llm import Mode
+from engine.models import Mode
 from engine.rag_vector_store import COSINE_JUNK_DISTANCE, StoredRecord, VectorStore
 from engine.retrieval import RetrievedRecord
+from engine.web_search import WebSearchError, search as brave_search
 
 
 # Stage rank for the filter-only / salience ordering. Lower index =
@@ -59,6 +60,10 @@ _STAGE_RANK: dict[str, int] = {
     "fact": 4,
     "document": 5,
     "chunk": 6,
+    # Chat turns rank just below raw chunks in filter-only ordering:
+    # supplementary conversational recall, behind derived artifacts and
+    # source chunks. Distance still dominates for closest_match lookups.
+    "chat": 7,
 }
 
 
@@ -103,11 +108,24 @@ def _all_distances_tied(distances: list[float]) -> bool:
     return (max(distances) - min(distances)) <= _TIE_SPREAD_EPS
 
 
+def embed_texts(texts: list[str]) -> list[list[float]]:
+    """Fail-loud default for the turn's query-embed step. The real
+    embedder is the chat job's own EMBEDDINGS work, injected per turn by
+    the job's composition root (``jobs.chat_job_driver`` → ``TurnContext``)
+    and threaded here via ``dispatch(embed_texts=...)``. Tests stub this
+    module attribute."""
+    raise RuntimeError(
+        "query embed step not injected — the chat job's composition root "
+        "(jobs.chat_job_driver) injects TurnContext.embed_texts"
+    )
+
+
 def dispatch(
     call: ToolCall,
     *,
-    store: VectorStore,
+    store: VectorStore | None,
     mode: Mode = Mode.TEE,
+    embed_texts: Callable[[list[str]], list[list[float]]] | None = None,
     diag_sink: Callable[[dict], None] | None = None,
 ) -> list[RetrievedRecord]:
     """Run a validated tool call; return its results in display order.
@@ -115,13 +133,76 @@ def dispatch(
     ``search`` runs one filter-aware SELECT per lookup, unions the
     results by ``(kind, record_id)``, trims to ``MAX_TOTAL_RESULTS``,
     and returns them in the ordering rule described in the module
-    docstring. A tool with no branch here raises ``ToolCallError`` — a
-    registry/dispatch mismatch, surfaced loudly rather than silently
-    returning nothing.
+    docstring. ``web_search`` needs no store (``store=None`` is legal
+    for it alone) — it performs the tool's outbound Brave Search call and
+    returns the hits as ``web``-kind records in engine rank order,
+    failing soft to ``[]`` on any web failure. A tool with no branch
+    here raises ``ToolCallError`` — a registry/dispatch mismatch,
+    surfaced loudly rather than silently returning nothing.
+    ``embed_texts`` is the turn's injected query-embed step (falls back
+    to this module's fail-loud placeholder).
     """
+    if call.tool == "web_search":
+        return _dispatch_web_search(call, diag_sink=diag_sink)
     if call.tool == "search":
-        return _dispatch_search(call, store=store, mode=mode, diag_sink=diag_sink)
+        assert store is not None
+        return _dispatch_search(call, store=store, mode=mode,
+                                embed_texts=embed_texts, diag_sink=diag_sink)
     raise ToolCallError(f"no dispatch for tool {call.tool!r}")
+
+
+def _dispatch_web_search(
+    call: ToolCall,
+    *,
+    diag_sink: Callable[[dict], None] | None,
+) -> list[RetrievedRecord]:
+    """Run a ``web_search`` call; fail soft on any web failure.
+
+    Each hit becomes a ``WEB_KIND`` record keyed by its URL (the dedup
+    key across hops), with the title + snippet + URL as the display
+    body the CONTEXT block and resources preview render. Results keep
+    the engine's rank order via a synthetic ascending distance so they
+    never outrank each other arbitrarily. A ``WebSearchError`` (network
+    down, bot challenge) degrades to an empty result — the model sees
+    nothing new in CONTEXT and answers from the vault or says so; the
+    turn is never blocked. The diag carries content-free numerics plus
+    the failure class name so a degrade is attributable in the payload
+    dumps.
+    """
+    query: str = call.args["query"]
+    count: int = call.args["count"]
+    diag: dict = {
+        "web_query_char_len": len(query),
+        "web_count_requested": count,
+    }
+    try:
+        hits = brave_search(query, count=count)
+    except WebSearchError as exc:
+        # Record the coarse failure REASON (missing_key / request_failed),
+        # not the exception type name — both no-key and transport failures
+        # raise the same WebSearchError, so the type alone can't tell a
+        # degraded-tool (missing key) apart from a genuine web outage
+        # (#1185). Both still fail soft to 0 results.
+        diag["web_error"] = getattr(exc, "reason", "request_failed")
+        diag["web_results"] = 0
+        _fire(diag_sink, diag)
+        return []
+    diag["web_results"] = len(hits)
+    _fire(diag_sink, diag)
+    out: list[RetrievedRecord] = []
+    for rank, hit in enumerate(hits):
+        body = f"(web) {hit.title} — {hit.snippet} [{hit.url}]"
+        record = StoredRecord(
+            kind=WEB_KIND,
+            record_id=hit.url,
+            text=body,
+            display_text=body,
+            extra={"url": hit.url, "title": hit.title},
+        )
+        out.append(RetrievedRecord(
+            record=record, distance=float(rank), rerank_score=None,
+        ))
+    return out
 
 
 # A union entry keyed by ``(kind, record_id)``. Carries the record
@@ -148,8 +229,11 @@ def _dispatch_search(
     *,
     store: VectorStore,
     mode: Mode,
+    embed_texts: Callable[[list[str]], list[list[float]]] | None,
     diag_sink: Callable[[dict], None] | None,
 ) -> list[RetrievedRecord]:
+    if embed_texts is None:
+        embed_texts = globals()["embed_texts"]  # fail-loud default (tests stub it)
     lookups: tuple[Lookup, ...] = call.args.get("lookups") or ()
     diag: dict = {
         "lookups": len(lookups),
@@ -182,10 +266,11 @@ def _dispatch_search(
 
     # Embed every distinct ``query`` once. A lookup that reuses the same
     # query (legal: pair "show me X" + "show me X but only facts") gets
-    # the same vector without a second embed call. The embed runs on the
-    # kernel (``embed_texts``) — same nomic-embed-text model + per-mode
-    # provider (Tinfoil/Ollama) the pipeline embeddings stage uses, so
-    # retrieval shares the one inference path instead of a parallel one.
+    # the same vector without a second embed call. The embed is the chat
+    # job's OWN EMBEDDINGS step (injected by the job's composition root,
+    # running under the turn's env) — same nomic-embed-text model + per-
+    # mode provider the pipeline embeddings stage uses, so retrieval
+    # rides the one inference path instead of a parallel one.
     distinct_queries: list[str] = []
     seen_queries: set[str] = set()
     for lk in lookups:
@@ -194,7 +279,7 @@ def _dispatch_search(
             seen_queries.add(lk.query)
     query_vectors: dict[str, list[float]] = {}
     if distinct_queries:
-        vectors = embed_texts(distinct_queries, mode)
+        vectors = embed_texts(distinct_queries)
         for q, v in zip(distinct_queries, vectors):
             query_vectors[q] = v
     diag["distinct_queries"] = len(distinct_queries)

@@ -36,11 +36,9 @@ tauri-plugin-window-state = "2"
 log = "0.4"
 libc = "0.2"
 
-# Cocoa bindings, used only by the macOS-specific export folder picker
-# in `pick_export_dir`. tauri-plugin-dialog wraps `rfd`, which doesn't
-# expose `NSOpenPanel.setPrompt:` — so the Open/Save action button stays
-# at the system default ("Open"). To present an "Export" button we drive
-# NSOpenPanel directly via objc2.
+# Cocoa bindings for the native open panels (`open_panel.rs`): the Add
+# picker that takes files and folders together, and the export folder
+# picker's "Export" button. tauri-plugin-dialog (via `rfd`) can do neither.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
@@ -49,13 +47,41 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSResponder",
     "NSSavePanel",
     "NSWindow",
+    "NSWorkspace",
+    # Dev UI driver (src/ui_driver.rs, debug builds only) from here down.
+    "NSApplication",
+    "NSBitmapImageRep",
+    "NSEvent",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSMenu",
+    "NSScreen",
+    "NSView",
+    "objc2-core-graphics",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSArray",
     "NSProcessInfo",
     "NSString",
     "NSURL",
+    # Dev UI driver (debug builds only) from here down.
+    "NSData",
+    "NSDictionary",
+    "NSError",
+    "NSGeometry",
 ] }
+# The dev UI driver (src/ui_driver.rs) is compiled only in debug builds, but
+# Cargo can't make a dependency conditional on the build profile; these are
+# already in the tree via wry/tao, and release builds link none of their code.
+block2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventTypes"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKWebView", "WKContentWorld", "WKFrameInfo", "WKSnapshotConfiguration"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Drives real Tauri command dispatch in unit tests (the dev UI driver's
+# write guard is tested where it actually enforces: the invoke handler).
+tauri = { version = "2", features = ["test"] }
 

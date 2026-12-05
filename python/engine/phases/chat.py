@@ -1,7 +1,7 @@
 """Chat phase on the kernel (issue #912).
 
-Chat is a Job with a SINGLE LOOPING phase: the multi-hop ReAct loop
-(decide → tool-dispatch → loop → answer) lives in
+Chat is a SINGLE LOOPING phase (composed by ``jobs.chat_job.ChatJob``):
+the multi-hop ReAct loop (decide → tool-dispatch → loop → answer) lives in
 ``chatbot_turn.run(ctx)``. The kernel runs ``run_main`` once; the looping
 is the phase's own concern — it drives ``chatbot_turn.run`` directly.
 
@@ -25,11 +25,12 @@ from dataclasses import dataclass, replace
 from typing import override
 
 from kernel.abstractions import Job, LlmCall, Phase, PhaseResult
-from kernel.enums import JobName, LlmStatus, PhaseName
-from kernel.execution_env import BoundExecutionEnv, ExecutionEnv
+from kernel.enums import LlmStatus, PhaseName
+from kernel.execution_env import BoundExecutionEnv
 
 from engine import chatbot_turn
-from engine.llm import dynamic_max_tokens, estimate_prompt_tokens
+from engine.budgets import dynamic_max_tokens
+from engine.tokens import estimate_prompt_tokens
 
 
 @dataclass
@@ -121,38 +122,3 @@ class ChatPhase(Phase):
         return PhaseResult({"result": result})
 
 
-class ChatJob(Job):
-    def __init__(self, ctx, mode):
-        super().__init__()
-        self._ctx = ctx
-        self._mode = mode
-
-    @override
-    def name(self) -> JobName:
-        return JobName.FULL_PIPELINE
-
-    @override
-    def generate_phases(self) -> list[Phase]:
-        return [ChatPhase(self)]
-
-    def initial_input(self) -> PhaseResult:
-        return PhaseResult({"ctx": self._ctx, "mode": self._mode})
-
-
-def run_chat_turn(ctx, mode, execution_env: ExecutionEnv | None = None):
-    """Run one chat turn on the kernel; returns the ``TurnResult``. ``ctx``
-    is a ``chatbot_turn.TurnContext`` (its ``tracked_complete`` is replaced
-    with the kernel-backed one)."""
-    from engine.phases.model_specs import chat_spec_for_mode
-
-    job = ChatJob(ctx, mode)
-    if execution_env is None:
-        # Chat's model is the chatbot-config model (glm-5-2 default), NOT the
-        # gpt-oss stage anchor — same resolution build_stage_env(CHAT) uses.
-        spec = chat_spec_for_mode(mode)
-        env = ExecutionEnv()
-        env.register_spec(PhaseName.CHAT, spec, spec, False)
-    else:
-        env = execution_env
-    result = job.run(job.initial_input(), env)
-    return result.data["result"]

@@ -4,15 +4,15 @@ within ±50% of the actual remaining time.
 
 Usage:
     python -m scripts.replay_progress \
-        ~/.basevault/logs-dev/<run-id>/llm-calls.jsonl
+        ~/.basevault/jobs/<type>/<run-id>/llm-calls.jsonl
         [--target-jsonl <other_run>]
         [--csv <out.csv>]
 
 The replay isolates THIS run from itself when computing the historical
 baseline: history is loaded from every other llm-calls.jsonl in the
-default logs root (`~/.basevault/logs-dev/` when `BASEVAULT_AGENT` is
-unset; overridable via `--logs-root`), and the target jsonl is excluded
-so we don't "cheat" by feeding the run's own data into its own coefficient.
+default jobs root (`~/.basevault/jobs/`; overridable via `--jobs-root`),
+and the target jsonl is excluded so we don't "cheat" by feeding the
+run's own data into its own coefficient.
 
 Outputs:
   - per-call CSV (call_idx, stage, completed, total, eta_seconds,
@@ -150,7 +150,7 @@ def _per_stage_estimates_from_events(
 
 def replay(
     target_jsonl: Path,
-    logs_root: Path | None = None,
+    root: Path | None = None,
     csv_out: Path | None = None,
 ) -> dict:
     """Replay all successful end events through a fresh ProgressTracker.
@@ -163,7 +163,7 @@ def replay(
 
     # Historical durations: every OTHER llm-calls.jsonl in the root.
     hist = load_historical_durations(
-        logs_root=logs_root,
+        root=root,
         skip_path=target_jsonl,
     )
 
@@ -342,14 +342,14 @@ def replay(
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("target_jsonl", type=Path)
-    ap.add_argument("--logs-root", type=Path, default=None,
-                    help="Override ~/.basevault/logs (test fixtures).")
+    ap.add_argument("--jobs-root", type=Path, default=None,
+                    help="Override ~/.basevault/jobs (test fixtures).")
     ap.add_argument("--csv", type=Path, default=None,
                     help="Per-call replay CSV output path.")
     args = ap.parse_args()
     summary = replay(
         args.target_jsonl,
-        logs_root=args.logs_root,
+        root=args.jobs_root,
         csv_out=args.csv,
     )
     print(json.dumps(summary, indent=2, default=str))

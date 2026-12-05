@@ -139,7 +139,7 @@ def is_dev() -> bool:
     """True when ``IS_DEV=1`` is set in the user's dotenv (or in the
     process env). This is the convention developers use to mark a
     workstation that runs `tauri dev` / direct-from-source — the
-    scheduler reads it to switch the throttler interval from 20s to
+    scheduler reads it to switch the throttler interval from 10s to
     1s and double the pool. Falsey on production / app-bundle runs
     that never see the dev `.env`.
     """

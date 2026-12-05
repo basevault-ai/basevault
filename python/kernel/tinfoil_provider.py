@@ -7,12 +7,16 @@ import gzip
 import json
 import logging
 import os
+import secrets
 import threading
 import time
 import traceback
 import urllib.request
 from typing import override
 
+from concurrent.futures import ThreadPoolExecutor
+
+from openai import Stream
 from tinfoil import TinfoilAI
 
 from kernel.abstractions import (
@@ -85,9 +89,10 @@ class TinfoilProvider(InferenceProvider):
         prompt_tokens: int = 0
         completion_tokens: int = 0
         reasoning_tokens: int = 0
+        cached_prompt_tokens: int = 0
         ttft: float | None = None
         t0: float = time.monotonic()
-        stream = None
+        stream: Stream | None = None
 
         try:
             if model == "nomic-embed-text":
@@ -100,6 +105,7 @@ class TinfoilProvider(InferenceProvider):
                 response = client.embeddings.create(
                     input=input,
                     model=model,
+                    timeout=30,
                 )
                 if response.data:
                     payload = [x.embedding for x in response.data]
@@ -111,8 +117,8 @@ class TinfoilProvider(InferenceProvider):
                     kwargs["max_completion_tokens"] = call.max_tokens
 
                 # See documentation  at:
-                # https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
-                stream = client.chat.completions.create(
+                # https://developers.openai.com/api/reference/python/resources/chat/subresources/completions/methods/create
+                stream: Stream = client.chat.completions.create(
                     messages=call.messages,
                     model=model,
                     stream=True,
@@ -123,6 +129,10 @@ class TinfoilProvider(InferenceProvider):
                 )
                 execution_env.cancellation_manager.register_http_stream(call, stream)
                 for chunk in stream:
+                    if execution_env.cancellation_manager.is_skipped(call):
+                        break
+                    if execution_env.cancellation_manager.aborted():
+                        break
                     if chunk.choices:
                         choice = chunk.choices[0]
                         if choice.delta.content:
@@ -144,6 +154,9 @@ class TinfoilProvider(InferenceProvider):
                         )
                         if details:
                             reasoning_tokens = getattr(details, "reasoning_tokens", 0)
+                        details = getattr(chunk.usage, "prompt_tokens_details", None)
+                        if details:
+                            cached_prompt_tokens = getattr(details, "cached_tokens", 0)
                 payload = "".join(pieces)
         except Exception as e:
             exception = e
@@ -162,6 +175,7 @@ class TinfoilProvider(InferenceProvider):
             prompt_tokens,
             completion_tokens,
             reasoning_tokens,
+            cached_prompt_tokens,
             ttft,
             duration,
         )
@@ -196,7 +210,7 @@ class TinfoilProvider(InferenceProvider):
                 router_version,
                 timestamp,
                 "",
-                "",
+                b"",
                 None,
                 [],
                 None,
@@ -217,19 +231,21 @@ class TinfoilProvider(InferenceProvider):
                         version,
                         timestamp,
                         "",
-                        "",
+                        b"",
                         None,
                         [],
                         None,
                     )
                 )
 
-        # Fetch attestation payloads in sequence. This is acceptable since the call is performed infrequently and asynchronously.
-        for attestation in attestations:
+        def fetch_attestation_payload(attestation: Attestation):
             try:
                 tinfoil_payload: dict = {}
+
+                # Enclave requires 32 byte nonce.
+                nonce = secrets.token_bytes(32)
                 with urllib.request.urlopen(
-                    f"https://{attestation.enclave}/.well-known/tinfoil-attestation",
+                    f"https://{attestation.enclave}/.well-known/tinfoil-attestation?nonce={nonce.hex()}",
                     timeout=30,
                 ) as response:
                     tinfoil_payload = json.loads(response.read().decode("utf-8"))
@@ -285,4 +301,9 @@ class TinfoilProvider(InferenceProvider):
                 print(
                     f"Failed to load attestation for {attestation.model}: {attestation.error}"
                 )
+
+        # Fetch attestation payloads in small batches. This is acceptable since the call is performed infrequently and asynchronously.
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            executor.map(fetch_attestation_payload, attestations)
+
         return attestations

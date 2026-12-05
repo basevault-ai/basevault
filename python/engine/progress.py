@@ -41,10 +41,11 @@ working" — preferable to "going backward".
 from __future__ import annotations
 
 import json
-import os
 import statistics
 import threading
 import time
+
+from engine.common.store_roots import jobs_root as _jobs_root
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,9 +53,12 @@ from typing import Iterable
 
 # Stages that issue LLM calls. Keep in sync with runner.py's `_stage`
 # assignments. Order is the wall-clock order the runner traverses on a
-# fresh run; resumed runs may skip earlier entries.
+# fresh run; resumed runs may skip earlier entries. The run config's
+# per-stage model map reads this too, which is why entities_dedupe (its
+# own model) is listed though the tracker counts its calls as entities.
 PIPELINE_STAGES: tuple[str, ...] = (
     "vision",
+    "timeprop",
     "extract",
     "entities",
     "entities_dedupe",
@@ -63,6 +67,43 @@ PIPELINE_STAGES: tuple[str, ...] = (
     "actions",
     "embeddings",
 )
+
+# Call-log stage labels that credit a differently named tracker stage.
+# Vision calls run in the INGESTION_VISION phase, so the call log (and
+# the kernel progress hook) label them "ingestion"; the tracker
+# registers that work as "vision".
+TRACKER_STAGE_ALIAS: dict[str, str] = {"ingestion": "vision"}
+
+
+# The tracker stages each phase issues its LLM calls into. A phase absent
+# here makes no LLM call (normalization, splitter, extraction completion,
+# entity grouping). Entity dedupe's calls are logged, credited and
+# resumed under `entities`, so its work is part of that row.
+PHASE_TRACKER_STAGES: dict[str, tuple[str, ...]] = {
+    "INGESTION_VISION": ("vision",),
+    "TIMEPROP": ("timeprop",),
+    "EXTRACTION_LLM": ("extract",),
+    "ENTITY_SUMMARIZE": ("entities",),
+    "ENTITY_DEDUPE": ("entities",),
+    "PATTERNS": ("patterns",),
+    "INSIGHTS": ("insights",),
+    "ACTIONS": ("actions",),
+    "EMBEDDINGS": ("embeddings",),
+}
+
+
+def tracker_stages_for(phase_names: Iterable) -> frozenset[str]:
+    """The tracker stages a job composition (its PhaseNames) does LLM
+    work in — the only stages whose estimates belong in its total."""
+    out: set[str] = set()
+    for pn in phase_names:
+        out.update(PHASE_TRACKER_STAGES.get(getattr(pn, "name", str(pn)), ()))
+    return frozenset(out)
+
+
+def tracker_stage(label: str) -> str:
+    """Tracker stage credited by a call-log stage label."""
+    return TRACKER_STAGE_ALIAS.get(label, label)
 
 # Sanity bands for live per-call duration. A single call's contribution
 # to the running median is clamped to [floor × hist_median, ceil ×
@@ -90,7 +131,7 @@ LIVE_TRUST_MIN_SAMPLES = 3
 #
 # How these are computed:
 #   1. Run `python -m scripts.refresh_fallback_constants` from
-#      engine/. The script walks `~/.basevault/logs/**/llm-calls.jsonl`,
+#      engine/. The script walks every run's `llm-calls.jsonl` under `~/.basevault/jobs/<type>/`,
 #      pairs begin/end events per call_id, drops failures + in-flight
 #      pairs, and computes the per-stage AGGREGATE median (across all
 #      models) of `duration_ms / 1000`.
@@ -109,14 +150,12 @@ LIVE_TRUST_MIN_SAMPLES = 3
 #   insights                19.8s              23.0s        -3.2s
 #   actions                 25.1s              33.0s        -7.9s
 #
-# entities_dedupe shifted dramatically because the mix of (model, dedupe)
-# pairs in the pool changed as gemma4-31b and gpt-oss became the dominant
-# routings.
+# entities_dedupe has no row of its own any more: its calls are logged as
+# `entities` and price as entities calls.
 FALLBACK_SECONDS_PER_CALL: dict[str, float] = {
     "vision":           15.0,
     "extract":          68.0,
     "entities":         22.0,
-    "entities_dedupe":  32.0,
     "patterns":         21.0,
     "insights":         20.0,
     "actions":          25.0,
@@ -139,7 +178,7 @@ FALLBACK_SECONDS_PER_CALL: dict[str, float] = {
 # extract's entry overshoots: 54 calls × 70s/call = 63min, but with
 # 16 concurrent workers the actual wall-clock is closer to ~12-15min.
 #
-# Values mirror llm.max_workers (16 for cloud) for stages that fan
+# Values mirror budgets.max_workers (16 for cloud) for stages that fan
 # out, and 1 for stages that issue a single call. LOCAL mode forces
 # 1 across the board via PARALLELISM_LOCAL_OVERRIDE — stage parallelism
 # can never exceed the LLM threadpool's max_workers.
@@ -147,14 +186,13 @@ PARALLELISM_PER_STAGE: dict[str, int] = {
     "vision":           16,
     "extract":          16,
     "entities":         16,
-    "entities_dedupe":   1,
     "patterns":         16,
     "insights":          1,
     "actions":           1,
-    # Stub stage fires its dummy calls sequentially. PR 3.3 introduces
-    # the real per-chunk fan-out alongside the chunking + vector store
-    # work; until then there's no batching surface to parallelize.
-    "embeddings":        1,
+    # Batches fan out through one `run_all`. Priced at 16 with the 2.0
+    # tail, an 86-batch TEE plan at a 1.0 s median reads ~11 s; it ran
+    # in 12 s. At 1 it read 86 s.
+    "embeddings":       16,
 }
 PARALLELISM_LOCAL_OVERRIDE = 1
 
@@ -194,7 +232,8 @@ class PipelineEstimate:
     `seconds_per_stage` uses the SAME formula
     `ProgressTracker._stage_wall_clock_seconds` applies on cold cache
     (no live samples, no historical median):
-      (calls / parallelism) × FALLBACK_SECONDS_PER_CALL[stage] × tail
+      (calls / parallelism) × FALLBACK_SECONDS_PER_CALL[stage] × tail,
+      never below one call
 
     Once the tracker initializes and stages start producing live
     samples, the tracker's blended ETA takes over via `_emit()`. This
@@ -214,7 +253,7 @@ def _default_n_topics() -> int:
     re-exports this from progress in some paths — top-level
     progress→content_extractor at module load would risk loops as
     the import graph grows."""
-    from engine.content_extractor import _DEFAULT_TOPICS
+    from engine.phases.extraction import _DEFAULT_TOPICS
     return len(_DEFAULT_TOPICS)
 
 
@@ -241,9 +280,11 @@ def estimate_pipeline(
         n_splits is now the real chunk count → drives extract
         est_calls directly. text_bytes is real Document.content
         sizes. chunk_cap is the real `chunk_cap_for_stage` value.
-      - mid-run halve cascades: extract est_calls bumps via
-        `_bump_stage_est` for each fan-out (one parent → two
-        children).
+      - any stage whose actuals outrun its estimate (halve cascades,
+        embedding batches, retries that land as leaves): every credit
+        keeps an in-flight stage's est_calls at least one above its
+        completed count, so the denominator grows with the work
+        instead of being outrun by it.
     The trade-off: bar denominator MOVES during the run as estimates
     refine. Bar adjusts ~3-5 times. Accepted for accuracy. The
     alternative (register once, never refine) would be smoother but
@@ -255,8 +296,9 @@ def estimate_pipeline(
         max(n_files, ceil(tokens / chunk_cap)) (pre-ingest, floored
         at n_files so small inputs read sensibly regardless of
         splitter packing).
-      - entities: ceil(sqrt(n_facts / FACTS_PER_GROUP)), floored at 2.
-      - entities_dedupe / insights / actions: 1 each.
+      - entities: ceil(sqrt(n_facts / FACTS_PER_GROUP)), floored at 2,
+        plus 1 for the dedupe call (credited to this row).
+      - insights / actions: 1 each.
       - patterns: n_topics.
       - embeddings: 1. The stage issues many small batched wire
         calls (ceil(records / batch_size) — ~7 for a ~200-record
@@ -267,10 +309,10 @@ def estimate_pipeline(
         the long stages, then lurches when the ~2s burst lands
         (issue #581). For PROGRESS purposes the whole stage counts
         as ONE collective unit — same weight as the other terminal
-        single-call stages (insights / actions). The REAL call count
-        is restored on completion: `mark_stage_finished` snaps
-        embeddings' est_calls down to its actual `completed_calls`
-        at end-of-run, and the done-state chip reads the real leaf
+        single-call stages (insights / actions). As batches complete,
+        the in-flight floor (est >= completed + 1) grows the unit with
+        them, so the bar creeps forward instead of overshooting; on
+        completion `mark_stage_finished` snaps est_calls to the real
         count. Display-only; embeddings throughput is untouched.
 
     Per-stage seconds: cold-cache wall-clock formula. `is_local`
@@ -302,8 +344,7 @@ def estimate_pipeline(
     calls = {
         "vision": n_images,
         "extract": n_extract,
-        "entities": n_entities,
-        "entities_dedupe": 1,
+        "entities": n_entities + 1,
         "patterns": max(
             1,
             stats["n_topics"] if stats.get("n_topics") is not None
@@ -339,7 +380,7 @@ def estimate_pipeline(
             per_call = FALLBACK_SECONDS_PER_CALL.get(stage, 30.0)
         p = max(1, parallelism.get(stage, 1))
         tail = BATCH_TAIL_FACTOR if p > 1 else 1.0
-        seconds[stage] = (n / p) * per_call * tail
+        seconds[stage] = max(per_call, (n / p) * per_call * tail)
     return PipelineEstimate(
         calls_per_stage=calls,
         seconds_per_stage=seconds,
@@ -348,21 +389,8 @@ def estimate_pipeline(
     )
 
 
-def _logs_root() -> Path:
-    """Honor BASEVAULT_LOGS_ROOT; otherwise infer from BASEVAULT_AGENT
-    (app → ~/.basevault/logs, anything else → ~/.basevault/logs-dev).
-    Matches runner.py's path resolution so historical-duration lookups
-    pull from the same root the runner writes to."""
-    raw = os.environ.get("BASEVAULT_LOGS_ROOT")
-    if raw:
-        return Path(raw).expanduser()
-    agent = os.environ.get("BASEVAULT_AGENT", "").strip()
-    leaf = "logs" if agent == "app" else "logs-dev"
-    return Path.home() / ".basevault" / leaf
-
-
 def load_historical_durations(
-    logs_root: Path | None = None,
+    root: Path | None = None,
     window_runs: int = HIST_WINDOW_RUNS,
     skip_path: Path | None = None,
 ) -> dict[tuple[str, str], list[tuple[float, int]]]:
@@ -385,7 +413,7 @@ def load_historical_durations(
     distort the median by either being a fast 5xx (10ms auth bail) or
     unbounded (still in flight).
     """
-    root = logs_root or _logs_root()
+    root = root or _jobs_root()
     if not root.exists():
         return {}
     files = list(root.rglob("llm-calls.jsonl"))
@@ -553,7 +581,7 @@ class StageTimings:
     """Live state for one stage in one pipeline run."""
 
     __slots__ = (
-        "stage", "model", "est_calls", "est_tokens_per_call",
+        "stage", "model", "est_calls", "planned_calls", "est_tokens_per_call",
         "completed_calls",
         "live_samples",  # list of (duration_s, completion_tokens) tuples
         "started_at", "finished_at",
@@ -569,6 +597,10 @@ class StageTimings:
         self.stage = stage
         self.model = model
         self.est_calls = max(1, int(est_calls))
+        # The latest plan, never floored: what the time remaining prices.
+        # `est_calls` keeps one call open past it (the count may not
+        # read done while running), but that call is no planned work.
+        self.planned_calls = max(0, int(est_calls))
         # None = use historical median tokens for this (stage, model).
         # Pass an int when the caller has a tighter per-call estimate
         # (e.g. extract chunks, where chunk size is known at split time).
@@ -595,6 +627,25 @@ class StageTimings:
             self.live_samples.append(
                 (duration_seconds, max(0, int(completion_tokens))))
         self.completed_calls += 1
+        self.est_calls = max(self.est_calls, self.est_floor())
+
+    def est_floor(self) -> int:
+        """Lowest est_calls this stage may carry. An unfinished stage
+        always has at least one call left — completed work never
+        reaches the estimate while the stage runs, whatever pushed
+        actuals past the plan. A finished stage is exactly its
+        actuals (`mark_stage_finished` snaps to them)."""
+        if self.finished_at is None:
+            return self.completed_calls + 1
+        return self.completed_calls
+
+    def calls_left_to_price(self) -> int:
+        """Planned calls not yet done, and at least one while the stage
+        is unfinished: a stage past its plan still has a call to run, as
+        `est_floor` counts it. 0 once the stage is finished."""
+        if self.finished_at is not None:
+            return 0
+        return max(1, self.planned_calls - self.completed_calls)
 
     def elapsed(self, now: float | None = None) -> float:
         if self.started_at is None:
@@ -646,8 +697,31 @@ class ProgressTracker:
         # call lands. The BAR does NOT read this set — bar is strict
         # completed/total per issue #68.
         self._in_flight_per_stage: dict[str, list[tuple[float, float]]] = {}
+        # cache_keys already credited. One cache_key is one unit of
+        # work: a resumed cycle re-serves the prior cycle's successes
+        # from the LLM cache, and those replays must not credit again.
+        # Same rule the run-row's leaf count applies to the call log.
+        self._credited_cache_keys: set[str] = set()
+        # The stages this run's job does LLM work in (None = any). An
+        # estimate for a stage outside it is work the run will never do,
+        # so it never enters the total.
+        self._applicable: frozenset[str] | None = None
 
     # ── Stage lifecycle ───────────────────────────────────────────────
+
+    def restrict_to(self, stages: Iterable[str]) -> None:
+        """Accept estimates only for `stages` from now on, and drop any
+        already registered elsewhere that has no credited work."""
+        with self._lock:
+            self._applicable = frozenset(stages)
+            for name in list(self._stages):
+                if (name not in self._applicable
+                        and self._stages[name].completed_calls == 0):
+                    del self._stages[name]
+                    self._order.remove(name)
+
+    def applicable(self, stage: str) -> bool:
+        return self._applicable is None or stage in self._applicable
 
     def register_stage(
         self,
@@ -655,6 +729,7 @@ class ProgressTracker:
         model: str,
         est_calls: int,
         est_tokens_per_call: int | None = None,
+        planned_calls: int | None = None,
     ) -> None:
         """Add or update a stage's call estimate. Called at run start
         with rough estimates for every stage, then re-called at each
@@ -666,46 +741,54 @@ class ProgressTracker:
         (stage, model) is used. The runner can pass a tighter number
         for stages where it knows the per-call payload size (e.g.
         extract chunks).
+
+        `planned_calls` is the call count the time remaining prices,
+        when it differs from the counted tasks.
         """
         with self._lock:
+            if self._applicable is not None and stage not in self._applicable:
+                return
             existing = self._stages.get(stage)
             if existing is None:
-                self._stages[stage] = StageTimings(
+                existing = self._stages[stage] = StageTimings(
                     stage, model, est_calls, est_tokens_per_call)
                 self._order.append(stage)
             else:
-                # Don't shrink est below already-completed.
-                existing.est_calls = max(int(est_calls), existing.completed_calls)
+                # Re-registration adopts the new plan, but never
+                # below what the stage has already done (+1 while it
+                # is still running).
+                existing.est_calls = max(int(est_calls), existing.est_floor())
                 # Model can change on resume / TEE-mix routing
                 # finalization. Trust the latest caller.
                 existing.model = model
                 if est_tokens_per_call is not None:
                     existing.est_tokens_per_call = est_tokens_per_call
+            existing.planned_calls = max(0, int(
+                est_calls if planned_calls is None else planned_calls))
 
-    def bump_est_calls(self, stage: str, delta: int) -> None:
-        """Add `delta` to `stage`'s est_calls. Use when a fan-out
-        retry strategy increases the call count beyond the original
-        estimate — e.g. extract halving spawns 2 sub-calls in place
-        of 1 parent, so each halving event needs to bump the
-        denominator by +1 (issue #105 v3 follow-up: pre-fix the
-        progress bar overshot 100% on halve-heavy runs because the
-        denominator stayed at the pre-halving estimate).
-
-        No-op for unregistered stages."""
-        if delta == 0:
-            return
+    def plan_calls_left(self, stage: str, calls_left: int) -> None:
+        """Price `calls_left` more calls for a stage, on top of those
+        already credited. For a stage whose sendable work is only known
+        at dispatch: embeddings counts as one task, and after the record
+        cache answers what it can, only the batches left are sent."""
         with self._lock:
             s = self._stages.get(stage)
-            if s is None:
-                return
-            new = max(s.completed_calls, s.est_calls + delta)
-            s.est_calls = new
+            if s is not None:
+                s.planned_calls = s.completed_calls + max(0, int(calls_left))
 
     def mark_stage_started(self, stage: str) -> None:
         with self._lock:
             s = self._stages.get(stage)
-            if s is not None:
-                s.mark_started()
+            if s is None:
+                return
+            if s.finished_at is not None:
+                # Re-entered — a resumed cycle runs a stage its seed
+                # marked finished. It is in flight again: reopen it so
+                # the in-flight floor and elapsed clock apply.
+                s.finished_at = None
+                s.started_at = None
+            s.mark_started()
+            s.est_calls = max(s.est_calls, s.est_floor())
 
     def mark_stage_finished(self, stage: str) -> None:
         """Mark `stage` finished and tighten est_calls down to the
@@ -727,29 +810,81 @@ class ProgressTracker:
             s.mark_finished()
             s.est_calls = s.completed_calls
 
+    def settle(self) -> None:
+        """End of a successful run: every stage is finished and exactly
+        its actuals — including one a late re-registration widened after
+        it finished — so the total equals the completed calls."""
+        with self._lock:
+            for s in self._stages.values():
+                if s.finished_at is None:
+                    s.mark_finished()
+                s.est_calls = s.completed_calls
+
     def record_call(
         self,
         stage: str,
         duration_seconds: float,
         completion_tokens: int = 0,
+        cache_key: str | None = None,
     ) -> None:
-        """Record a successful call. Auto-marks the stage started if
-        it wasn't already — handles metadata (fires inside the extract
-        threadpool) and entities_dedupe (fires inside the entities
-        stage code), neither of which gets its own _log_stage call in
-        the runner.
+        """Credit one successful leaf call to `stage` (a call-log stage
+        label; see `tracker_stage`). Auto-marks the stage started if it
+        wasn't already — sub-stage work gets no _log_stage call of its
+        own in the runner. A stage nobody registered (one no estimate
+        covers, e.g. timeprop) gets its row from its first credit:
+        completed work always counts, whatever the estimates said.
 
-        This is the legacy single-call API kept for tests. The runner
-        uses `record_call_begin` / `record_call_end` to feed the
-        in-flight set that powers the time-deducting ETA.
+        This is the credit the run-row bar's numerator is built from
+        (the kernel progress hook calls it on every success, cache hits
+        included). A `cache_key` already credited — this cycle or a
+        prior one, see `seed_credited_cache_keys` — is the same unit of
+        work replayed, and is not credited again. Calls without a key
+        count individually.
         """
         with self._lock:
-            s = self._stages.get(stage)
+            name = tracker_stage(stage)
+            if cache_key:
+                if cache_key in self._credited_cache_keys:
+                    return
+                self._credited_cache_keys.add(cache_key)
+            s = self._stages.get(name)
             if s is None:
-                return
+                s = self._stages[name] = StageTimings(name, "?", 0)
+                self._order.append(name)
             if s.started_at is None:
                 s.mark_started()
             s.record_call(duration_seconds, completion_tokens)
+
+    def seed_finished_stage(
+        self,
+        stage: str,
+        model: str,
+        count: int,
+        samples: Iterable[tuple[float, int]] = (),
+    ) -> None:
+        """On resume: a prior cycle's credited work in `stage`, kept as a
+        finished stage at exactly its actuals. Prior work is real work
+        whether or not this cycle's job still runs the stage (a full job
+        paused with per-file synthesis on and resumed with it off), so
+        seeding bypasses the stage restriction; estimates do not."""
+        with self._lock:
+            s = self._stages.get(stage)
+            if s is None:
+                s = self._stages[stage] = StageTimings(stage, model, count)
+                self._order.append(stage)
+            s.model = model
+            s.completed_calls = count
+            s.est_calls = count
+            s.live_samples = list(samples)
+            s.mark_started(0.0)
+            s.mark_finished(sum(d for d, _t in s.live_samples) or 0.001)
+
+    def seed_credited_cache_keys(self, keys: Iterable[str]) -> None:
+        """On resume: the prior cycles' successful cache_keys, so their
+        cache replays this cycle don't credit a second time (their
+        counts are already seeded per stage)."""
+        with self._lock:
+            self._credited_cache_keys.update(k for k in keys if k)
 
     def record_call_begin(self, stage: str) -> tuple[float, float] | None:
         """Mark an LLM call as started for `stage`. Returns a token
@@ -952,7 +1087,9 @@ class ProgressTracker:
     ) -> float:
         """Wall-clock seconds for `stage`'s remaining work.
 
-        Formula: `(remaining_calls / parallelism) × per_call × tail`.
+        Formula: `(remaining_calls / parallelism) × per_call × tail`,
+        never below one call: a stage with calls left takes at least
+        a call's time, however many slots it has.
 
         Real division — NOT `ceil`. Round 4 dropped the previous
         `ceil(remaining/parallelism) × per_call × tail` because it
@@ -974,7 +1111,7 @@ class ProgressTracker:
             return 0.0
         parallelism = max(1, self._parallelism.get(stage, 1))
         tail = BATCH_TAIL_FACTOR if parallelism > 1 else 1.0
-        return (remaining_calls / parallelism) * per_call * tail
+        return max(per_call, (remaining_calls / parallelism) * per_call * tail)
 
     def estimate_stage_seconds(
         self,
@@ -998,6 +1135,10 @@ class ProgressTracker:
         """
         with self._lock:
             s = self._stages.get(stage)
+            if s is not None and est_calls is None and completed_calls is None:
+                remaining = s.calls_left_to_price()
+            else:
+                remaining = None
             if s is not None:
                 model = model or s.model
                 est_calls = est_calls if est_calls is not None else s.est_calls
@@ -1016,7 +1157,8 @@ class ProgressTracker:
                 est_calls = est_calls if est_calls is not None else 1
                 completed_calls = completed_calls or 0
                 live_samples = live_samples or []
-            remaining = max(0, int(est_calls) - int(completed_calls))
+            if remaining is None:
+                remaining = max(0, int(est_calls) - int(completed_calls))
             if remaining == 0:
                 return 0.0
             per_call = self._per_call_seconds_locked(
@@ -1068,12 +1210,11 @@ class ProgressTracker:
         label tracks the user-visible stage name rather than the
         sub-stage.
 
-        Issue #209: the runner's `_emit()` now uses ONLY a subset of
-        these fields for the UI payload (stage, total, eta, stage_eta,
-        elapsed_in_stage). `completed_calls_pipeline` and
-        `bar_position` are kept here for tests + tracker introspection
-        but are NOT surfaced as UI fields — see the docstrings on each
-        for why.
+        The runner's `emit()` builds each progress tick from ONE
+        snapshot: `completed_calls_pipeline` and `total_calls_pipeline`
+        are read under the same lock, so the bar's numerator and
+        denominator always describe the same instant. `bar_position`
+        is kept for tests + tracker introspection only.
         """
         with self._lock:
             stage_keys = list(self._order)
@@ -1083,8 +1224,8 @@ class ProgressTracker:
                 and self._stages[k].finished_at is None
             ]
             # Pick the latest-started in-flight stage so a sub-stage
-            # like metadata / entities_dedupe doesn't shadow the
-            # extract / entities label the user expects to see.
+            # like metadata doesn't shadow the extract label the user
+            # expects to see.
             current = None
             if in_flight:
                 current = max(
@@ -1096,7 +1237,7 @@ class ProgressTracker:
             if current is not None:
                 cs = self._stages[current]
                 current_elapsed = cs.elapsed(now)
-                remaining = max(0, cs.est_calls - cs.completed_calls)
+                remaining = cs.calls_left_to_price()
                 if remaining > 0:
                     per_call = self._per_call_seconds_locked(
                         current, cs.model, list(cs.live_samples),

@@ -34,7 +34,7 @@ from pathlib import Path
 
 
 
-from engine import llm
+from engine import llm_log
 
 
 # ── Unit tests for _raise_if_interrupted_on_wire ──────────────────────────────
@@ -51,11 +51,11 @@ class TestPartialStreamCountsCompletionTokens:
     partial streams instead of `0 out`."""
 
     def setup_method(self):
-        llm.reset_stat_records()
-        self._prev_stage = llm._current_stage
+        llm_log.reset_stat_records()
+        self._prev_stage = llm_log.get_current_stage()
 
     def teardown_method(self):
-        llm.set_stage(self._prev_stage)
+        llm_log.set_stage(self._prev_stage)
 
 
 # ── record_stage_counts threading ─────────────────────────────────────────────
@@ -68,29 +68,29 @@ class TestRecordStageCountsInterruptedFlag:
     path."""
 
     def setup_method(self):
-        llm.reset_stat_records()
+        llm_log.reset_stat_records()
 
     def test_stamps_interrupted_on_rec(self, tmp_path):
         p = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(p)
+        llm_log.set_calls_jsonl_path(p)
         try:
-            cid = llm.begin_stat_record("extract", "cat-x", "kimi-k2-6")
-            llm.finalize_stat_record(cid, success=False, duration_ms=100)
-            llm.record_stage_counts(cid, failure_kind="interrupted")
+            cid = llm_log.begin_stat_record("extract", "cat-x", "kimi-k2-6")
+            llm_log.finalize_stat_record(cid, success=False, duration_ms=100)
+            llm_log.record_stage_counts(cid, failure_kind="interrupted")
         finally:
-            llm.set_calls_jsonl_path(None)
-        rec = llm.get_stat_records()[-1]
+            llm_log.set_calls_jsonl_path(None)
+        rec = llm_log.get_stat_records()[-1]
         assert rec.get("interrupted") is True
 
     def test_emits_counts_event_with_interrupted_flag(self, tmp_path):
         p = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(p)
+        llm_log.set_calls_jsonl_path(p)
         try:
-            cid = llm.begin_stat_record("extract", "cat-x", "kimi-k2-6")
-            llm.finalize_stat_record(cid, success=False, duration_ms=100)
-            llm.record_stage_counts(cid, failure_kind="interrupted")
+            cid = llm_log.begin_stat_record("extract", "cat-x", "kimi-k2-6")
+            llm_log.finalize_stat_record(cid, success=False, duration_ms=100)
+            llm_log.record_stage_counts(cid, failure_kind="interrupted")
         finally:
-            llm.set_calls_jsonl_path(None)
+            llm_log.set_calls_jsonl_path(None)
         events = [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
         counts = next(e for e in events if e["event"] == "counts")
         assert counts["interrupted"] is True
@@ -105,7 +105,7 @@ class TestMaterializerInterruptedFlag:
     `parse_error` / `empty_response`."""
 
     def _materialize(self, jsonl_path: Path) -> list[dict]:
-        from engine.runner import _materialize_calls_from_jsonl
+        from engine.run_stats import _materialize_calls_from_jsonl
         return _materialize_calls_from_jsonl(
             jsonl_path, ended_at_iso="2026-05-10T05:00:00Z",
         )
@@ -169,7 +169,8 @@ class TestMaterializerInterruptedFlag:
         # through `_classify_outcome` to an OUTCOME_INTERRUPTED_*
         # bucket. With no ttft_ms on the rec, the TTFT-fraction
         # discriminator returns "load" (silent interrupt).
-        from engine.runner import _classify_outcome, OUTCOME_INTERRUPTED_LOAD
+        from engine.run_stats import _classify_outcome
+        from engine.common.status import OUTCOME_INTERRUPTED_LOAD
         rec = {
             "call_id": "0001",
             "stage": "extract",

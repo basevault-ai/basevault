@@ -12,10 +12,10 @@
     "windows": [
       {
         "title": "BaseVault",
-        "width": 1440,
+        "width": 1280,
         "height": 900,
         "minWidth": 1024,
-        "minHeight": 768,
+        "minHeight": 600,
         "dragDropEnabled": true
       }
     ],
@@ -39,6 +39,7 @@
     "resources": {
       "../python/engine/*.py": "python/engine/",
       "../python/engine/common/*.py": "python/engine/common/",
+      "../python/engine/jobs/*.py": "python/engine/jobs/",
       "../python/engine/phases/*.py": "python/engine/phases/",
       "../python/kernel/*.py": "python/kernel/",
       "binaries/python": "python"

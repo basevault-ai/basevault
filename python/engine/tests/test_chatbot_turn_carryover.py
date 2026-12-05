@@ -29,16 +29,17 @@ import contextlib
 from pathlib import Path
 
 from engine import chatbot
-from engine import chatbot_sidecar
+from engine import host as chatbot_sidecar
 from engine import chatbot_turn
 from engine.chatbot_turn import (
     CARRYOVER_CAP,
     TurnContext,
     _resolve_bracket_anchors,
 )
-from engine.llm import CompletionResult
 from engine.rag_vector_store import StoredRecord
 from engine.retrieval import RetrievedRecord
+from engine.tests._turn_stubs import completion as _completion
+from engine.tests._turn_stubs import scripted_complete as _scripted_complete
 
 
 def _rec(rid: str, kind: str = "fact", text: str = "body") -> StoredRecord:
@@ -51,28 +52,6 @@ def _hit(rid: str, kind: str = "fact", text: str = "body") -> RetrievedRecord:
         distance=0.5,
         rerank_score=None,
     )
-
-
-def _completion(content: str) -> CompletionResult:
-    return CompletionResult(
-        content=content, call_id=None, cache_key=None, cached=False,
-        finish_reason="stop", model="m", mode="tinfoil",
-        prompt_tokens=3, completion_tokens=2, reasoning_tokens=0,
-        reasoning_tokens_source=None, content_tokens=2, ttft_ms=1,
-        ttfr_ms=1, last_token_ms=1, max_tokens_reserved=64,
-    )
-
-
-def _scripted_complete(replies: list[str]):
-    """Sequentially returns the next reply on each call. No on_chunk
-    fired — the gate's non-streamed fallback covers UI emission, which
-    isn't what the slice's tests are measuring."""
-    seq = iter(replies)
-
-    def _complete(messages, **kwargs):
-        return _completion(next(seq))
-
-    return _complete
 
 
 def _build_ctx(
@@ -312,22 +291,24 @@ def test_carryover_refs_walks_history_backward_for_last_known():
             "role": "assistant",
             "content": "with grounding",
             "cited_refs": [
-                {"kind": "fact", "record_id": "f-a"},
-                {"kind": "pattern", "record_id": "p-b"},
+                {"kind": "fact", "record_id": "f-a", "fingerprint": "fp-a"},
+                {"kind": "pattern", "record_id": "p-b", "fingerprint": "fp-b"},
             ],
+            "cited_run": "set:vault",
         },
         {"role": "user", "content": "q2"},
         {"role": "assistant", "content": "chit-chat reply"},
     ]
-    refs = chatbot.carryover_refs(history)
-    assert refs == [("fact", "f-a"), ("pattern", "p-b")]
+    refs = chatbot.carryover_refs(history, "set:vault")
+    assert refs == [("fact", "f-a", "fp-a"), ("pattern", "p-b", "fp-b")]
 
 
 def test_carryover_refs_caps_at_carryover_cap():
     """Acceptance #2 (cap): the walk caps at ``CARRYOVER_CAP``, so a
     prior turn that cited 20 records seeds only the first 10."""
     refs_payload = [
-        {"kind": "fact", "record_id": f"f-{i}"} for i in range(20)
+        {"kind": "fact", "record_id": f"f-{i}", "fingerprint": f"fp-{i}"}
+        for i in range(20)
     ]
     history = [
         {"role": "user", "content": "q"},
@@ -335,9 +316,10 @@ def test_carryover_refs_caps_at_carryover_cap():
             "role": "assistant",
             "content": "many refs",
             "cited_refs": refs_payload,
+            "cited_run": "set:vault",
         },
     ]
-    refs = chatbot.carryover_refs(history)
+    refs = chatbot.carryover_refs(history, "set:vault")
     assert len(refs) == CARRYOVER_CAP
 
 
@@ -349,8 +331,191 @@ def test_carryover_refs_returns_empty_when_nothing_grounded():
         {"role": "user", "content": "q"},
         {"role": "assistant", "content": "no refs"},
     ]
-    assert chatbot.carryover_refs(history) == []
-    assert chatbot.carryover_refs([]) == []
+    assert chatbot.carryover_refs(history, "set:vault") == []
+    assert chatbot.carryover_refs([], "set:vault") == []
+
+
+def test_carryover_refs_only_seed_from_the_source_now_bound():
+    """The ids are looked up in the bound store, so a prior answer
+    from another source (the chat moved from a file to the vault) or
+    with no recorded source seeds nothing: the turn grounds afresh
+    instead of resolving "[1]" to an unrelated record."""
+    def history(run):
+        entry = {
+            "role": "assistant",
+            "content": "from the journal",
+            "cited_refs": [
+                {"kind": "fact", "record_id": "garden:0", "fingerprint": "fp"},
+            ],
+        }
+        if run is not None:
+            entry["cited_run"] = run
+        return [{"role": "user", "content": "q"}, entry]
+
+    assert chatbot.carryover_refs(
+        history("file:file-a.md"), "file:file-a.md",
+    ) == [("fact", "garden:0", "fp")]
+    assert chatbot.carryover_refs(history("file:file-a.md"), "set:vault") == []
+    assert chatbot.carryover_refs(history(None), "set:vault") == []
+    assert chatbot.carryover_refs(history("set:vault"), None) == []
+
+
+def test_carryover_refs_reject_a_list_with_a_malformed_entry():
+    """Skipping the bad entry would renumber the ones after it, and a
+    turn saved before fingerprints has none: either way nothing seeds."""
+    good = {"kind": "fact", "record_id": "f-b", "fingerprint": "fp-b"}
+    for bad in ("junk", {"kind": "fact", "record_id": "f-a"}, {"kind": "fact"}):
+        history = [{"role": "assistant", "content": "a",
+                    "cited_refs": [bad, good], "cited_run": "set:vault"}]
+        assert chatbot.carryover_refs(history, "set:vault") == []
+
+
+def _real_store(path, rows):
+    from engine.rag_vector_store import EMBEDDING_DIM, open_store
+    with open_store(path) as store:
+        store.add(
+            [StoredRecord(kind=k, record_id=rid, text=t, file_id=f)
+             for (k, rid, t, f) in rows],
+            [[0.0] * EMBEDDING_DIM for _ in rows],
+        )
+
+
+def _ref(kind, rid, text="body", file_id=""):
+    """A cited ref as the panel sends it: key plus the record's fingerprint."""
+    rec = StoredRecord(kind=kind, record_id=rid, text=text, file_id=file_id)
+    return (kind, rid, chatbot.record_fingerprint(rec))
+
+
+def test_seed_records_skip_an_id_two_files_share(tmp_path):
+    """In the vault's store each file's rows share one id space, so
+    ``fact/garden:0`` can be a record from each of two files. Seeding
+    either would be a guess: nothing is seeded. A lone id still is."""
+    vault = tmp_path / "vault.db"
+    _real_store(vault, [
+        ("fact", "garden:0", "Alice tends roses", "file-a.md"),
+        ("fact", "garden:0", "Bob grows beans", "file-b.md"),
+        ("fact", "garden:1", "Bob waters at dawn", "file-b.md"),
+    ])
+    assert chatbot.seed_records_for(vault, [
+        _ref("fact", "garden:1", "Bob waters at dawn", "file-b.md"),
+        _ref("fact", "garden:0", "Bob grows beans", "file-b.md"),
+    ]) == []
+    out = chatbot.seed_records_for(
+        vault, [_ref("fact", "garden:1", "Bob waters at dawn", "file-b.md")],
+    )
+    assert [r.record.text for r in out] == ["Bob waters at dawn"]
+
+
+def test_seed_records_seed_nothing_once_the_cited_record_is_gone(tmp_path):
+    """The cited record must still be the one the id names. After file
+    B is deleted, ``fact/garden:0`` names only A's record: a different
+    one from the Bob fact the answer cited, so nothing is seeded."""
+    from engine.rag_vector_store import open_store
+    vault = tmp_path / "vault.db"
+    _real_store(vault, [
+        ("fact", "garden:0", "Alice tends roses", "file-a.md"),
+        ("fact", "garden:0", "Bob grows beans", "file-b.md"),
+    ])
+    with open_store(vault) as store:
+        store.delete_file_rows("file-b.md")
+    cited_bob = [_ref("fact", "garden:0", "Bob grows beans", "file-b.md")]
+    assert chatbot.seed_records_for(vault, cited_bob) == []
+    cited_alice = [_ref("fact", "garden:0", "Alice tends roses", "file-a.md")]
+    out = chatbot.seed_records_for(vault, cited_alice)
+    assert [r.record.text for r in out] == ["Alice tends roses"]
+
+
+def _cited_then_seeded(store, record):
+    """Cite ``record`` the way a live answer does (its resource, as the
+    panel saves it), then run the follow-up's seed against ``store``."""
+    resources = chatbot.build_resources(
+        "As noted [1].",
+        [RetrievedRecord(record=record, distance=0.0, rerank_score=None)],
+    )
+    history = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "As noted [1].",
+         "cited_refs": resources, "cited_run": "set:vault"},
+    ]
+    return chatbot.seed_records_for(
+        store, chatbot.carryover_refs(history, "set:vault"),
+    )
+
+
+def test_a_reloaded_record_changed_past_the_preview_is_not_seeded(tmp_path):
+    """A reload kept the id ``notes.md@0`` and its first 600 characters
+    but changed the ending: the cited record is gone, so nothing seeds.
+    The unchanged record still does."""
+    from engine.rag_vector_store import open_store
+    head = "Board minutes. " + "x" * 620
+    old = StoredRecord(kind="chunk", record_id="notes.md@0",
+                       text=head + " Approved the payment.", file_id="notes.md")
+    store = tmp_path / "vault.db"
+    _real_store(store, [("chunk", "notes.md@0", old.text, "notes.md")])
+    assert [r.record.text for r in _cited_then_seeded(store, old)] == [old.text]
+    with open_store(store) as s:
+        s.delete_file_rows("notes.md")
+    _real_store(store, [
+        ("chunk", "notes.md@0", head + " Declined the payment.", "notes.md"),
+    ])
+    assert _cited_then_seeded(store, old) == []
+
+
+def test_the_same_text_from_another_file_is_not_seeded(tmp_path):
+    """A and B both hold ``fact/garden:0`` with the same text. The answer
+    cited B's; after B is deleted the id names only A's record, which was
+    never cited, so nothing seeds."""
+    from engine.rag_vector_store import open_store
+    text = "The plot floods every March."
+    cited_b = StoredRecord(kind="fact", record_id="garden:0", text=text,
+                           file_id="file-b.md")
+    store = tmp_path / "vault.db"
+    _real_store(store, [
+        ("fact", "garden:0", text, "file-a.md"),
+        ("fact", "garden:0", text, "file-b.md"),
+    ])
+    with open_store(store) as s:
+        s.delete_file_rows("file-b.md")
+    assert _cited_then_seeded(store, cited_b) == []
+
+
+def test_a_cited_set_record_round_trips_through_a_real_store(tmp_path):
+    """A consolidation pattern lives in the vault's store as a set row
+    (``set_id`` "vault", no file). Cited from the record as the store
+    reads it back, it still seeds on the follow-up."""
+    from engine.rag_vector_store import EMBEDDING_DIM, open_store
+    store = tmp_path / "vault.db"
+    with open_store(store) as s:
+        s.add([StoredRecord(kind="pattern", record_id="health:0",
+                            text="Walks drop when meetings run late.",
+                            set_id="vault")],
+              [[0.0] * EMBEDDING_DIM])
+        (read_back,) = s.filter_select(
+            limit=5, neighbor_ids={("pattern", "health:0")})
+    seeded = _cited_then_seeded(store, read_back)
+    assert [r.record.text for r in seeded] == ["Walks drop when meetings run late."]
+
+
+def test_seed_records_seed_nothing_when_one_cited_record_is_missing(tmp_path):
+    """Seeding only the survivors would renumber them: the answer's [2]
+    would come back as [1]. All of them, in order, or none."""
+    store = tmp_path / "file-b.db"
+    _real_store(store, [
+        ("fact", "garden:1", "Bob waters at dawn", "file-b.md"),
+    ])
+    assert chatbot.seed_records_for(store, [
+        _ref("fact", "garden:0", "Bob grows beans", "file-b.md"),
+        _ref("fact", "garden:1", "Bob waters at dawn", "file-b.md"),
+    ]) == []
+    # The same key cited twice can't be two distinct records either.
+    assert chatbot.seed_records_for(store, [
+        _ref("fact", "garden:1", "Bob waters at dawn", "file-b.md"),
+        _ref("fact", "garden:1", "Bob waters at dawn", "file-b.md"),
+    ]) == []
+    # The survivor alone, cited by its fingerprint, still seeds.
+    assert len(chatbot.seed_records_for(store, [
+        _ref("fact", "garden:1", "Bob waters at dawn", "file-b.md"),
+    ])) == 1
 
 
 def test_empty_reply_falls_back_to_retry_message(monkeypatch):
@@ -374,7 +539,7 @@ def test_seed_records_re_hydrate_in_carryover_order(monkeypatch):
     requested refs so the seeded accumulator's bracket positions
     ``[1..K]`` line up with the prior turn's cited indices after the
     UI's contiguous renumber."""
-    refs = [("fact", "f-x"), ("pattern", "p-y"), ("chunk", "c-z")]
+    refs = [_ref("fact", "f-x"), _ref("pattern", "p-y"), _ref("chunk", "c-z")]
 
     class _StoreShim:
         def filter_select(self, *, limit, neighbor_ids, **kw):
@@ -394,7 +559,7 @@ def test_seed_records_re_hydrate_in_carryover_order(monkeypatch):
     out = chatbot.seed_records_for(
         Path("/dev/null/store"), refs,
     )
-    assert [(r.record.kind, r.record.record_id) for r in out] == refs
+    assert [_ref(r.record.kind, r.record.record_id) for r in out] == refs
 
 
 # ── Acceptance #8: cross-turn carryover resolution end-to-end ──────────
@@ -414,10 +579,14 @@ def test_sidecar_run_seeds_acc_from_history_cited_refs(monkeypatch):
             "role": "assistant",
             "content": "Found three groundings.",
             "cited_refs": [
-                {"kind": "fact", "record_id": "f-alpha"},
-                {"kind": "fact", "record_id": "f-beta"},
-                {"kind": "pattern", "record_id": "p-gamma"},
+                {"kind": "fact", "record_id": "f-alpha",
+                 "fingerprint": _ref("fact", "f-alpha")[2]},
+                {"kind": "fact", "record_id": "f-beta",
+                 "fingerprint": _ref("fact", "f-beta")[2]},
+                {"kind": "pattern", "record_id": "p-gamma",
+                 "fingerprint": _ref("pattern", "p-gamma")[2]},
             ],
+            "cited_run": "set:vault",
         },
     ]
 
@@ -447,6 +616,8 @@ def test_sidecar_run_seeds_acc_from_history_cited_refs(monkeypatch):
     monkeypatch.setattr(
         chatbot_sidecar, "_SESSION_STORE_PATH", Path("/dev/null/store"),
     )
+    # The prior answer came from the source the host is bound to now.
+    monkeypatch.setattr(chatbot_sidecar, "_SESSION_BOUND_RUN", "set:vault")
 
     # The model on hop 1 walks straight from [3] — the
     # carryover-resolution path the user just typed.
@@ -468,9 +639,9 @@ def test_sidecar_run_seeds_acc_from_history_cited_refs(monkeypatch):
     # ``run_chat_turn`` to drive the existing loop with a scripted model —
     # the same seam the other tests use via ``_build_ctx`` — exercising the
     # sidecar → loop carryover wiring without a live kernel dispatch.
-    from engine.phases import chat as phases_chat
+    from engine.jobs import chat_job_driver as jobs_chat_turn
 
-    def _fake_run_chat_turn(ctx, mode, execution_env=None):
+    def _fake_run_chat_turn(ctx, mode, execution_env=None, **_kwargs):
         from dataclasses import replace
         return chatbot_turn.run(
             replace(ctx, tracked_complete=_scripted_complete([
@@ -480,7 +651,7 @@ def test_sidecar_run_seeds_acc_from_history_cited_refs(monkeypatch):
             ]))
         )
 
-    monkeypatch.setattr(phases_chat, "run_chat_turn", _fake_run_chat_turn)
+    monkeypatch.setattr(jobs_chat_turn, "run_chat_turn", _fake_run_chat_turn)
     monkeypatch.setattr(chatbot_sidecar, "_read_app_config", lambda: {})
     monkeypatch.setattr(
         chatbot_sidecar, "resolve_chatbot_from_config",

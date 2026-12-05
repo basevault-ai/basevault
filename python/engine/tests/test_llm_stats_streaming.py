@@ -34,7 +34,7 @@ from pathlib import Path
 import pytest
 
 
-from engine import llm
+from engine import llm_log
 @pytest.fixture
 def jsonl_path(tmp_path):
     """Set up a temp jsonl path, reset stats, and tear down the
@@ -42,11 +42,11 @@ def jsonl_path(tmp_path):
     + path are module-globals; tests in the same process share them
     so the cleanup matters."""
     p = tmp_path / "llm-calls.jsonl"
-    llm.reset_stat_records()
-    llm.set_calls_jsonl_path(p)
+    llm_log.reset_stat_records()
+    llm_log.set_calls_jsonl_path(p)
     yield p
-    llm.set_calls_jsonl_path(None)
-    llm.reset_stat_records()
+    llm_log.set_calls_jsonl_path(None)
+    llm_log.reset_stat_records()
 
 
 def _read_events(p: Path) -> list[dict]:
@@ -58,15 +58,15 @@ def _read_events(p: Path) -> list[dict]:
 class TestSingleThreadStreaming:
     def test_no_path_no_file(self, tmp_path):
         # Default state: jsonl path None → no file written.
-        llm.set_calls_jsonl_path(None)
-        cid = llm.begin_stat_record("extract", "cat-x", "gpt-oss-120b")
-        llm.finalize_stat_record(cid, success=True, duration_ms=100)
+        llm_log.set_calls_jsonl_path(None)
+        cid = llm_log.begin_stat_record("extract", "cat-x", "gpt-oss-120b")
+        llm_log.finalize_stat_record(cid, success=True, duration_ms=100)
         # No file should exist anywhere — the test passes by absence.
         assert not (tmp_path / "llm-calls.jsonl").exists()
 
     def test_begin_writes_begin_event(self, jsonl_path):
         # begin emits a begin event immediately, before any finalize.
-        cid = llm.begin_stat_record("extract", "cat-x", "gpt-oss-120b")
+        cid = llm_log.begin_stat_record("extract", "cat-x", "gpt-oss-120b")
         assert jsonl_path.exists(), "begin should have written a line"
         events = _read_events(jsonl_path)
         assert len(events) == 1
@@ -79,8 +79,8 @@ class TestSingleThreadStreaming:
         assert events[0]["schema"] == "llm-calls/v1"
 
     def test_finalize_appends_end_event(self, jsonl_path):
-        cid = llm.begin_stat_record("extract", "cat-x", "gpt-oss-120b")
-        llm.finalize_stat_record(cid, success=True, duration_ms=100)
+        cid = llm_log.begin_stat_record("extract", "cat-x", "gpt-oss-120b")
+        llm_log.finalize_stat_record(cid, success=True, duration_ms=100)
         events = _read_events(jsonl_path)
         assert len(events) == 2
         assert events[0]["event"] == "begin"
@@ -92,8 +92,8 @@ class TestSingleThreadStreaming:
 
     def test_ten_calls_write_twenty_lines(self, jsonl_path):
         for i in range(10):
-            cid = llm.begin_stat_record("extract", f"cat-{i}", "gpt-oss-120b")
-            llm.finalize_stat_record(cid, success=True, duration_ms=10 + i)
+            cid = llm_log.begin_stat_record("extract", f"cat-{i}", "gpt-oss-120b")
+            llm_log.finalize_stat_record(cid, success=True, duration_ms=10 + i)
         events = _read_events(jsonl_path)
         assert len(events) == 20
         begins = [e for e in events if e["event"] == "begin"]
@@ -102,9 +102,9 @@ class TestSingleThreadStreaming:
         assert {e["call_id"] for e in begins} == {e["call_id"] for e in ends}
 
     def test_failure_record_streams_error_field(self, jsonl_path):
-        cid = llm.begin_stat_record("patterns", "topic-x", "kimi-k2-6")
+        cid = llm_log.begin_stat_record("patterns", "topic-x", "kimi-k2-6")
         err = {"class": "RuntimeError", "message": "boom", "traceback": ""}
-        llm.finalize_stat_record(
+        llm_log.finalize_stat_record(
             cid, success=False, duration_ms=50, error=err)
         end = [e for e in _read_events(jsonl_path) if e["event"] == "end"][-1]
         assert end["success"] is False
@@ -112,9 +112,9 @@ class TestSingleThreadStreaming:
         assert end["error"]["message"] == "boom"
 
     def test_record_stage_counts_emits_counts_event(self, jsonl_path):
-        cid = llm.begin_stat_record("extract", "cat-x", "gpt-oss-120b")
-        llm.finalize_stat_record(cid, success=True, duration_ms=10)
-        llm.record_stage_counts(cid, input={"chars": 1000}, output={"facts": 5})
+        cid = llm_log.begin_stat_record("extract", "cat-x", "gpt-oss-120b")
+        llm_log.finalize_stat_record(cid, success=True, duration_ms=10)
+        llm_log.record_stage_counts(cid, input={"chars": 1000}, output={"facts": 5})
         events = _read_events(jsonl_path)
         assert [e["event"] for e in events] == ["begin", "end", "counts"]
         counts = events[-1]
@@ -134,7 +134,7 @@ class TestConcurrentStreaming:
         N = 16
         cids = []
         for i in range(N):
-            cid = llm.begin_stat_record(
+            cid = llm_log.begin_stat_record(
                 "extract", f"cat-{i}", "gpt-oss-120b")
             cids.append(cid)
 
@@ -144,7 +144,7 @@ class TestConcurrentStreaming:
 
         def _finalize(call_id: str) -> None:
             barrier.wait()
-            llm.finalize_stat_record(call_id, success=True, duration_ms=15)
+            llm_log.finalize_stat_record(call_id, success=True, duration_ms=15)
 
         with ThreadPoolExecutor(max_workers=N) as ex:
             futs = [ex.submit(_finalize, c) for c in cids]
@@ -169,7 +169,7 @@ class TestStreamingEdgeCases:
     def test_finalize_without_begin_no_op(self, jsonl_path):
         # finalize_stat_record on a non-existent call_id silently
         # returns. Streaming should not write anything.
-        llm.finalize_stat_record("9999", success=True, duration_ms=10)
+        llm_log.finalize_stat_record("9999", success=True, duration_ms=10)
         # File may not exist (no events ever) or it exists but is empty.
         if jsonl_path.exists():
             assert jsonl_path.read_text() == ""
@@ -179,9 +179,9 @@ class TestStreamingEdgeCases:
         # call_id (bug, not expected), two end events appear. Not
         # something to "guard" against — the behavior is documented
         # so consumers can de-dupe by (call_id, event).
-        cid = llm.begin_stat_record("extract", "cat-x", "gpt-oss-120b")
-        llm.finalize_stat_record(cid, success=True, duration_ms=10)
-        llm.finalize_stat_record(cid, success=False, duration_ms=20)
+        cid = llm_log.begin_stat_record("extract", "cat-x", "gpt-oss-120b")
+        llm_log.finalize_stat_record(cid, success=True, duration_ms=10)
+        llm_log.finalize_stat_record(cid, success=False, duration_ms=20)
         events = _read_events(jsonl_path)
         # 1 begin + 2 ends.
         assert [e["event"] for e in events] == ["begin", "end", "end"]
@@ -190,14 +190,14 @@ class TestStreamingEdgeCases:
         # set_calls_jsonl_path(None) after a previous finalize works
         # correctly — subsequent events don't touch any file.
         p = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(p)
-        cid = llm.begin_stat_record("extract", "x", "gpt-oss-120b")
-        llm.finalize_stat_record(cid, success=True, duration_ms=10)
+        llm_log.set_calls_jsonl_path(p)
+        cid = llm_log.begin_stat_record("extract", "x", "gpt-oss-120b")
+        llm_log.finalize_stat_record(cid, success=True, duration_ms=10)
         assert p.exists()
         line_count_before = len(p.read_text().splitlines())
 
-        llm.set_calls_jsonl_path(None)
-        cid2 = llm.begin_stat_record("extract", "y", "gpt-oss-120b")
-        llm.finalize_stat_record(cid2, success=True, duration_ms=10)
+        llm_log.set_calls_jsonl_path(None)
+        cid2 = llm_log.begin_stat_record("extract", "y", "gpt-oss-120b")
+        llm_log.finalize_stat_record(cid2, success=True, duration_ms=10)
         # No new lines written.
         assert len(p.read_text().splitlines()) == line_count_before

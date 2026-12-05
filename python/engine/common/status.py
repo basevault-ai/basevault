@@ -3,7 +3,7 @@
 SINGLE source of truth for the label a per-call rollup carries. Two
 surfaces consume it:
 
-- ``runner._classify_outcome`` produces ``Outcome`` values from each
+- ``run_stats._classify_outcome`` produces ``Outcome`` values from each
   finalized rec; ``_apply_chain_aware_outcomes`` may re-label leaves
   to ``success_sampled`` / ``success_reasoning_off``.
 - The shareable diagnostic carries the same ``Outcome`` value
@@ -156,7 +156,7 @@ _STAGE_NAMES: frozenset[str] = frozenset(
 
 
 def stage_token(raw: str | None) -> StageToken:
-    """Map a raw stage label (``\"06-embeddings\"`` / ``\"chatbot\"`` / …)
+    """Map a raw stage label (``\"08-embeddings\"`` / ``\"chatbot\"`` / …)
     to a closed ``StageToken``. Strips a leading ``NN-`` ordinal prefix
     and resolves the runner's short-form aliases (``extract`` →
     ``extraction`` etc.). Unknown labels return ``StageToken.other``;

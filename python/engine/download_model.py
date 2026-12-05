@@ -16,7 +16,9 @@ import sys
 import threading
 from pathlib import Path
 
-from engine.llm import DEFAULT_MLX_MODEL, mlx_model_dir
+from engine.models import (
+    DEFAULT_MLX_MODEL, EMBED_GGUF_FILE, EMBED_GGUF_REPO, drafter_for_model, mlx_model_dir,
+)
 
 
 def emit(status: str, message: str, **kwargs):
@@ -81,6 +83,53 @@ def main():
         sys.exit(1)
     stop.set()
     poller.join(timeout=2)
+
+    # Catalog models get their MTP drafter (~150-300MB) fetched alongside —
+    # speculative decoding needs both snapshots on disk. The drafter is
+    # optional at runtime (missing = plain decoding), but a failed fetch
+    # here is still a hard error so the UI never reports a silently-
+    # degraded download; a retry resumes past the (cached) main model
+    # instantly.
+    pairing = drafter_for_model(model)
+    if pairing is not None:
+        drafter_repo, _ = pairing
+        drafter_dest = mlx_model_dir(drafter_repo)
+        drafter_dest.mkdir(parents=True, exist_ok=True)
+        try:
+            (drafter_dest / ".metadata_never_index").touch(exist_ok=True)
+        except OSError:
+            pass
+        emit("progress", f"Downloading speculative drafter {drafter_repo}…")
+        try:
+            snapshot_download(repo_id=drafter_repo, local_dir=str(drafter_dest))
+        except Exception as e:
+            emit("error", f"Drafter download failed: {e}", step="model_download")
+            sys.exit(1)
+
+    # The local embedder GGUF (#519) rides along with EVERY model download:
+    # ~270MB one-time, and every local install needs it (embeddings run
+    # in-process on llama.cpp — no Ollama daemon). Same hard-error stance
+    # as the drafter: never report a silently-degraded download; a retry
+    # resumes past cached artifacts instantly.
+    embed_dest = mlx_model_dir(EMBED_GGUF_REPO)
+    if not (embed_dest / EMBED_GGUF_FILE).exists():
+        embed_dest.mkdir(parents=True, exist_ok=True)
+        try:
+            (embed_dest / ".metadata_never_index").touch(exist_ok=True)
+        except OSError:
+            pass
+        emit("progress", f"Downloading embedder {EMBED_GGUF_FILE}…")
+        try:
+            from huggingface_hub import hf_hub_download
+
+            hf_hub_download(
+                repo_id=EMBED_GGUF_REPO, filename=EMBED_GGUF_FILE,
+                local_dir=str(embed_dest),
+            )
+        except Exception as e:
+            emit("error", f"Embedder download failed: {e}", step="model_download")
+            sys.exit(1)
+
     emit("done", f"{model} downloaded.", model=model, downloaded=dir_size(dest))
 
 

@@ -1,4 +1,5 @@
 [tool.ruff]
+required-version = "==0.15.20"
 extend-exclude = [
     "src-tauri/binaries",
     "src-tauri/target",
@@ -31,3 +32,10 @@ markers = [
     "integration: tests that call real LLM and read real data (run with -m integration)",
     "eval: eval-run suites — per-stage regression + chatbot e2e (run with -m eval)",
 ]
+# The default gate is the fast unit tier only. `integration`/`eval` tests
+# hit real LLM APIs (no network/creds in most dev + CI environments) and
+# were being silently collected here with nothing to exclude them,
+# hanging on the API call until the 300s belt-and-suspenders timeout
+# above killed them (#1069). Run those tiers explicitly: `-m integration`
+# / `-m eval`.
+addopts = ["-m", "not integration and not eval"]

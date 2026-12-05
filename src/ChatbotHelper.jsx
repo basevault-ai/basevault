@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { invokeRead } from "./singleFlight";
 import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { CopyButton, copyToClipboard } from "./CopyButton";
 import { prettyDateTime, prettyDate } from "./dateFormat";
 import baseVaultLogo from "./assets/basevault-logo.svg";
@@ -146,9 +148,10 @@ function MetaRow({
 // open state (the parent closes it after a pick / switch / new and
 // refreshes its list on open); owns only close-on-outside-click +
 // Escape. The collapsed toggle shows the SAME 2-line MetaRow as the
-// menu (req #4). `affordances`/`header` are the conversation-only
-// slots (per-row ✎/✕, "+ New"); the run variant passes neither, so
-// the two can't drift while keeping the conversation extras.
+// menu (req #4). The per-row ✎/✕ (children) and `trailing` (an extra
+// control after the picker, e.g. "+ New") are conversation-only; the
+// run variant passes neither, so the two can't drift while keeping the
+// conversation extras.
 function MetaDropdown({
   barLabel,
   barTestId,
@@ -161,6 +164,7 @@ function MetaDropdown({
   selected,
   placeholder,
   children,
+  trailing = null,
 }) {
   const rootRef = useRef(null);
   useEffect(() => {
@@ -217,6 +221,7 @@ function MetaDropdown({
           </div>
         )}
       </div>
+      {trailing}
     </div>
   );
 }
@@ -368,6 +373,12 @@ export function runRefDate(runId, runOptions) {
 // pinned run (#559). `[N]` with no matching resource stays inert text.
 // `textContent` is unchanged (the token text is still `[N]`), so the
 // copied/visible answer reads identically.
+//
+// A resource's `inexact_quotes` (set by the engine at the end of the
+// turn) names which occurrence of its `[N]` follows a quote whose
+// words are not word for word in the sources; that occurrence alone
+// gets the mark (a CSS glyph, so `textContent` still stays `[N]`) and
+// a hover showing the nearest passage of the source.
 export function renderAnswerWithRefs(answer, resources, onRef, refDate) {
   const text = answer || "";
   const byIndex = new Map(
@@ -377,6 +388,7 @@ export function renderAnswerWithRefs(answer, resources, onRef, refDate) {
   // Integer-bracket citations ``[N]``. Negative-lookbehind keeps
   // programming-syntax brackets like ``arr[1]`` out.
   const re = /(?<![a-zA-Z])\[(\d+)\]/g;
+  const seen = new Map();
   let last = 0;
   let m;
   let k = 0;
@@ -384,14 +396,25 @@ export function renderAnswerWithRefs(answer, resources, onRef, refDate) {
     if (m.index > last) out.push(text.slice(last, m.index));
     const res = byIndex.get(Number(m[1]));
     if (res) {
+      const at = seen.get(res.index) || 0;
+      seen.set(res.index, at + 1);
+      const inexact = Array.isArray(res.inexact_quotes)
+        ? res.inexact_quotes.find((q) => q && q.at === at)
+        : undefined;
+      const open = refDate ? `Open source · ${refDate}` : "Open source";
       out.push(
         <button
           type="button"
           key={`cite-${k}-${m.index}`}
-          className="chatbot-helper-cite"
+          className={
+            inexact
+              ? "chatbot-helper-cite chatbot-helper-cite--inexact"
+              : "chatbot-helper-cite"
+          }
           onClick={() => onRef(res)}
-          title={refDate ? `Open source · ${refDate}` : "Open source"}
+          title={inexact ? `${inexactQuoteNote(inexact)}\n\n${open}` : open}
           data-testid={`chatbot-helper-cite-${res.index}`}
+          data-inexact={inexact ? "true" : undefined}
         >
           {m[0]}
         </button>,
@@ -406,11 +429,69 @@ export function renderAnswerWithRefs(answer, resources, onRef, refDate) {
   return out;
 }
 
+// The hover text of an inexact-quote mark. It says the quote is not
+// word for word, never that anything was made up: a shortened or
+// translated quote is marked too, and is honestly inexact. It speaks of
+// the retrieved text, which is all the check saw (a web result is only
+// its search snippet), not of the whole source.
+export function inexactQuoteNote(mark) {
+  const head = "Inexact quote: not word for word in the retrieved text.";
+  return mark && mark.source
+    ? `${head}\nClosest retrieved text: “${mark.source}”`
+    : head;
+}
+
 // One reference's display label — the SAME string ResourceItem
 // renders on screen, so a copied citation reads exactly like the one
-// the user clicked.
+// the user clicked. A web citation labels as `title · host` (falling
+// back to the bare URL) — its identity is the page, not a vault record.
 function resourceLabel(r) {
+  if (r.kind === "web") {
+    const host = (() => {
+      try {
+        return new URL(r.url || r.record_id).host;
+      } catch {
+        return "";
+      }
+    })();
+    const title = r.title || r.url || r.record_id;
+    return host && r.title ? `${title} · ${host}` : title;
+  }
+  // A chat citation points at ONE message in the source conversation, not
+  // a vault record. Label as `<title> · <message snippet>` — the snippet
+  // (a bit of that message) is what distinguishes two citations to
+  // DIFFERENT messages of the SAME conversation, which otherwise render as
+  // identical `<title>` rows.
+  if (r.kind === "chat") {
+    const title = r.title || "chat";
+    const snippet = chatSnippet(r.preview);
+    return snippet ? `${title} · ${snippet}` : title;
+  }
   return r.label || `${r.kind} ${r.record_id}`;
+}
+
+// A short, message-specific bit of a chat citation's preview (the cited
+// turn's `User: … Assistant: …` payload) — prefers the user's question,
+// falls back to the first line — so two messages from the same
+// conversation don't render as identical reference rows.
+export function chatSnippet(preview, max = 64) {
+  if (!preview) return "";
+  const text = String(preview).replace(/\s+/g, " ").trim();
+  // Show the LAST user question — when a turn consolidated several
+  // (earlier ones went unanswered), the last is the one that was actually
+  // answered. Each match stops at the next User:/Assistant: marker or end.
+  const matches = [...text.matchAll(/User:\s*(.+?)(?=\s+(?:User|Assistant):|$)/gi)];
+  const s = (matches.length ? matches[matches.length - 1][1] : text).trim();
+  return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
+}
+
+// The turn id a chat citation points at: `chat:<cid>@<turn>` (a `#<n>`
+// chunk suffix is ignored — it's still the same turn).
+export function chatTurnId(resource) {
+  if (Number.isInteger(resource?.turn_index)) return resource.turn_index;
+  const m = typeof resource?.record_id === "string"
+    && resource.record_id.match(/@(\d+)/);
+  return m ? Number(m[1]) : null;
 }
 
 // The full copyable text of a reply: the answer the user sees, then —
@@ -428,10 +509,24 @@ export function buildReplyCopyText(answer, resources, sourceLabel, refDate) {
   const list = Array.isArray(resources) ? resources : [];
   if (list.length === 0) return body;
   const d = refDate ? ` · ${refDate}` : "";
-  const lines = [body, "", "Resources from your data"];
-  if (sourceLabel) lines.push(`${sourceLabel}${d}`);
+  // Mirror the rendered panel exactly: the heading says where the
+  // citations came from, the run source-line is omitted for an all-web
+  // reply, and web rows never carry the vault run date — they're
+  // pages, not corpus records.
+  const allWeb = list.every((r) => r.kind === "web");
+  const anyWeb = list.some((r) => r.kind === "web");
+  const heading = allWeb
+    ? "Sources from the web"
+    : anyWeb
+      ? "Sources"
+      : "Resources from your data";
+  const lines = [body, "", heading];
+  if (sourceLabel && !allWeb) lines.push(`${sourceLabel}${d}`);
   for (const r of list) {
-    lines.push(`[${r.index}] ${resourceLabel(r)}${d}`);
+    // Web + chat rows carry their own date (page / conversation date), so
+    // the run date isn't appended to them.
+    const noRunDate = r.kind === "web" || r.kind === "chat";
+    lines.push(`[${r.index}] ${resourceLabel(r)}${noRunDate ? "" : d}`);
   }
   return lines.join("\n");
 }
@@ -454,6 +549,81 @@ export function convoLastDate(meta) {
   return prettyDateTime(`${m[1]}T${m[2]}:${m[3]}:${m[4]}Z`);
 }
 
+const EMPTY_SUGGESTIONS = [];
+
+// Which chat source a send would really answer from, or null when that
+// isn't known. `applied` is the backend's `chatbot_applied_binding`
+// snapshot (null = not read since the last change); `picksInFlight`
+// counts source picks whose request hasn't returned; `rows` is the
+// source list.
+//   * a pick still being sent → unknown;
+//   * a live host → what it announced, and only once it has answered
+//     every rebind sent (`settled`): the backend matches each answer to
+//     its request, so a superseded pick or a fallback is an explicit
+//     outcome, not a token guess;
+//   * a cold host → the row the list marks, which is exactly what the
+//     next send's spawn binds (same resolver, by construction).
+// The list's mark alone is NOT confirmation for a live host: it is the
+// requested/default binding, and a live host can keep another one.
+function confirmedChatSource(applied, picksInFlight, rows) {
+  if (picksInFlight > 0 || !applied) return null;
+  if (applied.live) {
+    return applied.announced && applied.settled ? applied.run || null : null;
+  }
+  return rows.find((o) => o.bound)?.run_id || null;
+}
+
+// The empty-transcript copy, by what the vault can actually answer.
+// Honesty is the whole job here: a fast ingest publishes
+// TEXT only, so promising facts/entities at that moment would make the
+// first answer look broken. Falls back to the generic invitation when
+// readiness is unknown (standalone renders, tests).
+function ReadinessBeat({ readiness }) {
+  const tier = readiness?.tier;
+  const generic = (
+    <>
+      Talk about anything — ideas, what's on your mind, or what's
+      in your processed data. The chatbot looks things up in your data
+      when a question needs it, with numbered references back to
+      the records.
+    </>
+  );
+  if (tier !== "fast" && tier !== "full") {
+    return <div data-testid="chatbot-helper-beat-generic">{generic}</div>;
+  }
+  const { fileName, fileCount = 0, deepPassRunning } = readiness;
+  // "notes" / "notes and 2 others" — names the file the user just added
+  // (tree display convention, no extension) without pretending a
+  // multi-file vault is a single one.
+  const subject = fileCount > 1
+    ? `${fileName} and ${fileCount - 1} other${fileCount - 1 === 1 ? "" : "s"}`
+    : fileName;
+  if (tier === "fast") {
+    return (
+      <div data-testid="chatbot-helper-beat-fast">
+        <strong>
+          {subject
+            ? `${subject} ${fileCount > 1 ? "are" : "is"} ready.`
+            : "Your first file is ready."}
+        </strong>{" "}
+        You can ask about what's in the text right now, with numbered
+        references back to the source.{" "}
+        {deepPassRunning
+          ? "Facts, entities and patterns are still being extracted — deeper questions get better answers once that finishes."
+          : "Facts, entities and patterns are extracted in a later pass."}
+      </div>
+    );
+  }
+  return (
+    <div data-testid="chatbot-helper-beat-full">
+      <strong>Your vault is ready.</strong>{" "}
+      Facts, entities and patterns from across your files are searchable
+      now, not just the raw text — answers come back with numbered
+      references to the records they came from.
+    </div>
+  );
+}
+
 // `resolveRunName(runId)` maps a run_id to the same user-visible name
 // the runs pane shows — the rename when one is set, else the 4-letter
 // short_id (App owns the rename source; we never re-derive it here).
@@ -466,12 +636,49 @@ export default function ChatbotHelper({
   // App's single confirm dialog, threaded down (no duplicate modal).
   // Defaults to a no-op so the component renders standalone in tests.
   requestConfirm = () => {},
+  // Draggable width of the open panel (px), owned by App's split state.
+  panelWidth,
+  // Report open/collapsed changes up so App can show/hide the content/chat
+  // splitter and keep its width state in step.
+  onOpenChange = () => {},
+  // A monotonically-increasing counter App bumps to force the panel OPEN
+  // (first-file onboarding: the chat starts minimized on an empty vault and
+  // pops open once the first file is fast-ingested). Bumped once, so a later
+  // user-minimize sticks. Default 0 = never auto-open (standalone/tests).
+  openSignal = 0,
+  // Vault chat-readiness for the first-file beats:
+  // { tier: "empty" | "fast" | "full", fileName, fileCount,
+  //   deepPassRunning }. The panel popping open IS the fast beat — this
+  //   says out loud what that moment means, and what it does NOT yet
+  //   mean (fast publishes text only; facts/entities land later).
+  readiness = null,
+  // Grounded first questions, `[{ id, text }]`. Empty until
+  // extraction has published something to ground them in — App owns that
+  // rule. `suggestionsSource` is the chat source they were read from
+  // (`set:vault` or `file:<key>`); the panel shows them only while it is
+  // confirmed bound to that source.
+  suggestions = EMPTY_SUGGESTIONS,
+  suggestionsSource = null,
   // Attestation is a non-blocking visibility signal surfaced by the
   // top-bar indicator, not a send gate — the real per-connection
   // guarantee is enforced at the transport layer. So the chat panel
   // takes no attestation / mode props.
 }) {
+  // Chat starts MINIMIZED (docked pill) and pops open once the vault has
+  // its first fast-ingested file — App drives that via `openSignal`. On an
+  // empty first-ever launch there's nothing to chat about, so the pill
+  // stays collapsed until a file lands. Collapsing reverts to the pill to
+  // reclaim the width for the content pane.
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    onOpenChange(open);
+  }, [open, onOpenChange]);
+  // Open when App bumps the signal (first file fast-ingested, or a
+  // populated vault at startup). One-shot per bump, so a subsequent
+  // user-minimize is respected rather than immediately re-opened.
+  useEffect(() => {
+    if (openSignal > 0) setOpen(true);
+  }, [openSignal]);
   const [draft, setDraft] = useState("");
   // Conversation/thread picker (#565/#568). `conversations` is the
   // backend list (most-recently-active first — the directory listing
@@ -481,6 +688,15 @@ export default function ChatbotHelper({
   const [conversations, setConversations] = useState([]);
   const [activeConvId, setActiveConvId] = useState(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  // Browser-style nav history across conversations — same model as the
+  // content pane's file Back/Forward. Each entry is a location the user
+  // navigated TO: {convId, turnId?} (turnId set when a chat citation
+  // jumped to a specific message). Explicit navigations (citation click,
+  // picker switch, + New) push; the Back/Forward buttons step the index
+  // without pushing (so they can't create duplicate entries) and truncate
+  // forward history on a new navigation after going Back.
+  const [convHistory, setConvHistory] = useState([]);
+  const [convHistoryIdx, setConvHistoryIdx] = useState(-1);
   // The Source-run picker is now the SAME shared dropdown as the
   // conversation one (req #2/#5), so it has its own open state.
   const [runPickerOpen, setRunPickerOpen] = useState(false);
@@ -513,6 +729,16 @@ export default function ChatbotHelper({
   // panel open and whenever the bound run changes (a rebind = a fresh
   // session emitting a new `chatbot_bound`).
   const [runOptions, setRunOptions] = useState([]);
+  // The live host's applied binding (the backend's snapshot) and the
+  // number of source picks still being sent, kept apart from `boundRun`
+  // (which a pick sets optimistically for the picker's display). Each has
+  // a ref twin so a click handler can check the binding as of NOW.
+  const [appliedBinding, setAppliedBindingState] = useState(null);
+  const appliedRef = useRef(null);
+  const appliedSeqRef = useRef(0);
+  const [picksInFlight, setPicksInFlightState] = useState(0);
+  const picksInFlightRef = useRef(0);
+  const runOptionsRef = useRef([]);
   // Monotonic counter scoping streaming events to the in-flight turn.
   // If a second query is sent (or the conversation is reset) before the
   // first finishes, deltas from the prior sidecar are dropped — defends
@@ -526,6 +752,8 @@ export default function ChatbotHelper({
   // resolution fires from that handler and needs the live bound run —
   // read it from a ref, not the frozen `boundRun` closure.
   const boundRunRef = useRef(null);
+  // Whether that binding was picked by hand ("user") or is the default.
+  const boundSelectionRef = useRef(null);
   // Whether the transcript is scrolled to (near) the bottom. Updated on
   // every scroll; gates the auto-pin so a re-render that isn't new
   // content — a selector rebind, run-list refresh — never yanks the
@@ -538,6 +766,18 @@ export default function ChatbotHelper({
   // persist effect so the initial empty state — or a transient load
   // failure — never clobbers a good saved transcript with [].
   const hydratedRef = useRef(false);
+  // A conversation transition is in flight: the on-mount open, a switch
+  // (picker / Back / Forward / chat citation), a confirmed delete through
+  // its fallback open, or a "+ New" create. Each holds it until its load AND its backend rebind
+  // settle, and no other transition or send may start meanwhile: a late
+  // load or rebind would otherwise land on whichever thread became
+  // active in between (its turns shown, and then saved, under the wrong
+  // id), and a send would start a turn the switch then clears. The ref is
+  // the synchronous guard (a second click can land before the re-render
+  // that disables the controls); the state drives the disabled controls.
+  // Starts held: the on-mount open is the first transition.
+  const convTransitionRef = useRef(true);
+  const [convTransition, setConvTransition] = useState(true);
   // Trailing-throttle handle + the latest {open,turns} it should write.
   // Token deltas on an in-flight turn coalesce into one write per
   // interval (no fsync-per-token) while still persisting the pending
@@ -569,6 +809,32 @@ export default function ChatbotHelper({
 
   const streaming = turns.length > 0
     && turns[turns.length - 1].status === STATUS.streaming;
+  // Conversation-changing actions (send, switch, back/forward, new) wait
+  // while a turn streams or a conversation transition is in flight.
+  const convBusy = streaming || convTransition;
+
+  // Suggested questions belong to one corpus, so they show only while the
+  // chat is confirmed to answer from the source they were read from.
+  const confirmedSource = confirmedChatSource(
+    appliedBinding, picksInFlight, runOptions,
+  );
+  const shownSuggestions =
+    suggestionsSource && suggestionsSource === confirmedSource
+      ? suggestions
+      : EMPTY_SUGGESTIONS;
+
+  // Claim the transition lock; false = another transition holds it and
+  // the caller must not start.
+  function beginConvTransition() {
+    if (convTransitionRef.current) return false;
+    convTransitionRef.current = true;
+    setConvTransition(true);
+    return true;
+  }
+  function endConvTransition() {
+    convTransitionRef.current = false;
+    setConvTransition(false);
+  }
 
   // Append a delta / set fields on the last (in-flight) turn.
   function patchLastTurn(patch) {
@@ -623,9 +889,14 @@ export default function ChatbotHelper({
     if (!resolveResource || !Array.isArray(raw) || raw.length === 0) return;
     Promise.all(
       raw.map((r) =>
-        Promise.resolve(resolveResource(r, runId))
-          .then((res) => (res ? { ...r, ...res } : r))
-          .catch(() => r),
+        // Web + chat citations aren't run-tree vault records — nothing
+        // to resolve; they already carry what they need from the sidecar
+        // (web: url/title; chat: cid/title/chat_date).
+        r.kind === "web" || r.kind === "chat"
+          ? Promise.resolve(r)
+          : Promise.resolve(resolveResource(r, runId))
+              .then((res) => (res ? { ...r, ...res } : r))
+              .catch(() => r),
       ),
     ).then((resolved) => {
       setTurns((prev) =>
@@ -636,12 +907,125 @@ export default function ChatbotHelper({
     });
   }
 
+  // One click path for every citation surface (in-prose [N] and the
+  // resources list): a web citation opens its page in the system
+  // browser via the opener plugin (WKWebView anchors don't leave the
+  // app); anything else routes to the parent's vault navigation.
+  function openResource(r, runId) {
+    if (r && r.kind === "web") {
+      const url = r.url || r.record_id;
+      if (url) openUrl(url).catch((err) => console.error("openUrl failed:", err));
+      return;
+    }
+    // A chat citation opens its source conversation (cite-back) AND
+    // scrolls to the cited message, not a vault file. cid is the immutable
+    // 20-char id the sidecar stamped; fall back to parsing it out of
+    // record_id (chat:<cid>@<turn>).
+    if (r && r.kind === "chat") {
+      const cid = r.cid
+        || (typeof r.record_id === "string"
+            ? r.record_id.replace(/^chat:/, "").split("@")[0]
+            : "");
+      if (cid) navigateToConversation(cid, chatTurnId(r));
+      return;
+    }
+    onOpenResource?.(r, runId);
+  }
+
+  // Switch to a conversation and scroll to `turnId` (a chat citation's
+  // cited message). Same-conversation → scroll directly; otherwise switch
+  // (loads its turns via openConversation) then scroll once rendered. Does
+  // NOT touch history — the caller decides push (navigate) vs step (back/
+  // forward).
+  function applyConvNav(convId, turnId) {
+    if (convId === activeConvIdRef.current) {
+      scrollToTurn(turnId);
+      return;
+    }
+    Promise.resolve(openConversation(convId))
+      .then(() => scrollToTurn(turnId))
+      .catch((err) => console.error("open chat failed:", err));
+  }
+
+  // An explicit conversation navigation (citation click / picker switch /
+  // + New): push a history entry, then apply it. Truncates any forward
+  // history (post-Back divergence) and de-dupes a no-op re-navigation, and
+  // seeds the current location first so Back returns to where we started.
+  function navigateToConversation(convId, turnId = null) {
+    if (!convId || convTransitionRef.current) return;
+    let base = convHistory.slice(0, convHistoryIdx + 1);
+    if (base.length === 0 && activeConvIdRef.current
+        && activeConvIdRef.current !== convId) {
+      base = [{ convId: activeConvIdRef.current, turnId: null }];
+    }
+    const last = base[base.length - 1];
+    if (!(last && last.convId === convId
+          && (last.turnId ?? null) === (turnId ?? null))) {
+      const next = [...base, { convId, turnId: turnId ?? null }];
+      setConvHistory(next);
+      setConvHistoryIdx(next.length - 1);
+    }
+    applyConvNav(convId, turnId);
+  }
+
+  function convNavBack() {
+    if (convHistoryIdx <= 0 || convBusy || convTransitionRef.current) return;
+    const entry = convHistory[convHistoryIdx - 1];
+    setConvHistoryIdx((i) => i - 1);
+    applyConvNav(entry.convId, entry.turnId);
+  }
+
+  function convNavForward() {
+    if (convHistoryIdx >= convHistory.length - 1 || convBusy
+        || convTransitionRef.current) return;
+    const entry = convHistory[convHistoryIdx + 1];
+    setConvHistoryIdx((i) => i + 1);
+    applyConvNav(entry.convId, entry.turnId);
+  }
+
+  // Scroll a turn (`data-turn-id`) into view. The target may not be in the
+  // DOM yet right after a conversation switch (setTurns → React commit is
+  // async), so retry across a few frames until it mounts.
+  function scrollToTurn(turnId, tries = 30) {
+    if (turnId == null) return;
+    const pane = bodyRef.current;
+    const el = pane && pane.querySelector(`[data-turn-id="${turnId}"]`);
+    if (el) {
+      if (typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      // Brief highlight so the eye lands on the right message.
+      el.classList.add("chatbot-helper-turn-cited");
+      window.setTimeout(() => el.classList.remove("chatbot-helper-turn-cited"), 1600);
+      return;
+    }
+    if (tries > 0) {
+      window.requestAnimationFrame(() => scrollToTurn(turnId, tries - 1));
+    }
+  }
+
   // Pull the most-recent-non-empty run list for the selector. Cheap
   // and infrequent (panel open + on rebind); a failure leaves the
   // prior list rather than blanking the control.
   function refreshRuns() {
-    invoke("chatbot_list_runs")
-      .then((rows) => setRunOptions(Array.isArray(rows) ? rows : []))
+    invokeRead("chatbot_list_runs")
+      .then((rows) => {
+        const list = Array.isArray(rows) ? rows : [];
+        runOptionsRef.current = list;
+        setRunOptions(list);
+      })
+      .catch(() => {});
+    // Sequenced: a reply that was in flight when a newer read (or a
+    // `chatbot_bound` announcement) happened is stale and dropped.
+    const seq = ++appliedSeqRef.current;
+    invoke("chatbot_applied_binding")
+      .then((b) => {
+        if (seq !== appliedSeqRef.current) return;
+        if (b && typeof b === "object") {
+          appliedRef.current = b;
+          setAppliedBindingState(b);
+        }
+      })
       .catch(() => {});
   }
 
@@ -652,10 +1036,27 @@ export default function ChatbotHelper({
   // even while the re-spawn's first event is in flight.
   function selectRun(runId) {
     setRunPickerOpen(false);
-    if (!runId || runId === boundRun) return;
+    // Choosing the source the chat is already on still counts when it
+    // got there by default: it becomes a hand pick, which stays put.
+    if (!runId) return;
+    if (runId === boundRun && boundSelectionRef.current === "user") return;
     setBoundRun(runId);
     boundRunRef.current = runId;
-    invoke("chatbot_select_run", { runId }).catch(() => {});
+    boundSelectionRef.current = "user";
+    // Unknown until this request returns and the backend's snapshot says
+    // the host answered it. Counted, not keyed by token: one pick's
+    // outcome can never clear the guard of another still in flight.
+    appliedSeqRef.current += 1;
+    appliedRef.current = null;
+    setAppliedBindingState(null);
+    picksInFlightRef.current += 1;
+    setPicksInFlightState(picksInFlightRef.current);
+    const settle = () => {
+      picksInFlightRef.current -= 1;
+      setPicksInFlightState(picksInFlightRef.current);
+      refreshRuns();
+    };
+    invoke("chatbot_select_run", { runId }).then(settle, settle);
   }
 
   // Toggle the Source-run dropdown; refresh the list on the way OPEN
@@ -708,11 +1109,14 @@ export default function ChatbotHelper({
   // re-issue or touch the panel; an app-restart rehydrate does both).
   function applyLoadedTranscript(saved, { resume, restorePanel }) {
     // A legacy / empty / missing store reads back as a bare [] (the
-    // Rust default) — treat that as turns with the panel closed.
+    // Rust default). The panel is now a permanent surface that DEFAULTS
+    // open, so a fresh/empty store opens it — only a store that
+    // explicitly persisted `open:false` (the user collapsed a real
+    // session) comes back collapsed.
     const data =
       saved && !Array.isArray(saved)
         ? saved
-        : { open: false, turns: Array.isArray(saved) ? saved : [] };
+        : { open: true, turns: Array.isArray(saved) ? saved : [] };
     const rows = Array.isArray(data.turns) ? data.turns : [];
     // Only the LAST turn can be in-flight. If it was persisted
     // `streaming`, the window was closed mid-generation: the sidecar (a
@@ -797,8 +1201,9 @@ export default function ChatbotHelper({
             const refs = Array.isArray(t.resources) ? t.resources : [];
             if (refs.length > 0) {
               asst.cited_refs = refs.map((r) => ({
-                kind: r.kind, record_id: r.record_id,
+                kind: r.kind, record_id: r.record_id, fingerprint: r.fingerprint,
               }));
+              asst.cited_run = t.runId || null;
             }
             msgs.push(asst);
           }
@@ -826,6 +1231,7 @@ export default function ChatbotHelper({
             return invoke("chatbot", {
               query: restored[resumeIdx].q,
               history,
+              convoTurnId: restored[resumeIdx].id,
             });
           })
           .then((turnId) => {
@@ -841,10 +1247,14 @@ export default function ChatbotHelper({
           });
       }
     }
-    // Restore panel visibility only on an app-restart rehydrate: open
-    // before close → open on relaunch. A switch keeps the panel as-is
-    // (the user is interacting with it).
-    if (restorePanel && data.open) setOpen(true);
+    // Restore panel visibility only on an app-restart rehydrate. The
+    // Startup open/collapsed is driven by vault state (App's openSignal:
+    // minimized on an empty vault, open once a file is fast-ingested), NOT
+    // persisted per-conversation — a collapse never carries across a
+    // restart. So restore only ever OPENS (a conversation the user had open
+    // reopens open); it never force-collapses, which would fight the
+    // vault-driven open. A switch keeps the panel as-is.
+    if (restorePanel && data.open === true) setOpen(true);
   }
 
   // Mount: discover conversations (the directory listing IS the source
@@ -882,13 +1292,14 @@ export default function ChatbotHelper({
           // message reads it (no forced launch-time process).
           const data =
             saved && !Array.isArray(saved) ? saved : { turns: [] };
-          invoke("chatbot_set_active_conversation", {
+          return invoke("chatbot_set_active_conversation", {
             id: active.id,
-            runId: lastRunIdOf(data.turns),
+            ...lastSourceOf(data.turns),
           }).catch(() => {});
         });
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(endConvTransition);
     // Mount-once: same intentional `[]` pattern as App.jsx's bootstrap.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -897,17 +1308,23 @@ export default function ChatbotHelper({
   // for "talking about" when a thread is opened/switched. Null when the
   // thread is empty or its turns predate run-pinning (keeps the
   // current/default binding rather than forcing an unknown one).
-  function lastRunIdOf(turns) {
+  // `runPicked` is false only when that turn recorded its source as not
+  // picked by hand; older turns recorded nothing and count as a pick.
+  function lastSourceOf(turns) {
     const rows = Array.isArray(turns) ? turns : [];
     for (let i = rows.length - 1; i >= 0; i--) {
-      if (rows[i] && rows[i].runId) return rows[i].runId;
+      if (rows[i] && rows[i].runId) {
+        return { runId: rows[i].runId, runPicked: rows[i].runPicked !== false };
+      }
     }
-    return null;
+    return { runId: null, runPicked: true };
   }
 
   // Load + apply a conversation's transcript, then scope telemetry +
-  // the run binding to it. Shared by switch / new / delete-fallback.
-  function openConversation(id) {
+  // the run binding to it. The caller must hold the transition lock:
+  // openConversation (switch) takes it here; delete holds it from
+  // confirmation through this fallback open.
+  function loadAndBindConversation(id) {
     setActiveConvId(id);
     activeConvIdRef.current = id;
     return Promise.resolve(invoke("chatbot_load_conversation", { id }))
@@ -916,10 +1333,17 @@ export default function ChatbotHelper({
         const data = saved && !Array.isArray(saved) ? saved : { turns: [] };
         return invoke("chatbot_set_active_conversation", {
           id,
-          runId: lastRunIdOf(data.turns),
+          ...lastSourceOf(data.turns),
         }).catch(() => {});
       })
       .catch(() => {});
+  }
+
+  // Switch (picker / Back / Forward / citation) under the transition
+  // lock; refused while another transition holds it.
+  function openConversation(id) {
+    if (!beginConvTransition()) return Promise.resolve();
+    return loadAndBindConversation(id).finally(endConvTransition);
   }
 
   // Re-pull the conversation list from the backend. Ordering is
@@ -952,8 +1376,9 @@ export default function ChatbotHelper({
   // turn in the wrong thread.
   function switchConversation(id) {
     setPickerOpen(false);
-    if (!id || id === activeConvId || streaming) return;
-    openConversation(id);
+    if (!id || id === activeConvId || convBusy) return;
+    // Route through history so Back/Forward can retrace picker switches too.
+    navigateToConversation(id, null);
   }
 
   // "+ New conversation": the backend mints a fresh dir, makes it
@@ -962,7 +1387,8 @@ export default function ChatbotHelper({
   // transcript.
   function newConversation() {
     setPickerOpen(false);
-    if (streaming) return;
+    if (streaming || !beginConvTransition()) return;
+    const prior = activeConvIdRef.current;
     Promise.resolve(invoke("chatbot_new_conversation"))
       .then((meta) => {
         if (!meta) return;
@@ -973,8 +1399,18 @@ export default function ChatbotHelper({
           { open: true, turns: [] },
           { resume: false, restorePanel: false },
         );
+        // Record the new thread as a nav location (seed the prior one so
+        // Back returns to it).
+        let base = convHistory.slice(0, convHistoryIdx + 1);
+        if (base.length === 0 && prior && prior !== meta.id) {
+          base = [{ convId: prior, turnId: null }];
+        }
+        const next = [...base, { convId: meta.id, turnId: null }];
+        setConvHistory(next);
+        setConvHistoryIdx(next.length - 1);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(endConvTransition);
   }
 
   // Inline rename = a cosmetic alias (run-style). The conversation is
@@ -1025,13 +1461,22 @@ export default function ChatbotHelper({
         `${convoLastDate(meta)}) and its full history will be ` +
         `permanently removed. This can't be undone.`,
       confirmLabel: "Yes, delete",
+      // Holds the transition lock from confirmation until the fallback
+      // is loaded and bound: the backend delete rebinds to its fallback,
+      // and the dialog can be dismissed while this runs, so the panel
+      // must not let New or a switch interleave.
       onConfirm: async () => {
-        const active = await invoke("chatbot_delete_conversation", {
-          id: meta.id,
-        });
-        const list = await invoke("chatbot_list_conversations");
-        setConversations(Array.isArray(list) ? list : []);
-        if (active?.id) await openConversation(active.id);
+        if (!beginConvTransition()) return;
+        try {
+          const active = await invoke("chatbot_delete_conversation", {
+            id: meta.id,
+          });
+          const list = await invoke("chatbot_list_conversations");
+          setConversations(Array.isArray(list) ? list : []);
+          if (active?.id) await loadAndBindConversation(active.id);
+        } finally {
+          endConvTransition();
+        }
       },
     });
   }
@@ -1141,6 +1586,14 @@ export default function ChatbotHelper({
         // current-run mark tracks the real binding.
         setBoundRun(payload.run || null);
         boundRunRef.current = payload.run || null;
+        boundSelectionRef.current = payload.selection || null;
+        // The binding moved. The event itself isn't trusted for that (it
+        // carries no host or request identity): drop the snapshot and
+        // re-read it from the backend, which records only the installed
+        // host's answers.
+        appliedSeqRef.current += 1;
+        appliedRef.current = null;
+        setAppliedBindingState(null);
         refreshRuns();
         break;
       case "chatbot_thinking":
@@ -1175,25 +1628,40 @@ export default function ChatbotHelper({
           thinking: false,
         }));
         break;
-      case "chatbot_retrieving":
+      case "chatbot_retrieving": {
+        // A web_search hop labels itself distinctly ("Searching the
+        // web…") — the user-visible signal that this query text is
+        // leaving the machine, part of the tool's privacy surface.
+        const isWeb = payload.tool === "web_search";
         patchLastTurn((t) => ({
           ...t,
           retrieving: true,
           retrievingQuery: payload.query || "",
+          retrievingWeb: isWeb,
+          // Which tools ran this turn — drives the empty-resources
+          // provenance below (a web miss must not read as "nothing in
+          // your data" and vice versa).
+          searchedWeb: !!t.searchedWeb || isWeb,
+          searchedVault: !!t.searchedVault || !isWeb,
           // Per-turn audit trail of every dispatched lookup's
           // `describe(call)` string. The live status line shows only
           // the LAST one (the call currently running); the post-turn
           // "[+]" affordance lets the user expand the full sequence,
           // so a multi-hop ReAct turn doesn't hide what the model
           // actually did. Empty string entries (a tool-call validate
-          // failure) get filtered out by the renderer.
+          // failure) get filtered out by the renderer. Web lookups
+          // are prefixed so the audit trail shows which hops left
+          // the machine.
           lookupLog: [
             ...(Array.isArray(t.lookupLog) ? t.lookupLog : []),
-            payload.query || "",
+            payload.query
+              ? (isWeb ? `web: ${payload.query}` : payload.query)
+              : "",
           ],
           thinking: false,
         }));
         break;
+      }
       case "chatbot_done": {
         // null → no lookup fired (pure conversation, no block).
         // [] → tool ran, matched nothing (explicit empty state).
@@ -1223,6 +1691,11 @@ export default function ChatbotHelper({
           thinking: false,
           status: STATUS.done,
           runId: pinnedRun,
+          // Whether that source was picked by hand: reopening restores
+          // only a hand pick as a pick (older hosts don't say).
+          ...(payload.selection
+            ? { runPicked: payload.selection === "user" }
+            : {}),
           refused,
           // Wall-clock turn duration from send → done, surfaced post-
           // turn next to the "[+]" lookup-log toggle. Computed once at
@@ -1293,9 +1766,13 @@ export default function ChatbotHelper({
   const attestBlocked = false;
   const attestBlockReason = undefined;
 
-  function sendQuery() {
-    const q = draft.trim();
-    if (!q || streaming || attestBlocked) return;
+  // `explicitText` lets a suggestion chip send its question directly —
+  // setDraft() then sendQuery() would read the pre-update draft. Guarded
+  // on `typeof` because sendQuery is also used bare as an onClick
+  // handler, which would otherwise pass a click event in here.
+  function sendQuery(explicitText) {
+    const q = (typeof explicitText === "string" ? explicitText : draft).trim();
+    if (!q || streaming || convTransitionRef.current || attestBlocked) return;
     queryIdRef.current += 1;
     activeQueryIdRef.current = queryIdRef.current;
     // Unknown until the command returns the assigned id; the fence is
@@ -1321,14 +1798,16 @@ export default function ChatbotHelper({
         // turn's accumulator at brackets [1..K]. Lets the user follow
         // up with "tell me more about [3]" and have the bracket
         // resolve to the same record without a fresh search. Only
-        // the structural keys travel (kind, record_id) — preview
-        // text stays on the UI and the backend re-fetches the
-        // records from the bound store.
+        // the keys travel (kind, record_id) with the fingerprint the
+        // host checks the re-fetched record against; it re-fetches from
+        // the bound store only when that is the turn's own source
+        // (`cited_run`).
         const refs = Array.isArray(t.resources) ? t.resources : [];
         if (refs.length > 0) {
           asst.cited_refs = refs.map((r) => ({
-            kind: r.kind, record_id: r.record_id,
+            kind: r.kind, record_id: r.record_id, fingerprint: r.fingerprint,
           }));
+          asst.cited_run = t.runId || null;
         }
         msgs.push(asst);
       }
@@ -1363,7 +1842,10 @@ export default function ChatbotHelper({
       },
     ]);
     setDraft("");
-    invoke("chatbot", { query: q, history })
+    // convoTurnId = this turn's transcript id (queryIdRef) so the
+    // after-response chat ingest keys the vault row on the exact turn,
+    // even though the streaming turn is already persisted (#1181).
+    invoke("chatbot", { query: q, history, convoTurnId: queryIdRef.current })
       .then((turnId) => {
         if (typeof turnId === "number") expectedTurnIdRef.current = turnId;
       })
@@ -1434,7 +1916,11 @@ export default function ChatbotHelper({
   }
 
   return (
-    <div className="chatbot-helper-panel" data-testid="chatbot-helper-panel">
+    <div
+      className="chatbot-helper-panel"
+      data-testid="chatbot-helper-panel"
+      style={panelWidth ? { flex: "0 0 auto", width: panelWidth } : undefined}
+    >
       <header
         className="chatbot-helper-header"
         onClick={onHeaderClick}
@@ -1450,6 +1936,28 @@ export default function ChatbotHelper({
           <div className="chatbot-helper-title">Chat About Your Data</div>
         </div>
         <div className="chatbot-helper-header-actions">
+          <button
+            type="button"
+            className="chatbot-helper-nav-btn"
+            disabled={convHistoryIdx <= 0 || convBusy}
+            onClick={(e) => { e.stopPropagation(); convNavBack(); }}
+            aria-label="Back"
+            title="Back"
+            data-testid="chatbot-helper-nav-back"
+          >
+            ‹
+          </button>
+          <button
+            type="button"
+            className="chatbot-helper-nav-btn"
+            disabled={convHistoryIdx >= convHistory.length - 1 || convBusy}
+            onClick={(e) => { e.stopPropagation(); convNavForward(); }}
+            aria-label="Forward"
+            title="Forward"
+            data-testid="chatbot-helper-nav-forward"
+          >
+            ›
+          </button>
           <button
             type="button"
             className="chatbot-helper-close"
@@ -1472,7 +1980,7 @@ export default function ChatbotHelper({
       {/* Source-run + Conversation pickers — the SAME shared
           MetaDropdown (req #2/#5), one 2-line look, stacked under the
           header. The run variant omits the conversation-only per-row
-          ✎/✕ + "+ New" header; both read as a set by construction. */}
+          ✎/✕ and the "+ New" button; both read as a set by construction. */}
       {runOptions.length > 0 ? (
         (() => {
           // Current run: the bound run when it's in the list, else the
@@ -1484,7 +1992,7 @@ export default function ChatbotHelper({
           const curOpt = runOptions.find((o) => o.run_id === curRun);
           return (
             <MetaDropdown
-              barLabel="Source run"
+              barLabel="Source"
               barClass="chatbot-helper-runbar"
               barTestId="chatbot-helper-runbar"
               tidPrefix="chatbot-helper-run"
@@ -1535,7 +2043,7 @@ export default function ChatbotHelper({
         // text so the corpus is never hidden; otherwise just the
         // label, awaiting the list.
         <div className="chatbot-helper-mdbar chatbot-helper-runbar">
-          <span className="chatbot-helper-mdbar-label">Source run</span>
+          <span className="chatbot-helper-mdbar-label">Source</span>
           {boundRun && (
             <div
               className="chatbot-helper-subtitle"
@@ -1556,11 +2064,24 @@ export default function ChatbotHelper({
             barClass="chatbot-helper-threadbar"
             barTestId="chatbot-helper-threadbar"
             tidPrefix="chatbot-helper-thread"
-            disabled={streaming}
+            disabled={convBusy}
             open={pickerOpen}
             onToggle={togglePicker}
             onClose={() => setPickerOpen(false)}
             placeholder="conversation"
+            trailing={
+              <button
+                type="button"
+                className="chatbot-helper-threadnew"
+                onClick={newConversation}
+                disabled={convBusy}
+                aria-label="New conversation"
+                title="New conversation"
+                data-testid="chatbot-helper-threadnew"
+              >
+                + New
+              </button>
+            }
             selected={
               a
                 ? {
@@ -1575,14 +2096,6 @@ export default function ChatbotHelper({
                 : null
             }
           >
-            <button
-              type="button"
-              className="chatbot-helper-threadnew"
-              onClick={newConversation}
-              data-testid="chatbot-helper-threadnew"
-            >
-              + New conversation
-            </button>
             {conversations.map((c) => (
               <div
                 key={c.id}
@@ -1656,10 +2169,50 @@ export default function ChatbotHelper({
       >
         {turns.length === 0 && (
           <div className="chatbot-helper-empty">
-            Talk about anything — ideas, what's on your mind, or what's
-            in your processed data. The chatbot looks things up in your data
-            when a question needs it, with numbered references back to
-            the records.
+            {/* The first-file readiness beat. Scoped to an
+                empty transcript: it's onboarding, not chrome — once the
+                user has asked anything, the panel owes them answers, not
+                status. The two transitions (fast ingest, consolidation)
+                already happen silently; this narrates them at the one
+                moment the user is looking at a blank composer and
+                wondering what they can ask. */}
+            <ReadinessBeat readiness={readiness} />
+            {shownSuggestions.length > 0 && (
+              <div
+                className="chatbot-helper-suggestions"
+                data-testid="chatbot-helper-suggestions"
+              >
+                <div className="chatbot-helper-suggestions-label">
+                  Try asking:
+                </div>
+                {shownSuggestions.map((sg) => (
+                  <button
+                    key={sg.id}
+                    type="button"
+                    className="chatbot-helper-suggestion"
+                    // One click to the first grounded answer — the whole
+                    // point is to let the user EXPERIENCE retrieval, so
+                    // it sends rather than just filling the composer.
+                    onClick={() => {
+                      // Re-checked at send from the refs: the binding can
+                      // move between this render and the click.
+                      const now = confirmedChatSource(
+                        appliedRef.current,
+                        picksInFlightRef.current,
+                        runOptionsRef.current,
+                      );
+                      if (now !== suggestionsSource) return;
+                      sendQuery(sg.text);
+                    }}
+                    // Same gate as the Send button: a chip IS a send, so
+                    // it waits out a stream or a conversation transition.
+                    disabled={convBusy || attestBlocked}
+                  >
+                    {sg.text}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
         {turns.map((t) => {
@@ -1692,7 +2245,7 @@ export default function ChatbotHelper({
           // copied text + the in-body [N] hover. "" → omitted.
           const refDate = runRefDate(t.runId, runOptions);
           return (
-          <div className="chatbot-helper-turn" key={t.id}>
+          <div className="chatbot-helper-turn" key={t.id} data-turn-id={t.id}>
             <div className="chatbot-helper-q" data-testid="chatbot-helper-q">
               {t.q}
             </div>
@@ -1708,7 +2261,7 @@ export default function ChatbotHelper({
                     data-testid="chatbot-helper-retrieving"
                   >
                     <span className="chatbot-helper-caret" aria-hidden="true">▌</span>
-                    {" "}Searching your data
+                    {" "}{t.retrievingWeb ? "Searching the web" : "Searching your data"}
                     {t.retrievingQuery ? ` for “${t.retrievingQuery}”` : ""}…
                   </div>
                 )}
@@ -1727,11 +2280,10 @@ export default function ChatbotHelper({
                       view.answer,
                       view.resources,
                       // The SAME ref-click the resource chip fires
-                      // (onOpenResource → handleMarkdownNavigate →
-                      // resolveCitation → scroll/highlight), against
-                      // this turn's OWN pinned run (#559). Reuse, not
-                      // a parallel path.
-                      (res) => onOpenResource?.(res, t.runId || null),
+                      // (openResource → vault navigation, or browser
+                      // for a web citation), against this turn's OWN
+                      // pinned run (#559). Reuse, not a parallel path.
+                      (res) => openResource(res, t.runId || null),
                       refDate,
                     )}
                     {t.status === STATUS.streaming && !t.retrieving && (
@@ -1798,8 +2350,15 @@ export default function ChatbotHelper({
                   className="chatbot-helper-resources"
                   data-testid="chatbot-helper-resources"
                 >
+                  {/* Title stays honest about where citations came
+                      from: all-web → the web; mixed → both; else the
+                      classic your-data heading. */}
                   <div className="chatbot-helper-refs-title">
-                    Resources from your data
+                    {view.resources.every((r) => r.kind === "web")
+                      ? "Sources from the web"
+                      : view.resources.some((r) => r.kind === "web")
+                        ? "Sources"
+                        : "Resources from your data"}
                   </div>
                   {/* This message's OWN source, by the exact name the
                       "Source run" selector uses for it (shared
@@ -1807,8 +2366,9 @@ export default function ChatbotHelper({
                       `runId`, NOT the live selection — different
                       messages in one thread can be grounded in
                       different sources, and each must say which.
-                      Omitted for a legacy turn with no pinned run. */}
-                  {sourceLabel && (
+                      Omitted for a legacy turn with no pinned run —
+                      and for an all-web reply, which no run grounded. */}
+                  {sourceLabel && !view.resources.every((r) => r.kind === "web") && (
                     <div
                       className="chatbot-helper-refs-source"
                       data-testid="chatbot-helper-refs-source"
@@ -1834,9 +2394,12 @@ export default function ChatbotHelper({
                         // selector, which is exactly what made old refs
                         // dead/mis-targeted. `t.runId` travels with the
                         // message so the click always lands in the run
-                        // that produced the citation.
-                        onOpen={() => onOpenResource?.(r, t.runId || null)}
-                        date={refDate}
+                        // that produced the citation. Web citations
+                        // branch to the browser inside openResource.
+                        onOpen={() => openResource(r, t.runId || null)}
+                        // The date line is the corpus-processed day —
+                        // meaningless for a web page; omit it there.
+                        date={r.kind === "web" ? "" : refDate}
                       />
                     ))}
                   </ol>
@@ -1846,7 +2409,14 @@ export default function ChatbotHelper({
                   className="chatbot-helper-resources-empty"
                   data-testid="chatbot-helper-resources-empty"
                 >
-                  No matching resources in your data.
+                  {/* Provenance-honest empty state: name what actually
+                      came up empty. Web-only turns must not claim the
+                      miss was in the user's data (and vice versa). */}
+                  {t.searchedWeb && t.searchedVault
+                    ? "No matching resources in your data or from the web."
+                    : t.searchedWeb
+                      ? "The web search returned no results."
+                      : "No matching resources in your data."}
                 </div>
               )
             )}
@@ -1874,7 +2444,7 @@ export default function ChatbotHelper({
         <textarea
           ref={inputRef}
           className="chatbot-helper-input"
-          placeholder="Talk to your data, or just chat…"
+          placeholder="Ask about your data, or just chat…"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
@@ -1907,7 +2477,7 @@ export default function ChatbotHelper({
             type="button"
             className="chatbot-helper-send"
             onClick={sendQuery}
-            disabled={!draft.trim() || attestBlocked}
+            disabled={!draft.trim() || convTransition || attestBlocked}
             title={attestBlockReason}
             aria-label="Send"
             data-testid="chatbot-helper-send"

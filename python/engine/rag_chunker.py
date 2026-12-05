@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from engine.ingestor import Document
+from engine.schema import Document
 from engine.tokens import CHARS_PER_TOKEN, count_tokens
 
 

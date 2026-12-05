@@ -20,7 +20,7 @@ import json
 import pytest
 
 
-from engine.llm import strip_fences
+from engine.common.utils import strip_fences
 
 
 # ── Parser symptom: malformed garbage-token JSON is rejected ────────────────

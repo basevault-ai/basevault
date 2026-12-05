@@ -58,7 +58,8 @@ from engine.chatbot_tools import (
     parse_tool_call,
     validate_tool_call,
 )
-from engine.llm import Mode, stage_scope
+from engine.llm_log import stage_scope
+from engine.models import Mode
 from engine.rag_vector_store import open_store
 from engine.retrieval import RetrievedRecord
 from engine.shareable import StoreStats
@@ -345,12 +346,12 @@ class TurnContext:
     session_id: str
     store_path: Path | None
     bound_run: str | None
-    chatbot_config: dict   # {"model": str, "reasoning": bool}
+    chatbot_config: dict   # {"model": str, "reasoning": bool, "web_search": bool}
     tracked_complete: _TrackedComplete
     emit: Callable[..., None]            # emit(event, **payload)
     # Per-mode model + provider kwargs the sidecar pre-resolves and the
     # loop splats into every ``tracked_complete`` call this turn —
-    # ``{model, mode}`` on LOCAL, ``{model, mode, _force_model_id}`` on
+    # ``{model, mode}`` on LOCAL, ``{model, mode}`` on
     # the attested cloud path. Empty (the default) keeps the historical
     # cloud-shaped kwargs at the call sites so a ctx built without
     # resolving mode (older tests) behaves exactly as before.
@@ -362,6 +363,12 @@ class TurnContext:
     # ``Mode.TEE`` — the attested cloud path — the fail-safe baseline
     # for tests / callers that don't resolve mode themselves.
     mode: Mode = Mode.TEE
+    # The turn's dense-KNN query embed, injected by the chat job's
+    # composition root (``jobs.chat_job``): the EMBEDDINGS phase run as
+    # a STEP of the chat job under the job's one env — same job
+    # identity, same persistence policy, no separate embed job. None →
+    # dispatch fails loud if a lookup needs a vector.
+    embed_texts: Callable[[list[str]], list[list[float]]] | None = None
     on_tool_call: Callable[[ToolCall, int], None] = lambda *a, **k: None
     # Prior-turn cited records seeded into this turn's accumulator at
     # positions ``[1..K]`` (K = len(seed_records) ≤ ``CARRYOVER_CAP``).
@@ -547,6 +554,8 @@ def _build_prompt(
     persona: str, ctx: TurnContext,
     acc: list[RetrievedRecord],
     lookups_remaining: int, previous_attempts: list[str],
+    vault_searched: bool = False, web_searched: bool = False,
+    today: str | None = None,
 ) -> list[dict]:
     """Dispatch to the right prompt builder for the current call's
     persona. ``acc`` / ``previous_attempts`` are unused on the first
@@ -556,18 +565,27 @@ def _build_prompt(
     along via the JSON snapshot of its previous attempts — no
     separate sidebar bullet needed.
     """
+    web = bool(ctx.chatbot_config.get("web_search"))
     if persona == "decision":
-        return build_chat_prompt(ctx.query, ctx.history)
+        return build_chat_prompt(
+            ctx.query, ctx.history, web_search=web, today=today,
+        )
     if persona == "grounded_decision":
         return build_grounded_decision_prompt(
             ctx.query, acc, ctx.history,
             lookups_remaining=lookups_remaining,
             previous_attempts=previous_attempts or None,
+            web_search=web,
+            vault_searched=vault_searched, web_searched=web_searched,
+            today=today,
         )
     # grounded_final
     return build_grounded_prompt(
         ctx.query, acc, ctx.history,
         previous_attempts=previous_attempts or None,
+        web_search=web,
+        vault_searched=vault_searched, web_searched=web_searched,
+        today=today,
     )
 
 
@@ -631,6 +649,15 @@ def run(ctx: TurnContext) -> TurnResult:
     # the persona is forced to ``grounded_final`` so the turn ends in a
     # real answer rather than another doomed tool attempt.
     parse_failures = 0
+    # Which tools have actually dispatched this turn — drives the
+    # empty-CONTEXT marker's provenance (a web-only miss must not read
+    # as a vault miss, and vice versa).
+    vault_searched = False
+    web_searched = False
+    # Today's date, pinned ONCE at turn start (stable across the turn's
+    # hops) and stated in every hop's system prompt — without it the
+    # model's "now" is its training cutoff.
+    today = time.strftime("%Y-%m-%d")
     answer = ""
     full_reply = ""
     # Captured across iterations so the trailing single-emit fallback
@@ -667,6 +694,7 @@ def run(ctx: TurnContext) -> TurnResult:
 
         prompt = _build_prompt(
             persona, ctx, acc, lookups_remaining, previous_attempts,
+            vault_searched, web_searched, today,
         )
 
         category = (
@@ -699,7 +727,6 @@ def run(ctx: TurnContext) -> TurnResult:
             **(ctx.complete_kwargs or {
                 "model": ctx.chatbot_config["model"],
                 "mode": Mode.TEE,
-                "_force_model_id": True,
             }),
         }
 
@@ -843,6 +870,12 @@ def run(ctx: TurnContext) -> TurnResult:
             call = validate_tool_call(
                 raw_call, default_k=default_k, max_count=max_count,
                 max_lookups=max_lookups,
+                # The user's opt-in web-search setting. False rejects a
+                # ``web_search`` call outright — the enforcement side of
+                # "disabled means no web egress, period".
+                web_search_enabled=bool(
+                    ctx.chatbot_config.get("web_search")
+                ),
             )
         except ToolCallError:
             # Malformed tool call: degrade gracefully — no dispatch, no
@@ -884,8 +917,9 @@ def run(ctx: TurnContext) -> TurnResult:
         # The hop_diag entry is still appended so the marker reflects
         # the lookup intent + the no-binding skip-reason — the
         # store_open_latency / dispatch_latency / union_size stay None
-        # because no dispatch fired.
-        if call is not None and ctx.store_path is None:
+        # because no dispatch fired. Vault search only: a web_search
+        # call needs no corpus and dispatches below regardless.
+        if call is not None and call.tool == "search" and ctx.store_path is None:
             emit("chatbot_chunk", delta=NO_CORPUS_REFUSAL_TEXT)
             hop_diag["store_open_latency_ms"] = None
             hop_diag["dispatch_latency_ms"] = None
@@ -921,12 +955,32 @@ def run(ctx: TurnContext) -> TurnResult:
             tool=(call.tool if call else ""),
             query=call_desc,
         )
-        emit("chatbot_retrieving", query=call_desc)
+        # ``tool`` rides along so the UI can label a web hop distinctly
+        # ("Searching the web for …") — the user-visible signal that a
+        # query is leaving the machine, part of the tool's privacy
+        # surface. Older UI builds ignore the extra field.
+        emit(
+            "chatbot_retrieving",
+            query=call_desc,
+            tool=(call.tool if call else ""),
+        )
 
         retrieved: list[RetrievedRecord] = []
         store_open_ms: float | None = None
         dispatch_ms: float | None = None
-        if call is not None and ctx.store_path is not None:
+        if call is not None and call.tool == "web_search":
+            # Web search needs no store — the dispatcher performs the
+            # outbound Brave Search call and fails soft to [] on any web
+            # failure, so the turn continues either way.
+            web_searched = True
+            _t_retrieve = time.monotonic()
+            retrieved = dispatch(
+                call, store=None, mode=ctx.mode,
+                diag_sink=hop_diag.update,
+            )
+            dispatch_ms = (time.monotonic() - _t_retrieve) * 1000.0
+        elif call is not None and ctx.store_path is not None:
+            vault_searched = True
             _t_open = time.monotonic()
             with open_store(ctx.store_path) as store:
                 store_open_ms = (time.monotonic() - _t_open) * 1000.0
@@ -948,14 +1002,16 @@ def run(ctx: TurnContext) -> TurnResult:
                     retrieved = dispatch(
                         call,
                         store=store,
-                        # Session's resolved mode (slice B); the query
-                        # embed inside dispatch already routes by mode
-                        # via slice A's embed chokepoint, and a future
+                        # Session's resolved mode (slice B); a future
                         # local cross-encoder reranker will key off
                         # this too — passing it now keeps the dispatch
                         # surface forward-correct instead of pinning
                         # cloud on every retrieval.
                         mode=ctx.mode,
+                        # The turn's query-embed step (the chat job's
+                        # own EMBEDDINGS work, injected by the job's
+                        # composition root).
+                        embed_texts=ctx.embed_texts,
                         # Per-hop sink: each hop fires its own sink so
                         # dispatch's per-call diag (including the new
                         # per_lookup_diag list) lands in THIS hop_diag,

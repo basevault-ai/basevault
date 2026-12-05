@@ -109,6 +109,32 @@ describe("AttestationPanel — top-level state", () => {
     );
     expect(getByTestId("attestation-failed")).toBeTruthy();
   });
+
+  // #1135: a cold-start host-not-ready result (transient) must render the soft
+  // ⏳ "re-checking" line, NOT the hard-red "attestation failed" line. Shape
+  // mirrors Rust's attest_host_failure(..., transient=true): ok:false, no
+  // enclaves/router, transient:true.
+  it("renders soft ⏳ (not red) for a transient host-not-ready result", () => {
+    const status = {
+      provider: "tinfoil",
+      model: "gpt-oss-120b",
+      ok: false,
+      transient: true,
+      fingerprint: null,
+      error: "host exited before attestation completed",
+      ts: 0,
+      constituents: [],
+      router: null,
+      enclaves: [],
+      failure_class: "router_down",
+    };
+    const { getByTestId, queryByTestId } = render(
+      <AttestationPanel status={status} checking={false} />
+    );
+    expect(getByTestId("attestation-transient")).toBeTruthy();
+    // The hard-red failure line must NOT show for a transient.
+    expect(queryByTestId("attestation-failed")).toBeNull();
+  });
 });
 
 describe("AttestationPanel — Recheck", () => {

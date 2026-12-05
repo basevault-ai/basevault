@@ -31,9 +31,10 @@ from __future__ import annotations
 
 
 
-from engine import llm  # noqa: E402
-from engine import runner  # noqa: E402
+from engine import llm_log  # noqa: E402
 
+from engine import run_stats  # noqa: E402
+from engine.common import status  # noqa: E402
 from engine.tests._streaming_stubs import (  # noqa: E402
     _StubChunk,
     _StubChunkChoice,
@@ -114,7 +115,7 @@ class TestOutcomeLabel:
                 "message": "wall-clock timeout after 7300.0s (limit 7200s)",
             },
         }
-        assert runner._classify_outcome(rec) == runner.OUTCOME_TIMEOUT_LOAD
+        assert run_stats._classify_outcome(rec) == status.OUTCOME_TIMEOUT_LOAD
 
 
 # ── complete() wiring on the TEE provider ───────────────────────────────────
@@ -126,15 +127,15 @@ class TestCompleteWiringModeAgnostic:
     an over-bound stream."""
 
     def setup_method(self):
-        llm.reset_stat_records()
-        llm.clear_skipped()
-        self._prev_stage = llm._current_stage
-        llm.set_stage("extract")
+        llm_log.reset_stat_records()
+        llm_log.clear_skipped()
+        self._prev_stage = llm_log.get_current_stage()
+        llm_log.set_stage("extract")
 
     def teardown_method(self):
-        llm.set_stage(self._prev_stage)
-        llm.reset_stat_records()
-        llm.clear_skipped()
+        llm_log.set_stage(self._prev_stage)
+        llm_log.reset_stat_records()
+        llm_log.clear_skipped()
 
 
 # ── complete() wiring, local per-chunk path (Ollama) ──────────────────────────
@@ -147,11 +148,11 @@ class TestCompleteWiringLocal:
     that copy against drift (Ollama; MLX shares the identical pattern)."""
 
     def setup_method(self):
-        llm.reset_stat_records()
-        self._prev_stage = llm._current_stage
-        llm.set_stage("extract")
+        llm_log.reset_stat_records()
+        self._prev_stage = llm_log.get_current_stage()
+        llm_log.set_stage("extract")
 
     def teardown_method(self):
-        llm.set_stage(self._prev_stage)
-        llm.reset_stat_records()
+        llm_log.set_stage(self._prev_stage)
+        llm_log.reset_stat_records()
 

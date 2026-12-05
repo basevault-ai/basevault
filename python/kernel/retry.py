@@ -165,8 +165,8 @@ class RetryPolicy:
                 if RetryType.MODEL_FALLBACK not in relevant_retries:
                     return RetryType.MODEL_FALLBACK
 
-                if phase == PhaseName.INGESTION:
-                    # No further degradation can be done for Ingestion / Vision. Give up.
+                if phase == PhaseName.INGESTION_VISION:
+                    # No further degradation can be done for Vision. Give up.
                     return RetryType.NO_RETRY
                 else:
                     if relevant_retries.count(RetryType.SAMPLE) < 3:

@@ -29,14 +29,14 @@ function stubInvoke(canned = {}) {
     // list, a dict-of-lists, or a payload object. Returning empty
     // shapes lets components render their "no data yet" states without
     // throwing.
-    if (cmd === "read_run_facts_for_topic") return [];
-    if (cmd === "read_run_facts_all") return {};
-    if (cmd === "read_run_patterns_for_topic") return [];
-    if (cmd === "read_run_patterns_all") return {};
-    if (cmd === "read_run_entities") return null;
-    if (cmd === "read_run_entity") return null;
-    if (cmd === "read_run_insights") return null;
-    if (cmd === "read_run_actions") return null;
+    if (cmd === "read_source_facts_for_topic") return [];
+    if (cmd === "read_source_facts_all") return {};
+    if (cmd === "read_source_patterns_for_topic") return [];
+    if (cmd === "read_source_patterns_all") return {};
+    if (cmd === "read_source_entities") return null;
+    if (cmd === "read_source_entity") return null;
+    if (cmd === "read_source_insights") return null;
+    if (cmd === "read_source_actions") return null;
     return undefined;
   });
 }
@@ -79,7 +79,7 @@ describe("FactsView", () => {
   };
 
   it("puts the formatted date in the title and explicit confidence (no dot) in the subtitle", async () => {
-    stubInvoke({ read_run_facts_for_topic: [sampleFact] });
+    stubInvoke({ read_source_facts_for_topic: [sampleFact] });
     const { container } = render(
       <FactsView runId="r1" topic="work" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -97,9 +97,69 @@ describe("FactsView", () => {
     expect(meta.textContent).not.toContain("Apr 15");
   });
 
+  it("adds vault-scale patterns to a FILE fact's 'Cited by' (matched by stable fact_id)", async () => {
+    // A file's fact feeds vault-wide patterns; surface them via fact_deps
+    // (fact_id) even though positional indices differ across sources.
+    const fileFact = {
+      summary: "Alice planned the trip",
+      type: "fact", confidence: 0.9, id: "fact-abc123",
+      evidence: [{ text: "trip", file_path: "notes.txt",
+                   file_offset: 0, file_length: 4 }],
+    };
+    const vaultPatterns = {
+      family: [
+        { name: "Group meets weekly", kind: "pattern", id: "pattern-xyz",
+          source_facts: [[3, 0.8]], fact_deps: ["fact-abc123"] },
+      ],
+    };
+    stubInvoke({
+      read_source_facts_for_topic: [fileFact],
+      // The file's OWN patterns are empty; only the vault has one citing
+      // this fact — keyed by fact_id, not position.
+      read_source_patterns_all: (args) =>
+        args.source === "set:vault" ? vaultPatterns : {},
+    });
+    render(
+      <FactsView runId="file:file-notes.txt" topic="travel"
+                 refreshTick={0} onNavigate={vi.fn()} />,
+    );
+    await flush();
+    await flush();
+    expect(screen.getByText("Cited by:")).toBeTruthy();
+    expect(screen.getByText("Group meets weekly")).toBeTruthy();
+    // Tagged "Vault ·" to mark the cross-scope citation.
+    expect(screen.getByText(/Vault ·/)).toBeTruthy();
+  });
+
+  it("does NOT vault-join when already viewing a set source (no self-citation)", async () => {
+    const vaultFact = {
+      summary: "Alice planned the trip", type: "fact", confidence: 0.9,
+      id: "fact-abc123",
+    };
+    stubInvoke({
+      read_source_facts_for_topic: [vaultFact],
+      read_source_patterns_all: () => ({}),
+    });
+    render(
+      <FactsView runId="set:vault" topic="travel"
+                 refreshTick={0} onNavigate={vi.fn()} />,
+    );
+    await flush();
+    await flush();
+    // Viewing the vault, read_source_patterns_all fires ONCE (the local
+    // fetch, source=set:vault) — the cross-scope join is skipped, so there
+    // is no SECOND set:vault fetch (a file source would make two).
+    const setVaultCalls = vi
+      .mocked(invoke)
+      .mock.calls.filter(
+        (c) => c[0] === "read_source_patterns_all" && c[1]?.source === "set:vault",
+      ).length;
+    expect(setVaultCalls).toBe(1);
+  });
+
   it("undated facts: keep 'undated' in the subtitle, with the raw occurred_at_text in parens when present", async () => {
     stubInvoke({
-      read_run_facts_for_topic: [
+      read_source_facts_for_topic: [
         { summary: "No date at all", type: "event", confidence: 0.8 },
         { summary: "Partial mention only", type: "event", occurred_at_text: "the 3rd", confidence: 0.8 },
       ],
@@ -120,7 +180,7 @@ describe("FactsView", () => {
 
   it("orders facts newest-first by occurred_at; undated sink to the bottom", async () => {
     stubInvoke({
-      read_run_facts_for_topic: [
+      read_source_facts_for_topic: [
         { summary: "Oldest", type: "fact", occurred_at: "2020-01-01", confidence: 0.9 },
         { summary: "Newest", type: "fact", occurred_at: "2024-12-31", confidence: 0.9 },
         { summary: "Undated", type: "fact", confidence: 0.9 },
@@ -142,7 +202,7 @@ describe("FactsView", () => {
 
   it("formats the title date with the shared formatter and is timezone-safe (no off-by-one)", async () => {
     stubInvoke({
-      read_run_facts_for_topic: [
+      read_source_facts_for_topic: [
         // A bare YYYY-MM-DD must render as the date GIVEN, not the day
         // before it — the UTC-midnight parse bug renders "Jun 17" in any
         // zone behind UTC. This row is the regression guard.
@@ -160,7 +220,7 @@ describe("FactsView", () => {
   });
 
   it("includes the topic in the title", async () => {
-    stubInvoke({ read_run_facts_for_topic: [sampleFact] });
+    stubInvoke({ read_source_facts_for_topic: [sampleFact] });
     render(
       <FactsView runId="r1" topic="work" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -179,7 +239,7 @@ describe("FactsView", () => {
       entities: [],
       evidence: [],
     };
-    stubInvoke({ read_run_facts_for_topic: [multiCatFact] });
+    stubInvoke({ read_source_facts_for_topic: [multiCatFact] });
     render(
       <FactsView runId="r1" topic="spirituality" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -199,7 +259,7 @@ describe("FactsView", () => {
       entities: [],
       evidence: [],
     };
-    stubInvoke({ read_run_facts_for_topic: [singleCatFact] });
+    stubInvoke({ read_source_facts_for_topic: [singleCatFact] });
     const { container } = render(
       <FactsView runId="r1" topic="work" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -209,8 +269,8 @@ describe("FactsView", () => {
 
   it("resolves a fact's entity ref to a wikilink via the entities catalog", async () => {
     stubInvoke({
-      read_run_facts_for_topic: [sampleFact],
-      read_run_entities: entitiesPayload,
+      read_source_facts_for_topic: [sampleFact],
+      read_source_entities: entitiesPayload,
     });
     const onNavigate = vi.fn();
     const { container } = render(
@@ -226,7 +286,7 @@ describe("FactsView", () => {
   });
 
   it("renders Source: <plain filename> + clickable blockquote that navigates", async () => {
-    stubInvoke({ read_run_facts_for_topic: [sampleFact] });
+    stubInvoke({ read_source_facts_for_topic: [sampleFact] });
     const onNavigate = vi.fn();
     const user = userEvent.setup();
     const { container } = render(
@@ -248,7 +308,7 @@ describe("FactsView", () => {
   });
 
   it("clicking the filename label does NOT navigate (only the quote does)", async () => {
-    stubInvoke({ read_run_facts_for_topic: [sampleFact] });
+    stubInvoke({ read_source_facts_for_topic: [sampleFact] });
     const onNavigate = vi.fn();
     const user = userEvent.setup();
     const { container } = render(
@@ -261,7 +321,7 @@ describe("FactsView", () => {
   });
 
   it("shows the empty-state placeholder when no facts have landed yet", async () => {
-    stubInvoke({ read_run_facts_for_topic: [] });
+    stubInvoke({ read_source_facts_for_topic: [] });
     render(
       <FactsView runId="r1" topic="work" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -296,8 +356,8 @@ describe("PatternsView", () => {
 
   it("numbers each pattern heading sequentially", async () => {
     stubInvoke({
-      read_run_patterns_for_topic: [samplePattern, samplePattern, samplePattern],
-      read_run_facts_for_topic: [sampleFact],
+      read_source_patterns_for_topic: [samplePattern, samplePattern, samplePattern],
+      read_source_facts_for_topic: [sampleFact],
     });
     render(
       <PatternsView runId="r1" topic="work" refreshTick={0} onNavigate={vi.fn()} />,
@@ -310,8 +370,8 @@ describe("PatternsView", () => {
 
   it("renders a leaf row that is whole-row clickable into the raw input", async () => {
     stubInvoke({
-      read_run_patterns_for_topic: [samplePattern],
-      read_run_facts_for_topic: [sampleFact],
+      read_source_patterns_for_topic: [samplePattern],
+      read_source_facts_for_topic: [sampleFact],
     });
     const onNavigate = vi.fn();
     const user = userEvent.setup();
@@ -341,8 +401,8 @@ describe("PatternsView", () => {
 
   it("renders a 'Provenance:' inline summary line with per-file shares pills", async () => {
     stubInvoke({
-      read_run_patterns_for_topic: [samplePattern],
-      read_run_facts_for_topic: [sampleFact],
+      read_source_patterns_for_topic: [samplePattern],
+      read_source_facts_for_topic: [sampleFact],
     });
     const { container } = render(
       <PatternsView runId="r1" topic="work" refreshTick={0} onNavigate={vi.fn()} />,
@@ -369,10 +429,10 @@ describe("PatternsView", () => {
     // fact[1] first → a 0.76 dot above a 0.89 dot (the reported
     // inversion). The aggregated sort puts fact[0] on top.
     stubInvoke({
-      read_run_patterns_for_topic: [
+      read_source_patterns_for_topic: [
         { name: "P", kind: "behavior", count: 1, source_facts: [[0, 0.9], [1, 0.95]] },
       ],
-      read_run_facts_for_topic: [
+      read_source_facts_for_topic: [
         { summary: "High composite fact", type: "fact", confidence: 0.99,
           evidence: [{ text: "q0", file_path: "a.txt", file_offset: 1 }] },
         { summary: "Low composite fact", type: "fact", confidence: 0.8,
@@ -393,10 +453,10 @@ describe("PatternsView", () => {
 
   it("prefixes each source-fact row with its grey formatted date (without reordering by date)", async () => {
     stubInvoke({
-      read_run_patterns_for_topic: [
+      read_source_patterns_for_topic: [
         { name: "P", kind: "behavior", count: 1, source_facts: [[0, 0.95]] },
       ],
-      read_run_facts_for_topic: [
+      read_source_facts_for_topic: [
         { summary: "A dated backing fact", type: "event", occurred_at: "1660-07-04", confidence: 0.9,
           evidence: [{ text: "q", file_path: "a.txt", file_offset: 1 }] },
       ],
@@ -425,7 +485,7 @@ describe("EntityView", () => {
   };
 
   it("title-cases canonical_name in the heading even when LLM returned lowercase", async () => {
-    stubInvoke({ read_run_entity: entity });
+    stubInvoke({ read_source_entity: entity });
     render(
       <EntityView runId="r1" entityId="her" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -444,7 +504,7 @@ describe("EntityView", () => {
         { from: "her", to: "daughter", relation: "mother", confidence: 0.9 },
       ],
     };
-    stubInvoke({ read_run_entity: entity, read_run_entities: allEnts });
+    stubInvoke({ read_source_entity: entity, read_source_entities: allEnts });
     render(
       <EntityView runId="r1" entityId="her" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -475,7 +535,7 @@ describe("EntityView", () => {
         },
       ],
     };
-    stubInvoke({ read_run_entity: citedEntity, read_run_facts_all: factsAll });
+    stubInvoke({ read_source_entity: citedEntity, read_source_facts_all: factsAll });
     const { container } = render(
       <EntityView runId="r1" entityId="her" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -514,9 +574,9 @@ describe("EntityView", () => {
       ],
     };
     stubInvoke({
-      read_run_entity: entity,
-      read_run_entities: allEnts,
-      read_run_facts_all: factsAll,
+      read_source_entity: entity,
+      read_source_entities: allEnts,
+      read_source_facts_all: factsAll,
     });
     const user = userEvent.setup();
     const { container } = render(
@@ -556,7 +616,7 @@ describe("EntityView", () => {
         { from: "her", to: "daughter", relation: "mother", confidence: 0.9 },
       ],
     };
-    stubInvoke({ read_run_entity: entity, read_run_entities: allEnts });
+    stubInvoke({ read_source_entity: entity, read_source_entities: allEnts });
     render(
       <EntityView runId="r1" entityId="her" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -575,7 +635,7 @@ describe("EntityView", () => {
         confidence: 0.9,
       })),
     };
-    stubInvoke({ read_run_entity: ent, read_run_facts_all: factsAll });
+    stubInvoke({ read_source_entity: ent, read_source_facts_all: factsAll });
     const user = userEvent.setup();
     const { container } = render(
       <EntityView runId="r1" entityId="her" refreshTick={0} onNavigate={vi.fn()} />,
@@ -605,7 +665,7 @@ describe("EntityView", () => {
         { summary: "Fact undated", type: "fact", confidence: 0.9 },
       ],
     };
-    stubInvoke({ read_run_entity: ent, read_run_facts_all: factsAll });
+    stubInvoke({ read_source_entity: ent, read_source_facts_all: factsAll });
     const { container } = render(
       <EntityView runId="r1" entityId="her" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -621,7 +681,7 @@ describe("EntityView", () => {
     expect(dates).toEqual(["Aug 8, 2024", "Mar 3, 2020", null]);
   });
 
-  it("renders consolidating banner + Live mentions list when read_run_entity returns the synthesized in-flight shape", async () => {
+  it("renders consolidating banner + Live mentions list when read_source_entity returns the synthesized in-flight shape", async () => {
     // Mid-Stage-1 synthesized shape from #146: no canonical record on
     // disk yet, so the panel must show the live mention stream + a
     // consolidating note instead of "0 mentions" with an empty body.
@@ -651,7 +711,7 @@ describe("EntityView", () => {
       evidence_fact_refs: [],
       aliases: [],
     };
-    stubInvoke({ read_run_entity: consolidating });
+    stubInvoke({ read_source_entity: consolidating });
     render(
       <EntityView runId="r1" entityId="author" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -696,7 +756,7 @@ describe("EntityView", () => {
   it("resolves a consolidating entity's live-mention click to the fact's anchor (not the topic head)", async () => {
     // #868: a consolidating entity renders the in-flight mention stream,
     // whose lines carry the fact's summary + evidence but NOT its topic
-    // index. The row must resolve back to the fact in read_run_facts_all
+    // index. The row must resolve back to the fact in read_source_facts_all
     // (keyed on file_path + file_offset + summary) and navigate with the
     // computed `type-N` anchor — otherwise the click lands on the topic
     // head with an empty anchor and the page never scrolls to the fact.
@@ -711,7 +771,7 @@ describe("EntityView", () => {
           topic: "work", fact_summary: "Author met with editor.",
           confidence: 0.9,
           evidence: [{ file_path: "journal.txt", file_offset: 200 }] },
-        // No matching fact in read_run_facts_all → falls back to "".
+        // No matching fact in read_source_facts_all → falls back to "".
         { name: "Author", entity_type: "person", role: "subject",
           topic: "work", fact_summary: "Author drafted chapter 3.",
           confidence: 0.8,
@@ -731,7 +791,7 @@ describe("EntityView", () => {
           evidence: [{ file_path: "journal.txt", file_offset: 200 }] },
       ],
     };
-    stubInvoke({ read_run_entity: consolidating, read_run_facts_all: factsAll });
+    stubInvoke({ read_source_entity: consolidating, read_source_facts_all: factsAll });
     const onNavigate = vi.fn();
     const user = userEvent.setup();
     render(
@@ -758,7 +818,7 @@ describe("EntityView", () => {
   it("does NOT render consolidating banner for a normal canonical record", async () => {
     // Regression guard: canonical records (no _state) keep the original
     // panel UI, including the role-in-meta and no Live-mentions section.
-    stubInvoke({ read_run_entity: entity });
+    stubInvoke({ read_source_entity: entity });
     render(
       <EntityView runId="r1" entityId="her" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -779,12 +839,12 @@ describe("EntityView", () => {
     };
     let currentId = "her";
     vi.mocked(invoke).mockImplementation(async (cmd) => {
-      if (cmd === "read_run_entity") {
+      if (cmd === "read_source_entity") {
         return { ...entity, canonical_id: currentId,
                  canonical_name: currentId, evidence_fact_refs: refs };
       }
-      if (cmd === "read_run_facts_all") return factsAll;
-      if (cmd === "read_run_entities") return null;
+      if (cmd === "read_source_facts_all") return factsAll;
+      if (cmd === "read_source_entities") return null;
       return undefined;
     });
     const user = userEvent.setup();
@@ -824,7 +884,7 @@ describe("InsightsView", () => {
   };
 
   it("numbers insights continuously across cross-domain → critical", async () => {
-    stubInvoke({ read_run_insights: insightsPayload });
+    stubInvoke({ read_source_insights: insightsPayload });
     render(
       <InsightsView runId="r1" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -843,7 +903,7 @@ describe("InsightsView", () => {
 
   it("shows 'no insights detected' when both buckets are empty", async () => {
     stubInvoke({
-      read_run_insights: { cross_domain: [], critical: [] },
+      read_source_insights: { cross_domain: [], critical: [] },
     });
     render(
       <InsightsView runId="r1" refreshTick={0} onNavigate={vi.fn()} />,
@@ -879,7 +939,7 @@ describe("ActionsView", () => {
   };
 
   it("numbers action headings sequentially", async () => {
-    stubInvoke({ read_run_actions: actionsPayload });
+    stubInvoke({ read_source_actions: actionsPayload });
     render(
       <ActionsView runId="r1" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -890,7 +950,7 @@ describe("ActionsView", () => {
   });
 
   it("renders 'no actions generated' when the actions list is empty", async () => {
-    stubInvoke({ read_run_actions: { actions: [] } });
+    stubInvoke({ read_source_actions: { actions: [] } });
     render(
       <ActionsView runId="r1" refreshTick={0} onNavigate={vi.fn()} />,
     );
@@ -913,7 +973,7 @@ describe("ActionsView", () => {
       cross_domain: [{ name: "Toxic loop" }],
       critical: [{ name: "Hidden constraint" }],
     };
-    stubInvoke({ read_run_actions: payload, read_run_insights: insights });
+    stubInvoke({ read_source_actions: payload, read_source_insights: insights });
     const onNavigate = vi.fn();
     const user = userEvent.setup();
     const { container } = render(

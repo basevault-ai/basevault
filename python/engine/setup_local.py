@@ -3,8 +3,8 @@
 Local setup verification — detect-only. No install, no pull, no brew.
 
 Reads the selected local backend (`local_backend` in config, resolved
-through llm.MODE_SPEC) and verifies its precondition, emitting structured
-JSON lines the Rust layer forwards to the UI:
+through the model-spec registry) and verifies its precondition,
+emitting structured JSON lines the Rust layer forwards to the UI:
 
   - mlx (primary): the model snapshot has been downloaded in-app.
   - ollama (opt-in): the daemon is reachable AND the model is present.
@@ -23,7 +23,8 @@ import platform
 import subprocess
 import sys
 
-from engine.llm import Mode, Provider, get_mode_spec, mlx_model_dir
+from engine.models import mlx_model_dir
+from engine.models import local_backend, local_model_id
 
 OLLAMA_DAEMON_URL = "http://127.0.0.1:11434"
 
@@ -69,20 +70,23 @@ def get_ram_gb() -> int:
 def verify_ollama(model: str):
     """Detect-only classification: daemon-down vs model-not-pulled vs
     other, each with a copyable remedy. The pipeline only ever talks to
-    the daemon over HTTP, so the daemon (not the CLI binary on PATH) is
-    the honest precondition."""
-    import json as _json
-    import urllib.error  # ci-allow:net - localhost Ollama daemon probe, not enclave-reaching
-    import urllib.request  # ci-allow:net - localhost Ollama daemon probe, not enclave-reaching
-
-    req = urllib.request.Request(
-        f"{OLLAMA_DAEMON_URL}/api/tags",
-        headers={"Accept": "application/json"},
-    )
+    the daemon through the Ollama integration; this setup preflight uses
+    the `ollama` CLI instead of raw Python network primitives so the trust
+    gates stay exception-free."""
     try:
-        with urllib.request.urlopen(req, timeout=3) as r:
-            body = r.read().decode("utf-8")
-    except urllib.error.URLError:
+        result = subprocess.run(
+            ["ollama", "list"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except FileNotFoundError:
+        fail(
+            "ollama_daemon",
+            "The Ollama CLI isn't available. Install or open Ollama, then "
+            "retry local setup.",
+        )
+    except subprocess.TimeoutExpired:
         fail(
             "ollama_daemon",
             "Ollama isn't running. Start the Ollama daemon in a terminal, "
@@ -92,16 +96,25 @@ def verify_ollama(model: str):
     except Exception as e:
         fail(
             "ollama_daemon",
-            f"Couldn't reach Ollama at {OLLAMA_DAEMON_URL}: {e}",
+            f"Couldn't run `ollama list`: {e}",
+            command="ollama serve",
+        )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        suffix = f" ({detail})" if detail else ""
+        fail(
+            "ollama_daemon",
+            "Ollama isn't running or isn't reachable. Start the Ollama daemon "
+            f"in a terminal, then retry.{suffix}",
             command="ollama serve",
         )
 
-    try:
-        data = _json.loads(body)
-    except _json.JSONDecodeError as e:
-        fail("ollama_daemon", f"Ollama responded but the JSON was unparseable: {e}")
-
-    names = {m.get("name", "") for m in data.get("models", [])}
+    names: set[str] = set()
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if not line or line.upper().startswith("NAME "):
+            continue
+        names.add(line.split()[0])
     # Accept exact match and shared-tag variants (e.g. qwen3.5:9b vs
     # qwen3.5:9b-instruct) by also checking the base name.
     base = model.split(":")[0]
@@ -142,11 +155,11 @@ def main():
     check_apple_silicon()
     emit("ok", f"{get_ram_gb()}GB RAM detected.")
 
-    spec = get_mode_spec(Mode.LOCAL)
-    model = spec.model_id
-    emit("ok", f"Backend: {spec.provider.value}, model: {model}")
+    backend = local_backend()
+    model = local_model_id()
+    emit("ok", f"Backend: {backend}, model: {model}")
 
-    if spec.provider == Provider.OLLAMA:
+    if backend == "ollama":
         verify_ollama(model)
     else:
         verify_mlx(model)
@@ -155,7 +168,7 @@ def main():
         "done",
         "Local setup verified.",
         model=model,
-        backend=spec.provider.value,
+        backend=backend,
     )
 
 

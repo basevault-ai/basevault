@@ -1,7 +1,7 @@
 """Unit tests for the RAG retrieval chunker."""
 from __future__ import annotations
 
-from engine.ingestor import Document, SourceType
+from engine.schema import Document, SourceType
 from engine.rag_chunker import (
     CHUNK_TOKENS,
     OVERLAP_TOKENS,

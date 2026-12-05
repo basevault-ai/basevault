@@ -14,7 +14,7 @@ from __future__ import annotations
 
 
 
-from engine.llm import Mode
+from engine.models import Mode
 from engine.runner import _pick_run_model_id
 
 

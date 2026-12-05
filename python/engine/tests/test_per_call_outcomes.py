@@ -18,7 +18,8 @@ from __future__ import annotations
 
 
 
-from engine.runner import (
+from engine.run_stats import _classify_outcome, _is_timeout_error, _leaf_aware_warnings
+from engine.common.status import (
     OUTCOME_CAP_HIT,
     OUTCOME_EMPTY_RESPONSE,
     OUTCOME_FAILED_LOAD,
@@ -28,14 +29,12 @@ from engine.runner import (
     OUTCOME_INTERRUPTED_LOAD,
     OUTCOME_INTERRUPTED_SIZING,
     OUTCOME_PARSE_ERROR,
+    OUTCOME_SKIPPED,
     OUTCOME_SUCCESS,
     OUTCOME_SUCCESS_EMPTY,
     OUTCOME_SUCCESS_SAMPLED,
     OUTCOME_TIMEOUT_LOAD,
     OUTCOME_TIMEOUT_SIZING,
-    _classify_outcome,
-    _is_timeout_error,
-    _leaf_aware_warnings,
 )
 
 
@@ -71,6 +70,25 @@ class TestSuccessOutcomes:
         # Stages that don't emit per-call counts default to success
         # (no signal to label otherwise).
         assert _classify_outcome(_rec(output=None)) == OUTCOME_SUCCESS
+
+    def test_success_empty_from_kernel_status_when_not_zero_size(self):
+        # entities_dedupe no-merges retry: a successful call whose output
+        # carries no zero integer leaf (a null output, or {"merges": []})
+        # — so `_output_is_zero_size` is False — must still bucket as
+        # success_empty when the kernel stamped llm_status=SUCCESS_EMPTY.
+        # Regression: pre-fix these counted as plain success in the stats
+        # / eval-regression summaries. Mirrors the Rust materializer test
+        # `live_classifier_success_empty_from_kernel_status`.
+        assert (
+            _classify_outcome(_rec(output=None, llm_status="SUCCESS_EMPTY"))
+            == OUTCOME_SUCCESS_EMPTY
+        )
+        assert (
+            _classify_outcome(
+                _rec(output={"merges": []}, llm_status="SUCCESS_EMPTY")
+            )
+            == OUTCOME_SUCCESS_EMPTY
+        )
 
     def test_success_empty_when_output_is_zero_items(self):
         # Output structure exists but everything is zero. No reasoning
@@ -293,7 +311,7 @@ class TestLeafAwareWarnings:
         # `timeout (sizing)` and `timeout (load)` count toward
         # timeouts (single bucket regardless of strategy suffix).
         # The `failed (X)` flavors aggregate into one `failed` bucket.
-        from engine.runner import (
+        from engine.common.status import (
             OUTCOME_FAILED_OTHER,
             OUTCOME_SUCCESS_REASONING_OFF,
         )
@@ -402,3 +420,27 @@ class TestExceptionDictTraceback:
 # ── Classifier parity: live vs replay share the same bucket core ───────────
 
 
+
+
+class TestKernelTerminalStatus:
+    """A cooperatively-cancelled / ✕-skipped call writes a PROPER end
+    record (success=False, error=None) carrying the kernel's terminal
+    llm_status — distinct from the `aborted`/`skipped` FIELDS (marker
+    scan / begin-without-end). It must classify as the neutral bucket,
+    not `failed (other)`, so a pause renders grey. Mirrors the Rust
+    live materializer."""
+
+    def test_kernel_aborted_status_classifies_as_aborted_not_failed(self):
+        rec = _rec(success=False, error=None, aborted=False,
+                   llm_status="ABORTED")
+        assert _classify_outcome(rec) == OUTCOME_ABORTED
+
+    def test_kernel_skipped_status_classifies_as_skipped_not_failed(self):
+        rec = _rec(success=False, error=None, aborted=False,
+                   llm_status="SKIPPED")
+        assert _classify_outcome(rec) == OUTCOME_SKIPPED
+
+    def test_other_kernel_failure_still_failed(self):
+        # A real no-exception failure (e.g. OTHER) keeps its failure bucket.
+        rec = _rec(success=False, error=None, llm_status="OTHER")
+        assert _classify_outcome(rec) == OUTCOME_FAILED_OTHER

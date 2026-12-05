@@ -1,0 +1,8 @@
+{
+  "build": {
+    "beforeDevCommand": ""
+  },
+  "bundle": {
+    "resources": null
+  }
+}

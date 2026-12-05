@@ -2,7 +2,7 @@
 Atexit + SIGTERM rollup tests for llm-calls.jsonl + llm-stats.txt.
 
 Spawns a Python subprocess that exercises the same atexit registration
-runner.run() does (`runner._write_llm_stats` registered against `out_dir`,
+runner.run() does (`run_stats._write_llm_stats` registered against `out_dir`,
 mode, etc., plus a SIGTERM → sys.exit handler) and exercises both the
 SIGTERM and SIGKILL kill paths.
 
@@ -89,7 +89,7 @@ def _read_events(p: Path) -> list[dict]:
 def _materialize(jsonl_path: Path) -> dict:
     """Re-derive the rollup from the on-disk event log — same code
     path the runtime uses for every llm-stats.json read post-#189."""
-    from engine.runner import materialize_run_stats
+    from engine.run_stats import materialize_run_stats
     return materialize_run_stats(jsonl_path)
 
 

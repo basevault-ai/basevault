@@ -27,17 +27,17 @@ export const TEE_PROVIDERS = {
     // this. Every id MUST also be a registered combo in `_build_tee_spec`'s
     // registry (`engine/llm.py::_MODEL_SPECS`).
     models: [
-      { id: "kimi+glm",     label: "Kimi K2.6 + GLM 5.2 — parallel dispatch" },
-      { id: "gpt-oss-120b", label: "GPT-OSS 120B — fastest & lightest" },
-      { id: "gemma4-31b",   label: "Gemma 4 31B — fast & light" },
-      { id: "kimi-k2-6",    label: "Kimi K2.6 — slower, thorough" },
-      { id: "glm-5-2",      label: "GLM 5.2 — frontier, 384k ctx" },
+      { id: "gpt-oss-120b",        label: "GPT-OSS 120B — fastest & lightest" },
+      { id: "gemma4-31b",          label: "Gemma 4 31B — fast & light" },
+      { id: "deepseek-v4-1-flash", label: "DeepSeek V4.1 Flash — fast, reads images" },
+      { id: "glm-5-3",             label: "GLM 5.3 — frontier (4-bit build), always reasons a little" },
+      { id: "kimi-k3-1-pro",       label: "Kimi K3.1 Pro — frontier" },
     ],
     // Seeds the legacy `tee_model` field + dropdown muscle-memory. Actual
     // per-stage routing keys on `stage_models` (= `defaultStageModels()`),
-    // so this only matters as the budget anchor — gpt-oss-120b is the
+    // so this only matters as the budget anchor — deepseek-v4-1-flash is the
     // extract-stage model `_build_tee_spec()` returns as the sizing spec.
-    defaultModel: "gpt-oss-120b",
+    defaultModel: "deepseek-v4-1-flash",
   },
 };
 
@@ -71,10 +71,15 @@ export function providerDisplayName(provider) {
 // to the raw model_id so the UI never shows blank.
 const MODEL_DISPLAY_NAMES = {
   // Tinfoil (TEE)
-  "gemma4-31b":   "gemma4-31b TEE",
-  "kimi-k2-6":    "kimi-k2.6 TEE",
-  "gpt-oss-120b": "gpt-oss-120b TEE",
-  "glm-5-2":      "glm-5.2 TEE",
+  "gemma4-31b":          "gemma4-31b TEE",
+  "gpt-oss-120b":        "gpt-oss-120b TEE",
+  "glm-5-3":             "glm-5.3 TEE",
+  "deepseek-v4-1-flash": "deepseek-v4.1-flash TEE",
+  "kimi-k3-1-pro":       "kimi-k3.1-pro TEE",
+  // Retired by the provider — kept so historical run rows still read
+  // naturally. Never offered as an option.
+  "kimi-k2-6":           "kimi-k2.6 TEE (retired)",
+  "glm-5-2":             "glm-5.2 TEE (retired)",
   // Synthetic sentinel for a run whose stages route to more than one
   // model. Real routing lives in config.json's stage_models field; this
   // is the run-row label when no single model id describes the run.
@@ -84,18 +89,15 @@ const MODEL_DISPLAY_NAMES = {
 };
 
 // Within-stage parallel-dispatch sentinels — mirror of
-// `llm._MULTI_MODEL_SENTINELS`. A sentinel id like "kimi+glm" routes
-// the stage across two `Scheduler` instances (one per constituent)
-// pulling from a shared producer (#666). Display = the parallel pair
-// with a "(parallel)" suffix so the per-stage dropdown reads naturally.
-const MULTI_MODEL_SENTINELS = {
-  "kimi+glm": ["kimi-k2.6", "glm-5.2"],
-};
+// `models._MULTI_MODEL_SENTINELS`. A sentinel id routes the stage across
+// one `Scheduler` per constituent pulling from a shared producer.
+// Display = the parallel pair with a "(parallel)" suffix. Empty since the
+// "kimi+glm" preset retired (it now maps to glm-5-3).
+const MULTI_MODEL_SENTINELS = {};
 
 export function modelDisplayName(modelId, mode) {
   if (!modelId) return "";
-  // Within-stage parallel-dispatch sentinel: "kimi-k2.6 TEE + glm-5.2
-  // TEE (parallel)".
+  // Within-stage parallel-dispatch sentinel: "<a> TEE + <b> TEE (parallel)".
   if (modelId in MULTI_MODEL_SENTINELS) {
     const isTee = mode === "tee" || mode === undefined;  // undefined = legacy callers pre-mode
     const parts = MULTI_MODEL_SENTINELS[modelId];
@@ -118,6 +120,7 @@ export function modelDisplayName(modelId, mode) {
 // carries its own ship default in `stageMapFromPreset`.
 export const VISIBLE_STAGES = [
   { id: "vision",          label: "Vision",          hint: "image transcription (during ingest)" },
+  { id: "timeprop",        label: "Time propagation", hint: "date context across splits (full ingest)" },
   { id: "extract",         label: "Extract",         hint: "facts from raw text" },
   { id: "entities",        label: "Entities",        hint: "per-entity canonicalization (~sqrt(N) calls)" },
   { id: "entities_dedupe", label: "Entities dedupe", hint: "single cross-entity merge call" },
@@ -134,18 +137,34 @@ export const VISIBLE_STAGES = [
 // blank label. Vision-list order is default-first.
 export const STAGE_MODEL_OPTIONS_BY_STAGE = {
   tinfoil: {
+    timeprop: [
+      "deepseek-v4-1-flash",
+      "glm-5-3",
+      "gemma4-31b",
+      "gpt-oss-120b",
+      "kimi-k3-1-pro",
+    ],
     default: [
       "gpt-oss-120b",
-      "kimi-k2-6",
+      "glm-5-3",
       "gemma4-31b",
-      "glm-5-2",
-      // kimi+glm multi-scheduler parallel dispatch (#666) — offered in
-      // the shared default options, not carved out as a patterns-only
-      // entry. NOT the ship-default (per #703).
-      "kimi+glm",
+      "deepseek-v4-1-flash",
+      "kimi-k3-1-pro",
     ],
+    // The Chat model picker (Settings → Chat). Its own list because a model
+    // added for pipeline stages is not automatically checked against the
+    // interactive chat protocol.
+    chatbot: [
+      "gpt-oss-120b",
+      "glm-5-3",
+      "gemma4-31b",
+      "deepseek-v4-1-flash",
+    ],
+    // Image-capable models only (glm-5-3 and gpt-oss-120b reject images).
+    // Default first.
     vision: [
-      "kimi-k2-6",
+      "deepseek-v4-1-flash",
+      "gemma4-31b",
     ],
   },
 };
@@ -170,36 +189,34 @@ export function optionsForStage(stageId, providerId) {
 // llm._reasoning_kwargs.
 export const REASONING_TOGGLE_MODELS = new Set([
   "gpt-oss-120b",
-  "kimi-k2-6",
   "gemma4-31b",
-  "glm-5-2",
-  // The kimi+glm sentinel routes to two real-backend models that both
-  // honor reasoning; expose the toggle so the patterns row's flag
-  // flows through to both sides of the parallel dispatch.
-  "kimi+glm",
+  "glm-5-3",
+  "deepseek-v4-1-flash",
+  "kimi-k3-1-pro",
 ]);
 
+// The TEE vision model, reasoning OFF — mirror of
+// `models.TEE_VISION_MODEL`. Its own constant so the vision choice is a
+// one-line switch (glm-5-3, the text successor, rejects images).
+export const TEE_VISION_MODEL = "deepseek-v4-1-flash";
+
 // Default per-stage map shipped to fresh installs. Mirror of
-// llm._DEFAULT_STAGE_MODELS — heavy/dominant stages (extract +
-// entities) route to gpt-oss-120b reasoning ON to escape Tinfoil's
-// single Kimi enclave on ~88% of pipeline call volume;
-// entities_dedupe routes to gemma4-31b reasoning OFF and patterns to
-// kimi-k2-6 reasoning OFF — a large-prompt concurrency bench showed
-// reasoning-ON at scale cap-hits/grinds on every model for both
-// synthesis stages (gemma's multi-hour merge hang was reasoning-ON
-// only), while reasoning-OFF is clean (OFF gemma = best dedupe merge
-// correctness; OFF kimi = best patterns content); insights + actions
-// stay kimi-k2-6 reasoning OFF; vision stays kimi-k2-6 (no dedicated
-// vision backend — the Tinfoil vision model was dropped).
+// models._DEFAULT_STAGE_MODELS: extract + entities on deepseek-v4-1-flash
+// reasoning OFF (the bulk of call volume);
+// entities_dedupe on gemma4-31b reasoning OFF (a large-prompt bench showed
+// reasoning-ON grinds on the big cross-entity merge); timeprop on
+// deepseek-v4-1-flash reasoning OFF; patterns / insights / actions on
+// glm-5-3, whose "reasoning off" is its reasoning_effort=low floor.
 export function defaultStageModels() {
   return {
-    vision:          { model: "kimi-k2-6",    reasoning: false },
-    extract:         { model: "gpt-oss-120b", reasoning: true  },
-    entities:        { model: "gpt-oss-120b", reasoning: true  },
+    vision:          { model: TEE_VISION_MODEL, reasoning: false },
+    timeprop:        { model: "deepseek-v4-1-flash", reasoning: false },
+    extract:         { model: "deepseek-v4-1-flash", reasoning: false },
+    entities:        { model: "deepseek-v4-1-flash", reasoning: false },
     entities_dedupe: { model: "gemma4-31b",   reasoning: false },
-    patterns:        { model: "kimi-k2-6",    reasoning: false },
-    insights:        { model: "kimi-k2-6",    reasoning: false },
-    actions:         { model: "kimi-k2-6",    reasoning: false },
+    patterns:        { model: "glm-5-3",      reasoning: false },
+    insights:        { model: "glm-5-3",      reasoning: false },
+    actions:         { model: "glm-5-3",      reasoning: false },
   };
 }
 
@@ -223,6 +240,9 @@ export function stageMapFromPreset(presetModelId) {
   }
   return {
     vision:          { ...visionDefault },
+    // timeprop keeps its dedicated default rather than inheriting a
+    // legacy whole-pipeline preset.
+    timeprop:        { ...defaultStageModels().timeprop },
     extract:         { model: presetModelId, reasoning: false },
     entities:        { model: presetModelId, reasoning: false },
     entities_dedupe: { model: presetModelId, reasoning: false },

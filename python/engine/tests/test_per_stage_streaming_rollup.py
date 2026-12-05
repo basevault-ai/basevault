@@ -24,8 +24,9 @@ from pathlib import Path
 import pytest
 
 
-from engine import llm  # noqa: E402
-from engine.runner import (  # noqa: E402
+from engine import llm_log  # noqa: E402
+from engine.models import Mode  # noqa: E402
+from engine.run_stats import (
     _agg_dist,
     _do_write_llm_stats,
     _reset_llm_stats_dump_state,
@@ -74,16 +75,16 @@ def _seed_jsonl(tmp_path, calls: list[dict]) -> Path:
       }
     """
     p = tmp_path / "llm-calls.jsonl"
-    llm.set_calls_jsonl_path(p)
-    llm.reset_stat_records()
+    llm_log.set_calls_jsonl_path(p)
+    llm_log.reset_stat_records()
     for c in calls:
-        cid = llm.begin_stat_record(c["stage"], c["category"], c["model"])
+        cid = llm_log.begin_stat_record(c["stage"], c["category"], c["model"])
         # Stamp the streaming-observability fields directly via
         # _record_usage so the helper exercises the same flow
         # complete() does on a real provider call. Post-#264
         # `_record_usage` takes call_id explicitly (no thread-scoped
         # back-channel) so pass `cid` through here.
-        llm._record_usage(
+        llm_log._record_usage(
             "tinfoil", c["model"],
             c["prompt_tokens"], c["completion_tokens"],
             call_id=cid,
@@ -93,8 +94,8 @@ def _seed_jsonl(tmp_path, calls: list[dict]) -> Path:
             ttfr_ms=c.get("ttfr_ms"),
             last_token_ms=c.get("last_token_ms"),
         )
-        llm.finalize_stat_record(cid, success=True, duration_ms=c["duration_ms"])
-    llm.set_calls_jsonl_path(None)
+        llm_log.finalize_stat_record(cid, success=True, duration_ms=c["duration_ms"])
+    llm_log.set_calls_jsonl_path(None)
     return p
 
 
@@ -189,7 +190,7 @@ class TestRollupTextFormat:
         monkeypatch.setattr(runner, "_log_write", lambda *a, **kw: None)
         _reset_llm_stats_dump_state()
         _do_write_llm_stats(
-            tmp_path, llm.Mode.TEE, "kimi-k2-6",
+            tmp_path, Mode.TEE, "kimi-k2-6",
             "2026-05-07T12:00:00Z",
         )
         text = (tmp_path / "llm-stats.txt").read_text()

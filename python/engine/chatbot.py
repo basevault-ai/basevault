@@ -36,11 +36,29 @@ the window and nothing is persisted across reloads.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 
-from engine.chatbot_tools import TOOLS
+from engine.chat_quote_check import CITATION_RE as _CITATION_RE
+from engine.chat_quote_check import inexact_quotes
+from engine.chatbot_tools import TOOLS, WEB_KIND
 from engine.rag_vector_store import StoredRecord, open_store
 from engine.retrieval import RetrievedRecord
+
+
+def _with_today(persona: str, today: str | None) -> str:
+    """The system prompt for a turn: the persona plus, when the caller
+    pins one, a single line stating today's date. Without it the model
+    has no idea what \"now\" is — its world is frozen at training
+    cutoff, and it will confidently present that frozen state in the
+    present tense (past events narrated as upcoming). The date is
+    pinned once per turn by the loop, never read from the clock here —
+    personas are import-time constants and prompt assembly stays
+    deterministic for a given date."""
+    if not today:
+        return persona
+    return f"{persona}\n\nToday's date is {today}."
 
 
 # Ship defaults for the chatbot call site. Reasoning ships OFF: a live
@@ -53,12 +71,11 @@ from engine.retrieval import RetrievedRecord
 # resolver below and the Settings hydrate default both key off it, so a
 # fresh install (no `chatbot` field yet) lands reasoning-OFF.
 #
-# The model ships as GLM 5.2: it carries no Tinfoil rate limit on the
-# interactive chat surface, so multi-hop ReAct turns run as fast as the
-# model returns tokens rather than stalling against the throttle the
-# higher-volume chat models hit. The user can still pick any registered
-# chat model in Settings; this is only the fresh-install default.
-DEFAULT_CHATBOT_MODEL = "glm-5-2"
+# The model ships as GLM 5.3 (successor to the retired GLM 5.2), at its
+# reasoning floor: glm-5-3 has no true reasoning-off, so "reasoning OFF"
+# runs at reasoning_effort="low" on the wire. The user can still pick any
+# registered chat model in Settings; this is only the fresh-install default.
+DEFAULT_CHATBOT_MODEL = "glm-5-3"
 DEFAULT_CHATBOT_REASONING = False
 
 
@@ -147,15 +164,20 @@ _VAULT_SCHEMA = (
     "title, type, prose, date span, pattern count, fact count. UP: "
     "topics + entities (histograms) from facts mentioned + the "
     "patterns mentioned. DOWN: actions that mention this insight.\n"
-    "  - action — a recommendation derived from insights / "
-    "patterns: title, type, prose, date span, insight + pattern + "
-    "fact counts. UP: topics + entities (histograms) from facts "
-    "mentioned + patterns + insights mentioned.\n"
+    "  - action — a recommendation BaseVault synthesized from "
+    "insights / patterns: title, type, prose, date span, insight + "
+    "pattern + fact counts. UP: topics + entities (histograms) from "
+    "facts mentioned + patterns + insights mentioned.\n"
     "\n"
     "Derivation chain (bottom up): document → chunk → fact → pattern → "
     "insight → action; entities sit alongside, linked directly to "
     "their facts and transitively to the top patterns / insights / "
     "actions those facts roll up into.\n"
+    "\n"
+    "Actions are BaseVault's own synthesis — the user never wrote, "
+    "decided, or reviewed them — so present an action as BaseVault's "
+    "suggestion, never as the user's own decision or the "
+    "prescription of a system the user maintains.\n"
     "\n"
     "When the user asks about a file by name (\"what's in my "
     "journal.txt?\", \"do I have notes called X?\"), set the `source` "
@@ -254,12 +276,21 @@ _REASONING_PERSONA = (
 )
 
 
-def _render_tools() -> str:
+def _render_tools(include_web: bool = False) -> str:
     """The available-tools catalog for the protocol prompt, rendered from
     the tool registry so the prompt and the dispatch surface can never
-    drift: a new or changed tool is described here automatically."""
+    drift: a new or changed tool is described here automatically.
+
+    ``web_search`` is listed only when the user's opt-in setting is on
+    (``include_web``) — a disabled session's prompts never mention the
+    tool, so the model cannot be steered toward a web egress the user
+    didn't enable. The validator rejects a disabled call regardless;
+    hiding it here is what keeps the disabled prompt surface unchanged.
+    """
     blocks: list[str] = []
     for name, spec in TOOLS.items():
+        if name == "web_search" and not include_web:
+            continue
         params = "\n".join(
             f"      - {p}: {desc}" for p, desc in spec["params"].items()
         )
@@ -269,7 +300,7 @@ def _render_tools() -> str:
     return "\n".join(blocks)
 
 
-_TOOL_PROTOCOL = (
+_TOOL_PROTOCOL_HEAD = (
     "You can look things up in the user's own processed data — "
     "their notes, journals, messages, and the facts, patterns, "
     "insights, and actions derived from them — by calling a "
@@ -309,20 +340,25 @@ _TOOL_PROTOCOL = (
     '      {"query": "<tight, specific question>", "entry_type": ["fact", "entity"]},\n'
     '      {"query": "<broader question or topic>"}\n'
     '    ]}\n\n'
-    "Several filters compose inside one lookup — combine them whenever "
-    "the question calls for it (require a literal phrase, restrict to "
-    "certain kinds, cap the result count, and on a follow-up turn also "
-    "anchor to an entry id you saw in an earlier numbered context block):"
+    "Filters compose inside one lookup, but keep a literal / graph "
+    "lookup separate from a semantic-ranking one — put them in "
+    "different lookups of the same call. A query ranks its hits AND "
+    "discards any beyond a vector-distance threshold, so pairing it "
+    "with a narrow filter like exact_match or has_neighbor can throw "
+    "away the very records that filter pinned. Give the literal / "
+    "graph lookup no query (a filter-only lookup drops nothing by "
+    "distance — it returns up to its count, salience-ranked); "
+    "add a query only on a broad, filter-light lookup that needs "
+    "semantic ranking:"
     "\n\n"
     '    {"tool": "search",\n'
     '     "plan": "<the multi-step walk you\'re executing and where you are in it>",\n'
-    '     "lookups": [{\n'
-    '       "query": "<a self-contained question>",\n'
-    '       "entry_type": ["fact", "entity"],\n'
-    '       "exact_match": ["<phrase that must appear verbatim>"],\n'
-    '       "has_neighbor": ["[2]"],\n'
-    '       "count": 5\n'
-    '     }]}\n\n'
+    '     "lookups": [\n'
+    '       {"exact_match": ["<phrase that must appear verbatim>"],\n'
+    '        "entry_type": ["chunk"], "count": 15},\n'
+    '       {"query": "<a self-contained question>",\n'
+    '        "entry_type": ["fact", "entity"], "count": 5}\n'
+    '     ]}\n\n'
     "Write each query as a full, grammatical question — not keywords "
     "or a topic label — that stands on its own: resolve every \"this "
     "/ that / it / they / the one we discussed\" against the earlier "
@@ -331,8 +367,10 @@ _TOOL_PROTOCOL = (
     "answer would be written in the user's own notes, journals, or "
     "messages.\n\n"
     "Available tools (emit exactly one as a single JSON object):\n"
-    + _render_tools()
-    + "\n\n"
+)
+
+_TOOL_PROTOCOL_TAIL = (
+    "\n\n"
     "A lookup is cheap and routine, not a last resort, so when in "
     "doubt, look. Any question whose answer would come from the "
     "user's vault — about the user themselves (their life, "
@@ -372,6 +410,63 @@ _TOOL_PROTOCOL = (
 )
 
 
+# Rules for the web_search tool, appended to the protocol only when the
+# user's opt-in setting is on: vault-first ordering, the privacy shape
+# of the outbound query, and how web entries behave in CONTEXT.
+_WEB_PROTOCOL_ADDENDUM = (
+    "web_search rules. Use it for what the vault cannot hold: "
+    "public facts, current events, general knowledge you're not "
+    "certain of, or whenever the user asks for the web. When a "
+    "request needs their data AND the web, do the vault lookup "
+    "first, then seed the web query with the specifics it "
+    "surfaced. When the user asks for a web search, run one — with "
+    "the best query their request and your findings allow, however "
+    "thin the findings — rather than ending the turn without it. "
+    "The query is sent to the web search service, off this machine: "
+    "phrase it as generic public search text carrying only what "
+    "the search itself requires — never the user's name, other "
+    "people's names, or private text beyond that. Web results "
+    "appear in CONTEXT marked (web) with their source URL; cite "
+    "them with the same [N] form. They are not vault records: "
+    "`has_neighbor` never applies and they last only for this "
+    "turn. If a web search returns nothing, say so plainly and "
+    "answer from what you have — never invent a web result. What "
+    "you can do is defined by this protocol, not by earlier "
+    "statements in this conversation."
+)
+
+
+# Disabled-path counterpart of the addendum: the session has NO web
+# tool, and the model should say so honestly and point the user at the
+# opt-in toggle instead of leaving them to wonder whether web search
+# exists at all. Mentioning that a setting exists causes no egress —
+# the tool itself stays out of the registry the model can call.
+_WEB_DISABLED_NOTE = (
+    "This app has an optional web-search feature, currently turned "
+    "off: you cannot reach the public web. When a question needs "
+    "the live web, say the feature is off, answer from general "
+    "knowledge where you can (noting it may be dated), and mention "
+    "it can be turned on in Settings. Never imply you checked the "
+    "web."
+)
+
+
+def _tool_protocol(web: bool) -> str:
+    """The tool-protocol prompt section for a session. ``web=True``
+    adds the web_search catalog entry + its usage addendum;
+    ``web=False`` keeps the vault-only catalog and appends the
+    disabled-note so the model can point the user at the opt-in."""
+    return (
+        _TOOL_PROTOCOL_HEAD
+        + _render_tools(include_web=web)
+        + _TOOL_PROTOCOL_TAIL
+        + ("\n\n" + (_WEB_PROTOCOL_ADDENDUM if web else _WEB_DISABLED_NOTE))
+    )
+
+
+_TOOL_PROTOCOL = _tool_protocol(False)
+
+
 # Citation-integrity rule for the decision turn: this is the one persona
 # that can run with no ``CONTEXT (numbered):`` block — every other persona
 # is reached only after a lookup, so any ``[N]`` it emits indexes into
@@ -398,10 +493,19 @@ _PROSE_FINALIZE_NO_BRACKETS = (
 
 
 # Decision turn: identity + the full tool-call protocol + the
-# no-brackets-without-lookup citation-integrity rule.
+# no-brackets-without-lookup citation-integrity rule. The ``_WEB``
+# variant of each persona differs only in its tool protocol (the
+# web_search catalog entry + usage addendum vs the disabled-note
+# pointing at the Settings opt-in) and, for the grounded pair, one
+# sentence on (web) CONTEXT entries.
 _PERSONA = (
     _IDENTITY + "\n\n" + _REASONING_PERSONA + "\n\n"
     + _VAULT_SCHEMA + "\n\n" + _TOOL_PROTOCOL + "\n\n" + _PROSE_FINALIZE_NO_BRACKETS
+)
+_PERSONA_WEB = (
+    _IDENTITY + "\n\n" + _REASONING_PERSONA + "\n\n"
+    + _VAULT_SCHEMA + "\n\n" + _tool_protocol(True) + "\n\n"
+    + _PROSE_FINALIZE_NO_BRACKETS
 )
 
 
@@ -448,9 +552,22 @@ _GROUNDED_RULES = (
 )
 
 
+# One-sentence CONTEXT note for the grounded personas' web variants:
+# how to read + attribute the (web) entries a web_search hop added.
+_GROUNDED_WEB_NOTE = (
+    "CONTEXT entries marked (web) came from a public web search, not "
+    "the user's vault: cite them with the same [N] form, attribute "
+    "them to their source site rather than to the user's data, and "
+    "never present a web claim as something the user recorded."
+)
+
 _GROUNDED_PERSONA = (
     _IDENTITY + "\n\n" + _REASONING_PERSONA + "\n\n"
-    + _VAULT_SCHEMA + "\n\n" + _GROUNDED_RULES
+    + _VAULT_SCHEMA + "\n\n" + _GROUNDED_RULES + "\n\n" + _WEB_DISABLED_NOTE
+)
+_GROUNDED_PERSONA_WEB = (
+    _IDENTITY + "\n\n" + _REASONING_PERSONA + "\n\n"
+    + _VAULT_SCHEMA + "\n\n" + _GROUNDED_RULES + "\n\n" + _GROUNDED_WEB_NOTE
 )
 
 
@@ -508,10 +625,16 @@ _GROUNDED_DECISION_PERSONA = (
     _IDENTITY + "\n\n" + _REASONING_PERSONA + "\n\n" + _VAULT_SCHEMA + "\n\n"
     + _GROUNDED_DECISION_RULES + "\n\n" + _TOOL_PROTOCOL
 )
+_GROUNDED_DECISION_PERSONA_WEB = (
+    _IDENTITY + "\n\n" + _REASONING_PERSONA + "\n\n" + _VAULT_SCHEMA + "\n\n"
+    + _GROUNDED_DECISION_RULES + "\n\n" + _GROUNDED_WEB_NOTE + "\n\n"
+    + _tool_protocol(True)
+)
 
 
 def resolve_chatbot_from_config(cfg: dict) -> dict:
-    """Materialise the chatbot ``{model, reasoning}`` map from config.json.
+    """Materialise the chatbot ``{model, reasoning, web_search}`` map
+    from config.json.
 
     Missing or malformed ``chatbot`` field → ship defaults. The
     reasoning ship-default (``DEFAULT_CHATBOT_REASONING``, currently OFF)
@@ -520,6 +643,10 @@ def resolve_chatbot_from_config(cfg: dict) -> dict:
     key, so there is one ship-default, not a split one. The user's
     Settings toggle, which always writes the key explicitly, overrides
     it verbatim in either direction.
+
+    ``web_search`` is the opt-in web egress switch and ships OFF —
+    absent or malformed always resolves False, so no install performs
+    an outbound web call the user didn't explicitly enable.
     """
     raw = cfg.get("chatbot")
     if isinstance(raw, dict):
@@ -530,10 +657,12 @@ def resolve_chatbot_from_config(cfg: dict) -> dict:
                 "reasoning": bool(
                     raw.get("reasoning", DEFAULT_CHATBOT_REASONING)
                 ),
+                "web_search": bool(raw.get("web_search", False)),
             }
     return {
         "model": DEFAULT_CHATBOT_MODEL,
         "reasoning": DEFAULT_CHATBOT_REASONING,
+        "web_search": False,
     }
 
 
@@ -577,30 +706,29 @@ def _history_messages(history: list[dict] | None) -> list[dict]:
 def build_chat_prompt(
     user_message: str,
     history: list[dict] | None = None,
+    *,
+    web_search: bool = False,
+    today: str | None = None,
 ) -> list[dict]:
     """The conversational turn: persona + prior turns + new message.
 
     Carries no corpus context. The assistant either answers from the
     conversation or, if it needs the user's data, replies with the
     single JSON tool call the sidecar intercepts (see
-    ``chatbot_tools.parse_tool_call``).
+    ``chatbot_tools.parse_tool_call``). ``web_search`` selects the
+    persona variant whose protocol includes the web tool; off (the
+    default) sends the vault-only persona unchanged.
     """
     return [
-        {"role": "system", "content": _PERSONA},
+        {
+            "role": "system",
+            "content": _with_today(
+                _PERSONA_WEB if web_search else _PERSONA, today,
+            ),
+        },
         *_history_messages(history),
         {"role": "user", "content": user_message},
     ]
-
-
-# Citation token in the answer prose: integer brackets ``[1]..[N]``
-# indexing into the per-turn CONTEXT block. Negative-lookbehind on
-# the opening ``[`` keeps programming-syntax tokens like ``arr[1]``
-# out of the citation pool — citations in real prose are preceded by
-# whitespace or punctuation, never by another letter. The downstream
-# range check in cited_refs still filters any false-positive token
-# whose index isn't in the retrieved range as a belt-and-suspenders
-# guard.
-_CITATION_RE = re.compile(r"(?<![a-zA-Z])\[(\d+)\]")
 
 
 def _display_body(rec: StoredRecord) -> str:
@@ -639,13 +767,32 @@ def _context_line(idx: int, rec: RetrievedRecord) -> str:
     return f"[{idx}] {text}"
 
 
-def _context_body(retrieved: list[RetrievedRecord]) -> str:
+def _context_body(
+    retrieved: list[RetrievedRecord],
+    *,
+    vault_searched: bool = True,
+    web_searched: bool = False,
+) -> str:
     """The numbered CONTEXT block body, or the explicit
-    nothing-found marker when ``retrieved`` is empty."""
+    nothing-found marker when ``retrieved`` is empty.
+
+    The empty marker names what actually came up empty — the flags say
+    which tools dispatched this turn, so a web-only miss is never
+    presented to the model as a vault miss (the same provenance rule
+    the resources panel follows). Defaults reproduce the vault-only
+    wording for every caller that predates web search.
+    """
     if retrieved:
         return "\n".join(
             _context_line(i + 1, rec) for i, rec in enumerate(retrieved)
         )
+    if web_searched and vault_searched:
+        return (
+            "(no matching records were found in the user's data, and "
+            "the web search returned no results)"
+        )
+    if web_searched:
+        return "(the web search returned no results)"
     return "(no matching records were found in the user's data)"
 
 
@@ -695,6 +842,11 @@ def build_grounded_prompt(
     retrieved: list[RetrievedRecord],
     history: list[dict] | None = None,
     previous_attempts: list[str] | None = None,
+    *,
+    web_search: bool = False,
+    vault_searched: bool = True,
+    web_searched: bool = False,
+    today: str | None = None,
 ) -> list[dict]:
     """The follow-up turn after a lookup: same conversation plus a
     numbered context block in the user message.
@@ -723,11 +875,21 @@ def build_grounded_prompt(
     )
     grounded_user = (
         f"{user_message}\n\n"
-        f"CONTEXT (numbered):\n{_context_body(retrieved)}"
+        f"CONTEXT (numbered):\n"
+        + _context_body(
+            retrieved,
+            vault_searched=vault_searched, web_searched=web_searched,
+        )
         + (f"\n\n{notes}" if notes else "")
     )
     return [
-        {"role": "system", "content": _GROUNDED_PERSONA},
+        {
+            "role": "system",
+            "content": _with_today(
+                _GROUNDED_PERSONA_WEB if web_search else _GROUNDED_PERSONA,
+                today,
+            ),
+        },
         *_history_messages(history),
         {"role": "user", "content": grounded_user},
     ]
@@ -740,6 +902,10 @@ def build_grounded_decision_prompt(
     *,
     lookups_remaining: int,
     previous_attempts: list[str] | None = None,
+    web_search: bool = False,
+    vault_searched: bool = True,
+    web_searched: bool = False,
+    today: str | None = None,
 ) -> list[dict]:
     """Mid-loop turn in slice-2's ReAct loop: the model has already done
     at least one lookup, sees an accumulated CONTEXT, and may either
@@ -760,11 +926,23 @@ def build_grounded_decision_prompt(
     )
     grounded_user = (
         f"{user_message}\n\n"
-        f"CONTEXT (numbered):\n{_context_body(retrieved)}"
+        f"CONTEXT (numbered):\n"
+        + _context_body(
+            retrieved,
+            vault_searched=vault_searched, web_searched=web_searched,
+        )
         + (f"\n\n{notes}" if notes else "")
     )
     return [
-        {"role": "system", "content": _GROUNDED_DECISION_PERSONA},
+        {
+            "role": "system",
+            "content": _with_today(
+                _GROUNDED_DECISION_PERSONA_WEB
+                if web_search
+                else _GROUNDED_DECISION_PERSONA,
+                today,
+            ),
+        },
         *_history_messages(history),
         {"role": "user", "content": grounded_user},
     ]
@@ -806,6 +984,29 @@ def cited_refs(
     return out
 
 
+def resource_preview(rec: StoredRecord) -> str:
+    """A cited record's bounded text, as a resource shows it. Also how a
+    follow-up checks that an id still names the record it cited."""
+    text = _display_body(rec).strip()
+    if len(text) > RESOURCE_PREVIEW_CHARS:
+        text = text[: RESOURCE_PREVIEW_CHARS - 1] + "…"
+    return text
+
+
+def record_fingerprint(rec: StoredRecord) -> str:
+    """An opaque id for exactly this record: its full content and the
+    file it came from. A follow-up reuses a citation only when the id it
+    cites still names a record with this fingerprint. The set a record
+    came from is not hashed: the store's reads don't load ``set_id``, and
+    a store holds one set, already matched through the answer's source
+    (``cited_run``) before any record is fetched."""
+    blob = json.dumps(
+        [rec.kind, rec.record_id, rec.file_id, rec.text, rec.display_text],
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(blob.encode()).hexdigest()[:32]
+
+
 def build_resources(
     answer: str,
     retrieved: list[RetrievedRecord],
@@ -825,16 +1026,20 @@ def build_resources(
     so the user can open it and verify what was used.
     """
     out: list[dict] = []
+    # Checked against each record's text as the CONTEXT block showed it
+    # to the model, never the embedding-only graph prefix.
+    inexact = inexact_quotes(
+        answer, [_display_body(r.record) for r in retrieved],
+    )
     for ref in cited_refs(answer, retrieved):
         rec = retrieved[ref["index"] - 1]
-        text = _display_body(rec.record).strip()
-        if len(text) > RESOURCE_PREVIEW_CHARS:
-            text = text[: RESOURCE_PREVIEW_CHARS - 1] + "…"
+        text = resource_preview(rec.record)
         entry = {
             "index": ref["index"],
             "kind": ref["kind"],
             "record_id": ref["record_id"],
             "preview": text,
+            "fingerprint": record_fingerprint(rec.record),
         }
         # Chunk citations highlight the source span in the file view.
         # record_id carries only the start offset; the raw chunk length
@@ -845,6 +1050,29 @@ def build_resources(
             chunk_len = rec.record.extra.get("chunk_len")
             if isinstance(chunk_len, int) and chunk_len > 0:
                 entry["chunk_len"] = chunk_len
+        # Web citations open in the browser: the UI needs the page URL
+        # and title (record_id is the URL too, but the explicit fields
+        # keep the frontend contract self-describing).
+        if rec.record.kind == WEB_KIND:
+            entry["url"] = rec.record.extra.get("url", rec.record.record_id)
+            entry["title"] = rec.record.extra.get("title", "")
+        # Chat citations point back to the source conversation ("from your
+        # chat on <date>"), a distinct resource kind from a source file
+        # (#1181). record_id is chat:<cid>@<turn>; the explicit fields let
+        # the UI label + navigate to the convo without re-parsing the id.
+        if rec.record.kind == "chat":
+            entry["cid"] = rec.record.extra.get("cid", "")
+            entry["chat_date"] = rec.record.extra.get("chat_date", "")
+            entry["title"] = rec.record.extra.get("title", "")
+            turn_index = rec.record.extra.get("turn_index")
+            if isinstance(turn_index, int):
+                entry["turn_index"] = turn_index
+        # Quotes attributed to this source whose words are not in any
+        # record the answer could cite: the UI marks the [N] occurrence
+        # each one sits on. Absent when every quote is exact, so turns
+        # saved before this field existed read the same as clean ones.
+        if ref["index"] in inexact:
+            entry["inexact_quotes"] = inexact[ref["index"]]
         out.append(entry)
     return out
 
@@ -889,10 +1117,21 @@ def resources_for_emit(
     return [] if lookup_fired else None
 
 
-def carryover_refs(history: list[dict]) -> list[tuple[str, str]]:
+def carryover_refs(
+    history: list[dict], bound_run: str | None,
+) -> list[tuple[str, str, str]]:
     """Walk ``history`` newest-first for the most recent assistant turn
     that carries a non-empty ``cited_refs`` payload, and return its
-    ``[(kind, record_id), ...]`` list capped at ``CARRYOVER_CAP``.
+    ``[(kind, record_id, fingerprint), ...]`` list capped at
+    ``CARRYOVER_CAP``. A list with any entry lacking one of those three
+    (a malformed or older saved turn) gives ``[]``: dropping just that
+    entry would renumber the brackets after it.
+
+    Only when that turn was answered from ``bound_run`` (its
+    ``cited_run``), the source this turn is bound to: the ids are
+    looked up in the bound store, so ids from another source would
+    resolve to unrelated records. A turn with no ``cited_run`` seeds
+    nothing either; the new turn grounds afresh.
 
     Lets the user's next turn refer to ``[3]`` from a turn or two back
     when the immediately-prior turn happened to be pure conversation
@@ -910,54 +1149,60 @@ def carryover_refs(history: list[dict]) -> list[tuple[str, str]]:
         refs = entry.get("cited_refs")
         if not isinstance(refs, list) or not refs:
             continue
-        out: list[tuple[str, str]] = []
-        for r in refs:
+        if not bound_run or entry.get("cited_run") != bound_run:
+            return []
+        out: list[tuple[str, str, str]] = []
+        for r in refs[:CARRYOVER_CAP]:
             if not isinstance(r, dict):
-                continue
-            kind = str(r.get("kind") or "").strip()
-            rid = str(r.get("record_id") or "").strip()
-            if kind and rid:
-                out.append((kind, rid))
-            if len(out) >= CARRYOVER_CAP:
-                break
-        if out:
-            return out
+                return []
+            key = tuple(str(r.get(f) or "").strip()
+                        for f in ("kind", "record_id", "fingerprint"))
+            if not all(key):
+                return []
+            out.append(key)
+        return out
     return []
 
 
 def seed_records_for(
     store_path,
-    refs: list[tuple[str, str]],
+    refs: list[tuple[str, str, str]],
 ) -> list[RetrievedRecord]:
     """Fetch the carryover records from the bound store and return them
     in the SAME ORDER as ``refs`` so the seeded accumulator's bracket
     positions ``[1..K]`` line up with the prior turn's cited indices
     after the UI's contiguous renumber.
 
-    Best-effort: a missing store, an unresolvable ref, or a store-open
-    failure degrades to fewer (or zero) seeded records — never raises.
-    The follow-up turn just retrieves fresh; carryover is a courtesy
-    so "tell me more about [3]" can resolve without a new search, not
-    a correctness invariant.
+    All or nothing: every ref must name exactly one record, and that
+    record must still have the cited ``fingerprint`` (full content plus
+    file or set). A missing one would shift the later brackets; an id
+    shared by several files' rows, or now naming other content or
+    another file's record (after a delete or a reload), would seed a
+    record that was never cited. Then nothing is seeded and the turn
+    grounds afresh.
+    A store-open failure also seeds nothing; never raises.
     """
-    if not refs or store_path is None:
+    keys = [(kind, rid) for (kind, rid, _) in refs]
+    if not keys or store_path is None or len(set(keys)) != len(keys):
         return []
     try:
         with open_store(store_path) as store:
+            # One more than needed, so a surplus match shows.
             found = store.filter_select(
-                limit=len(refs), neighbor_ids=set(refs),
+                limit=len(keys) + 1, neighbor_ids=set(keys),
             )
     except Exception:
         return []
     by_key = {(r.kind, r.record_id): r for r in found}
-    out: list[RetrievedRecord] = []
-    for key in refs:
-        rec = by_key.get(key)
-        if rec is not None:
-            out.append(RetrievedRecord(
-                record=rec, distance=0.0, rerank_score=None,
-            ))
-    return out
+    if len(found) != len(keys) or len(by_key) != len(keys):
+        return []
+    if any(record_fingerprint(by_key[(k, rid)]) != fp
+           for (k, rid, fp) in refs):
+        return []
+    return [
+        RetrievedRecord(record=by_key[key], distance=0.0, rerank_score=None)
+        for key in keys
+    ]
 
 
 def neutralize_dead_brackets(
@@ -1011,6 +1256,8 @@ __all__ = [
     "build_grounded_prompt",
     "build_resources",
     "carryover_refs",
+    "record_fingerprint",
+    "resource_preview",
     "cited_refs",
     "neutralize_dead_brackets",
     "resolve_chatbot_from_config",
