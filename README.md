@@ -307,33 +307,32 @@ see how trustworthy the chain is.
 Two roots, split along Unix conventions:
 
 ```
-~/.basevault/logs/                             # app runs only (Tauri sets agent=app)
-  <run-id>/                                    # flat per-run dirs
+~/.basevault/jobs/                             # every job (Tauri sets agent=app)
+  <job-type>/<run-id>/                         # pipeline runs: ingestion-fast,
+                                               # ingestion-full, consolidation,
+                                               # full-pipeline (eval/tests)
     run.log                pipeline log for this run
     config.json            static start-of-run snapshot (write-once)
     llm-calls.jsonl        append-only event log (begin/end/cycle markers)
     llm-stats.json         end-of-run rollup materialized from the jsonl
     llm-stats.txt          human-readable rollup sibling
     paused.flag            present iff Tauri-side paused (runtime marker)
-    run.json               legacy; only on pre-#165 runs (read-fallback only)
     intermediate/          canonical JSON artifacts + preprocessed markdown
     stages/                per-stage on-disk markers + topic / entity files
     vault/                 only under experiment --emit-vault
 
-~/.basevault/logs-dev/                         # everything else — scripts, smoke,
-  <run-id>/                                    # tests, ad-hoc CLI (agent=experiment,
-                                               # the default when BASEVAULT_AGENT is
-                                               # unset). Not scanned by the GUI.
+  attestation/<id>.json, prewarm/<id>.json    # small per-job records
 
-  sweeps/<sweep-id>/                           # eval namespace (run_benchmark_sweep)
+  (a dev run pointed at this root stamps agent=experiment in its config;
+   the GUI filters agent=app so it doesn't show. Tests, eval sweeps and
+   CLI sessions point BASEVAULT_JOBS_ROOT at their own folder instead.
+   Runs an earlier release left in ~/.basevault/logs/ are not read.)
+
+~/.basevault/evals/sweeps/<sweep-id>/          # eval namespace (run_benchmark_sweep)
     eval.json              sweep manifest (cases, modes, judge_model)
     report/judge.md        cross-case judge output
-    <case>-<mode>/         one per planned run; same shape as above
-
-  Pre-flatten corpora at <session>/eval-<ts>/<run>/ under either root are
-  still readable — the Tauri walk and resume path both accept the legacy
-  nested shape.
-~/.basevault/config.json     app UI state (last-loaded inputs, mode)
+    jobs/full-pipeline/<case>-<mode>/   one per planned run; same shape as above
+~/.basevault/config.json     app UI state (the vault's file list `vault_files`, mode)
 ~/.basevault/.migration-v1-done    one-shot migration marker
 
 ~/Documents/BaseVault/       user-facing vault root — flat

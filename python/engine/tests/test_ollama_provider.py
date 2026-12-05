@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from engine.ollama_provider import OllamaProvider
-from engine.phases.model_specs import _reasoning_kwargs
+from engine.models import _reasoning_kwargs
 from kernel.abstractions import LlmCall
 from kernel.enums import PhaseName
 

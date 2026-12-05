@@ -14,11 +14,20 @@
  *   onNavigate({ runId, relPath, anchor })
  * — the same shape App.jsx's handleMarkdownNavigate already accepts.
  *
+ * `runId` is really a browse SOURCE token: a bare run_id for a run, or
+ * `set:<id>` / `file:<key>` for a vault set / file. The reads go
+ * through the `read_source_*` commands, whose resolver treats a bare
+ * token as a run_id — so run browsing is unchanged and the same
+ * components render vault set/file content. (The prop keeps its name to
+ * avoid churning the deep Wikilink/navTarget plumbing; the token flows
+ * through onNavigate unchanged.)
+ *
  * In-flight refresh: each component re-fetches when `refreshTick`
  * changes (App.jsx bumps it on pipeline-progress events).
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invokeRead } from "./singleFlight";
+import { useLiveResult } from "./useLiveResult";
 import { prettyDate } from "./dateFormat";
 
 // ── Tiny helpers ───────────────────────────────────────────────────────────
@@ -163,6 +172,33 @@ function buildFactsCitedBy(patternsAll) {
   });
   Object.values(out).forEach((list) =>
     list.sort((a, b) => b[2] - a[2] || a[0].localeCompare(b[0]) || a[1] - b[1])
+  );
+  return out;
+}
+
+// Cross-scope cited-by: fact_id → [{topic, pIdx, conf}]. Keyed by the
+// STABLE fact_id (`fact_deps`, the id-stable twin of `source_facts` —
+// schema Pattern.fact_deps) so a FILE fact can be matched to the
+// VAULT-level patterns it feeds, even though positional fact indices
+// differ across sources. `fact_deps[i]` pairs with `source_facts[i]` so
+// the edge confidence carries over. Patterns minted before ids shipped
+// have empty fact_deps and simply don't contribute (no false links).
+function buildFactsCitedByFactId(patternsAll) {
+  const out = {};
+  Object.entries(patternsAll || {}).forEach(([topic, pats]) => {
+    (pats || []).forEach((pat, pIdx) => {
+      const deps = Array.isArray(pat.fact_deps) ? pat.fact_deps : [];
+      const sf = Array.isArray(pat.source_facts) ? pat.source_facts : [];
+      deps.forEach((fid, i) => {
+        if (!fid) return;
+        const conf = Array.isArray(sf[i]) ? sf[i][1] : 1;
+        if (!out[fid]) out[fid] = [];
+        out[fid].push({ topic, pIdx, conf });
+      });
+    });
+  });
+  Object.values(out).forEach((list) =>
+    list.sort((a, b) => b.conf - a.conf || a.topic.localeCompare(b.topic) || a.pIdx - b.pIdx)
   );
   return out;
 }
@@ -920,20 +956,40 @@ export function FactsView({ runId, topic, refreshTick, onNavigate }) {
   const [facts, setFacts] = useState([]);
   const [patternsAll, setPatternsAll] = useState({});
   const [entitiesPayload, setEntitiesPayload] = useState(null);
+  // When viewing ONE FILE's facts, also pull the VAULT patterns so a
+  // fact's "Cited by" can surface the vault-scale patterns it feeds — not
+  // just this file's own. Matched by stable fact_id (fact_deps), so no
+  // extra vault-fact fetch is needed. Skipped when the source already IS
+  // a set (the shown patterns are the vault's) to avoid a self-join.
+  const isFileSource = typeof runId === "string" && runId.startsWith("file:");
+  const [vaultPatternsAll, setVaultPatternsAll] = useState({});
 
+  const issueTopicRead = useLiveResult(`${runId}|${topic}`);
   useEffect(() => {
-    let cancelled = false;
-    invoke("read_run_facts_for_topic", { runId, topic })
-      .then((r) => { if (!cancelled) setFacts(Array.isArray(r) ? r : []); })
-      .catch(() => { if (!cancelled) setFacts([]); });
-    invoke("read_run_patterns_all", { runId })
-      .then((r) => { if (!cancelled) setPatternsAll(r && typeof r === "object" ? r : {}); })
-      .catch(() => { if (!cancelled) setPatternsAll({}); });
-    invoke("read_run_entities", { runId })
-      .then((r) => { if (!cancelled) setEntitiesPayload(r || null); })
-      .catch(() => { if (!cancelled) setEntitiesPayload(null); });
-    return () => { cancelled = true; };
-  }, [runId, topic, refreshTick]);
+    const live = issueTopicRead();
+    invokeRead("read_source_facts_for_topic", { source: runId, topic })
+      .then((r) => { if (live()) setFacts(Array.isArray(r) ? r : []); })
+      .catch(() => { if (live()) setFacts([]); });
+    invokeRead("read_source_patterns_all", { source: runId })
+      .then((r) => { if (live()) setPatternsAll(r && typeof r === "object" ? r : {}); })
+      .catch(() => { if (live()) setPatternsAll({}); });
+    invokeRead("read_source_entities", { source: runId })
+      .then((r) => { if (live()) setEntitiesPayload(r || null); })
+      .catch(() => { if (live()) setEntitiesPayload(null); });
+    return undefined;
+  }, [runId, topic, refreshTick, issueTopicRead]);
+
+  const issueVaultPatternsRead = useLiveResult(isFileSource ? "set:vault" : null);
+  useEffect(() => {
+    if (!isFileSource) { setVaultPatternsAll({}); return undefined; }
+    const live = issueVaultPatternsRead();
+    invokeRead("read_source_patterns_all", { source: "set:vault" })
+      .then((r) => {
+        if (live()) setVaultPatternsAll(r && typeof r === "object" ? r : {});
+      })
+      .catch(() => { if (live()) setVaultPatternsAll({}); });
+    return undefined;
+  }, [isFileSource, refreshTick, issueVaultPatternsRead]);
 
   const factAnchors = useMemo(() => computeFactAnchors(facts), [facts]);
   // Display the facts newest-first. Anchors + cited-by stay keyed by the
@@ -951,6 +1007,19 @@ export function FactsView({ runId, topic, refreshTick, onNavigate }) {
     });
     return out;
   }, [patternsAll]);
+  // Vault-scale cited-by: fact_id → [{topic, pIdx, conf}] over the vault's
+  // patterns, plus their anchors (for the set:vault navTarget).
+  const vaultCitedByFactId = useMemo(
+    () => buildFactsCitedByFactId(vaultPatternsAll),
+    [vaultPatternsAll],
+  );
+  const vaultPatternAnchorsByTopic = useMemo(() => {
+    const out = {};
+    Object.entries(vaultPatternsAll).forEach(([t, pats]) => {
+      out[t] = computePatternAnchors(pats || []);
+    });
+    return out;
+  }, [vaultPatternsAll]);
   // (normalized name + entity_type) → {canonical_id, canonical_name}.
   // Aliases map to the same record, so a fact's raw entity ref can
   // resolve via either the canonical name or any alias the entities
@@ -1028,6 +1097,17 @@ export function FactsView({ runId, topic, refreshTick, onNavigate }) {
         const meta = `${undatedMarker}${itemType} · confidence ${conf}`;
         const ents = fact.entities || [];
         const cited = citedByMap[`${topic}#${idx}`] || [];
+        // Vault-scale patterns citing this fact (matched by stable
+        // fact_id), minus any already shown among this file's OWN patterns
+        // (a carried pattern shares its id across scopes — dedupe on it).
+        const localPatIds = new Set(
+          cited.map(([t, pIdx]) => patternsAll?.[t]?.[pIdx]?.id).filter(Boolean),
+        );
+        const vaultCited = (fact.id ? vaultCitedByFactId[fact.id] || [] : [])
+          .filter((v) => {
+            const vid = vaultPatternsAll?.[v.topic]?.[v.pIdx]?.id;
+            return !vid || !localPatIds.has(vid);
+          });
         return (
           <Section key={idx} anchor={anchor} displayNum={pos + 1} title={title} meta={meta}>
             {ents.length > 0 ? (
@@ -1067,7 +1147,7 @@ export function FactsView({ runId, topic, refreshTick, onNavigate }) {
               evidence={fact.evidence || []}
               onNavigate={onNavigate}
             />
-            {cited.length > 0 ? (
+            {cited.length > 0 || vaultCited.length > 0 ? (
               <>
                 <p className="md-p"><strong>Cited by:</strong></p>
                 <ul className="prov-list">
@@ -1086,7 +1166,7 @@ export function FactsView({ runId, topic, refreshTick, onNavigate }) {
                       (pat.kind || "pattern").toLowerCase().replace(/\s+/g, "-")
                     )}`;
                     return (
-                      <li key={i} className="prov-item prov-item-root">
+                      <li key={`local-${i}`} className="prov-item prov-item-root">
                         <ProvRowRoot
                           pct={pct}
                           summary={pat.name || pat.description || "(unnamed pattern)"}
@@ -1094,6 +1174,37 @@ export function FactsView({ runId, topic, refreshTick, onNavigate }) {
                           navTarget={navTarget}
                           onNavigate={onNavigate}
                           rowTitle={`${pct}% match`}
+                        />
+                      </li>
+                    );
+                  })}
+                  {/* Vault-scale patterns this file fact feeds — matched by
+                      stable fact_id, navigating to the set:vault pattern.
+                      Tagged "Vault ·" so cross-scope citations read clearly. */}
+                  {vaultCited.map((v, i) => {
+                    const pat = vaultPatternsAll?.[v.topic]?.[v.pIdx];
+                    if (!pat) return null;
+                    const a =
+                      vaultPatternAnchorsByTopic[v.topic]?.get(v.pIdx) ||
+                      `pattern-${v.pIdx + 1}`;
+                    const pct = Math.round(v.conf * 100);
+                    const navTarget = {
+                      runId: "set:vault",
+                      relPath: `${STAGE_DIRS[3]}/${v.topic}.md`,
+                      anchor: a,
+                    };
+                    const typeTag = `Vault · ${titleCaseSlug(v.topic)} ${titleCaseSlug(
+                      (pat.kind || "pattern").toLowerCase().replace(/\s+/g, "-")
+                    )}`;
+                    return (
+                      <li key={`vault-${i}`} className="prov-item prov-item-root">
+                        <ProvRowRoot
+                          pct={pct}
+                          summary={pat.name || pat.description || "(unnamed pattern)"}
+                          typeTag={typeTag}
+                          navTarget={navTarget}
+                          onNavigate={onNavigate}
+                          rowTitle={`${pct}% match · vault-scale pattern`}
                         />
                       </li>
                     );
@@ -1131,19 +1242,20 @@ export function EntityView({ runId, entityId, refreshTick, onNavigate }) {
     setExpandedRelations(new Set());
   }, [runId, entityId]);
 
+  const issueEntityRead = useLiveResult(`${runId}|${entityId}`);
   useEffect(() => {
-    let cancelled = false;
-    invoke("read_run_entity", { runId, entityId })
-      .then((r) => { if (!cancelled) setEntity(r || null); })
-      .catch(() => { if (!cancelled) setEntity(null); });
-    invoke("read_run_entities", { runId })
-      .then((r) => { if (!cancelled) setAllEntities(r || null); })
-      .catch(() => { if (!cancelled) setAllEntities(null); });
-    invoke("read_run_facts_all", { runId })
-      .then((r) => { if (!cancelled) setFactsAll(r && typeof r === "object" ? r : {}); })
-      .catch(() => { if (!cancelled) setFactsAll({}); });
-    return () => { cancelled = true; };
-  }, [runId, entityId, refreshTick]);
+    const live = issueEntityRead();
+    invokeRead("read_source_entity", { source: runId, entityId })
+      .then((r) => { if (live()) setEntity(r || null); })
+      .catch(() => { if (live()) setEntity(null); });
+    invokeRead("read_source_entities", { source: runId })
+      .then((r) => { if (live()) setAllEntities(r || null); })
+      .catch(() => { if (live()) setAllEntities(null); });
+    invokeRead("read_source_facts_all", { source: runId })
+      .then((r) => { if (live()) setFactsAll(r && typeof r === "object" ? r : {}); })
+      .catch(() => { if (live()) setFactsAll({}); });
+    return undefined;
+  }, [runId, entityId, refreshTick, issueEntityRead]);
 
   const idToName = useMemo(() => {
     const map = {};
@@ -1453,19 +1565,20 @@ export function PatternsView({ runId, topic, refreshTick, onNavigate }) {
   const [factsForTopic, setFactsForTopic] = useState([]);
   const [insights, setInsights] = useState(null);
 
+  const issueTopicRead = useLiveResult(`${runId}|${topic}`);
   useEffect(() => {
-    let cancelled = false;
-    invoke("read_run_patterns_for_topic", { runId, topic })
-      .then((r) => { if (!cancelled) setPatterns(Array.isArray(r) ? r : []); })
-      .catch(() => { if (!cancelled) setPatterns([]); });
-    invoke("read_run_facts_for_topic", { runId, topic })
-      .then((r) => { if (!cancelled) setFactsForTopic(Array.isArray(r) ? r : []); })
-      .catch(() => { if (!cancelled) setFactsForTopic([]); });
-    invoke("read_run_insights", { runId })
-      .then((r) => { if (!cancelled) setInsights(r || null); })
-      .catch(() => { if (!cancelled) setInsights(null); });
-    return () => { cancelled = true; };
-  }, [runId, topic, refreshTick]);
+    const live = issueTopicRead();
+    invokeRead("read_source_patterns_for_topic", { source: runId, topic })
+      .then((r) => { if (live()) setPatterns(Array.isArray(r) ? r : []); })
+      .catch(() => { if (live()) setPatterns([]); });
+    invokeRead("read_source_facts_for_topic", { source: runId, topic })
+      .then((r) => { if (live()) setFactsForTopic(Array.isArray(r) ? r : []); })
+      .catch(() => { if (live()) setFactsForTopic([]); });
+    invokeRead("read_source_insights", { source: runId })
+      .then((r) => { if (live()) setInsights(r || null); })
+      .catch(() => { if (live()) setInsights(null); });
+    return undefined;
+  }, [runId, topic, refreshTick, issueTopicRead]);
 
   const patternAnchors = useMemo(() => computePatternAnchors(patterns), [patterns]);
   const citedByMap = useMemo(() => buildPatternsCitedBy(insights), [insights]);
@@ -1600,22 +1713,23 @@ export function InsightsView({ runId, refreshTick, onNavigate }) {
   const [factsAll, setFactsAll] = useState({});
   const [actions, setActions] = useState(null);
 
+  const issueRunRead = useLiveResult(runId);
   useEffect(() => {
-    let cancelled = false;
-    invoke("read_run_insights", { runId })
-      .then((r) => { if (!cancelled) setInsights(r || null); })
-      .catch(() => { if (!cancelled) setInsights(null); });
-    invoke("read_run_patterns_all", { runId })
-      .then((r) => { if (!cancelled) setPatternsAll(r || {}); })
-      .catch(() => { if (!cancelled) setPatternsAll({}); });
-    invoke("read_run_facts_all", { runId })
-      .then((r) => { if (!cancelled) setFactsAll(r || {}); })
-      .catch(() => { if (!cancelled) setFactsAll({}); });
-    invoke("read_run_actions", { runId })
-      .then((r) => { if (!cancelled) setActions(r || null); })
-      .catch(() => { if (!cancelled) setActions(null); });
-    return () => { cancelled = true; };
-  }, [runId, refreshTick]);
+    const live = issueRunRead();
+    invokeRead("read_source_insights", { source: runId })
+      .then((r) => { if (live()) setInsights(r || null); })
+      .catch(() => { if (live()) setInsights(null); });
+    invokeRead("read_source_patterns_all", { source: runId })
+      .then((r) => { if (live()) setPatternsAll(r || {}); })
+      .catch(() => { if (live()) setPatternsAll({}); });
+    invokeRead("read_source_facts_all", { source: runId })
+      .then((r) => { if (live()) setFactsAll(r || {}); })
+      .catch(() => { if (live()) setFactsAll({}); });
+    invokeRead("read_source_actions", { source: runId })
+      .then((r) => { if (live()) setActions(r || null); })
+      .catch(() => { if (live()) setActions(null); });
+    return undefined;
+  }, [runId, refreshTick, issueRunRead]);
 
   const cross = insights?.cross_domain || [];
   const crit = insights?.critical || [];
@@ -1806,22 +1920,23 @@ export function ActionsView({ runId, refreshTick, onNavigate }) {
   const [patternsAll, setPatternsAll] = useState({});
   const [factsAll, setFactsAll] = useState({});
 
+  const issueRunRead = useLiveResult(runId);
   useEffect(() => {
-    let cancelled = false;
-    invoke("read_run_actions", { runId })
-      .then((r) => { if (!cancelled) setActionsPayload(r || null); })
-      .catch(() => { if (!cancelled) setActionsPayload(null); });
-    invoke("read_run_insights", { runId })
-      .then((r) => { if (!cancelled) setInsights(r || null); })
-      .catch(() => { if (!cancelled) setInsights(null); });
-    invoke("read_run_patterns_all", { runId })
-      .then((r) => { if (!cancelled) setPatternsAll(r || {}); })
-      .catch(() => { if (!cancelled) setPatternsAll({}); });
-    invoke("read_run_facts_all", { runId })
-      .then((r) => { if (!cancelled) setFactsAll(r || {}); })
-      .catch(() => { if (!cancelled) setFactsAll({}); });
-    return () => { cancelled = true; };
-  }, [runId, refreshTick]);
+    const live = issueRunRead();
+    invokeRead("read_source_actions", { source: runId })
+      .then((r) => { if (live()) setActionsPayload(r || null); })
+      .catch(() => { if (live()) setActionsPayload(null); });
+    invokeRead("read_source_insights", { source: runId })
+      .then((r) => { if (live()) setInsights(r || null); })
+      .catch(() => { if (live()) setInsights(null); });
+    invokeRead("read_source_patterns_all", { source: runId })
+      .then((r) => { if (live()) setPatternsAll(r || {}); })
+      .catch(() => { if (live()) setPatternsAll({}); });
+    invokeRead("read_source_facts_all", { source: runId })
+      .then((r) => { if (live()) setFactsAll(r || {}); })
+      .catch(() => { if (live()) setFactsAll({}); });
+    return undefined;
+  }, [runId, refreshTick, issueRunRead]);
 
   const actions = actionsPayload?.actions || [];
 

@@ -1,18 +1,17 @@
 """Issue #209: progress invariant `completed ≤ total` under retry storms.
 
-The rust derivation in `src-tauri/src/lib.rs` counts LEAF `end`
+The rust derivation in `src-tauri/src/run_state.rs` counts LEAF `end`
 events (call_ids that no other begin's `retry_of_call_id` points back
 at) and exposes the difference from total ends as `retries`. The
-python tracker grows `est_calls` only on structural fan-out via
-`_bump_stage_est`. These two are designed to balance: leaf count must
-stay ≤ tracker's pipeline total under every retry shape the runner
-produces.
+python tracker is credited once per successful leaf (the kernel
+progress hook skips failed halve/retry parents), and keeps every
+in-flight stage's estimate above its credits — so however many leaves
+a fan-out produces, completed stays below the pipeline total.
 
 This file pins the invariant on synthetic jsonl shapes that mirror
 the retry surface (load retry, halve cascade, sample loop,
-reasoning-off retry). If a future change to the runner's fan-out
-logic forgets to bump `est_calls` (or bumps too much), one of these
-scenarios will fail.
+reasoning-off retry). No fan-out site has to announce its extra
+leaves: crediting them is enough.
 
 The leaf-count helper here mirrors the rust algorithm verbatim — if
 they drift, the rust unit tests in lib.rs (`derive_progress_leaf_*`)
@@ -78,10 +77,8 @@ def test_leaf_count_transient_chain_credits_only_terminal():
 def test_leaf_count_halve_cascade_credits_grandchildren():
     # `parent` halves into `a, b`; `b` halves into `b1, b2`. Leaves
     # are `a, b1, b2` — 3 productive results. Intermediates `parent, b`
-    # are surfaced as `+2 retries`. The runner's
-    # `_bump_stage_est("extract", 1)` per halve event grows the
-    # denominator by exactly 2 here (one bump per halve event), so
-    # ratio = 3 leaves / (1 + 2) bumps = 3/3 = 1.0. ✓
+    # are surfaced as `+2 retries`. The tracker was told 1 call; the
+    # 3 credited leaves grow it while running and settle it at 3.
     begins = [
         {"call_id": "parent", "stage": "extract"},
         {"call_id": "a", "stage": "extract", "retry_of_call_id": "parent"},
@@ -96,19 +93,21 @@ def test_leaf_count_halve_cascade_credits_grandchildren():
     leaves, retries = _leaf_count(begins, ends)
     assert (leaves, retries) == (3, 2)
 
-    # Tracker side: 1 starting est + 2 halve bumps = 3. Matches leaf count.
     tracker = ProgressTracker()
     tracker.register_stage("extract", "test-model", est_calls=1)
-    tracker.bump_est_calls("extract", 1)  # first halve event
-    tracker.bump_est_calls("extract", 1)  # second halve event
-    assert tracker.compute_pipeline_total_calls() == 3
+    tracker.mark_stage_started("extract")
+    for _ in range(leaves):
+        tracker.record_call("extract", 1.0)
+        snap = tracker.snapshot()
+        assert snap["completed_calls_pipeline"] < snap["total_calls_pipeline"]
+    tracker.mark_stage_finished("extract")
+    assert tracker.compute_pipeline_total_calls() == leaves == 3
 
 
 def test_leaf_count_sample_loop_credits_only_terminal_iteration():
     # Patterns sample loop: each iteration retries the same logical
-    # productive call with reduced facts. The `_bump_stage_est` call
-    # is correctly absent (no new productive leaf added). Leaf count
-    # stays at 1; retries surface the iteration count.
+    # productive call with reduced facts — no new productive leaf.
+    # Leaf count stays at 1; retries surface the iteration count.
     begins = [
         {"call_id": "s0", "stage": "patterns", "category": "topic"},
         {"call_id": "s1", "stage": "patterns",
@@ -146,16 +145,15 @@ def test_leaf_count_pd5w_shape_ratio_stays_balanced():
     # down per stage. Mixes regular transient chains in entities
     # (4 → 1 leaf each, 5 batches) with halve cascades in extract
     # (some 1→2, some 1→2→4) and a single dedupe + insights + actions
-    # call each that ran multiple transient retries. Asserts the
-    # tracker's est_calls + bump_est_calls invocations match the leaf
-    # count produced by the rust-equivalent algorithm.
+    # call each that ran multiple transient retries. Asserts that
+    # crediting the leaves keeps the tracker's total above them while
+    # extract runs and equal to them once it finishes.
     begins: list[dict] = []
     ends: list[dict] = []
 
-    # extract: 5 docs, 2 of them halved 1→2 (2 bumps); 1 halved 1→2→4
-    # (3 bumps). Total halve bumps: 2 + 3 = 5. Final extract leaves =
-    # 2 (clean) + 2*2 (halve-1) + 4 (halve-2 cascade) = 10. Final
-    # tracker total for extract = 5 starting est + 5 bumps = 10. ✓
+    # extract: 5 docs, 2 of them halved 1→2; 1 halved 1→2→4. Final
+    # extract leaves = 2 (clean) + 2*2 (halve-1) + 4 (halve-2 cascade)
+    # = 10, against an estimate of 5.
     cid = 0
     def add_chain(stage: str, depth_chain: list[tuple[str, str | None]]):
         nonlocal cid
@@ -198,29 +196,23 @@ def test_leaf_count_pd5w_shape_ratio_stays_balanced():
         ],
     )
 
-    # Set up tracker as the runner would: register starting est,
-    # bump per halve event.
-    tracker = ProgressTracker()
-    tracker.register_stage("extract", "test-model", est_calls=5)
-    # 2 halve events at depth 0→1 (doc3, doc4): +2
-    tracker.bump_est_calls("extract", 1)
-    tracker.bump_est_calls("extract", 1)
-    # doc5 cascade: 1 halve at depth 0→1, 2 halves at depth 1→2: +3
-    tracker.bump_est_calls("extract", 1)
-    tracker.bump_est_calls("extract", 1)
-    tracker.bump_est_calls("extract", 1)
-
     leaves, retries = _leaf_count(begins, ends)
-    total = tracker.compute_pipeline_total_calls()
-
     # Expected leaves: clean1, clean2, doc3/half-1, doc3/half-2,
     # doc4/half-1, doc4/half-2, doc5 cascade leaves (4) = 10.
     assert leaves == 10
-    # Expected total via tracker: 5 + 5 = 10.
-    assert total == 10
-    # The hard invariant: completed ≤ total. The orchestrator's
-    # acceptance criterion is `ratio stays ≤ 1.0` at every stage.
-    assert leaves <= total
+
+    # Tracker as the runner drives it: the pre-halving estimate, then
+    # one credit per productive leaf.
+    tracker = ProgressTracker()
+    tracker.register_stage("extract", "test-model", est_calls=5)
+    tracker.mark_stage_started("extract")
+    for _ in range(leaves):
+        tracker.record_call("extract", 1.0)
+        snap = tracker.snapshot()
+        # The hard invariant: an in-flight stage never reads as done.
+        assert snap["completed_calls_pipeline"] < snap["total_calls_pipeline"]
+    tracker.mark_stage_finished("extract")
+    assert tracker.compute_pipeline_total_calls() == leaves
     # Intermediates: p3 + p4 + p5 + p5h1 + p5h2 = 5 retries (5 halve
     # parents). clean1 and clean2 are leaves, not intermediates.
     assert retries == 5

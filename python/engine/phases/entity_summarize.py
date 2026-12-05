@@ -29,11 +29,10 @@ from kernel.abstractions import Job, LlmCall, Phase, PhaseResult
 from kernel.enums import LlmStatus, PhaseName
 from kernel.execution_env import BoundExecutionEnv
 
-from engine.phases.telemetry_hook import set_call_category
+from engine.llm_log import set_call_category
 
-from engine.entities import (
-    EntityRecord,
-    RelationEdge,
+from engine.schema import EntityRecord, RelationEdge, _slugify
+from engine.phases.entities import (
     _build_name_index,
     _build_prompt,
     _deterministic_collapse,
@@ -42,12 +41,11 @@ from engine.entities import (
     _parse_per_entity_response,
     _render_entity_block,
     _resolve_one_candidate,
-    _slugify,
     _split_heavy_entity,
     _SYSTEM,
     _validate_entities_or_raise,
 )
-from engine.llm import dynamic_max_tokens
+from engine.budgets import dynamic_max_tokens
 from engine.tokens import count_tokens
 
 # The parse-signal exception types are imported lazily in ``validate`` from
@@ -81,6 +79,28 @@ class EntitySummarizePhase(Phase):
     @override
     def init_from_memory(self, input: PhaseResult) -> bool:
         self._data = dict(input.data)
+        # Delta synthesis (item 4): entities the grouping phase carried
+        # (unaffected + prior) come with their prior annotation prewired,
+        # so they never hit the LLM — the summarize call runs only over the
+        # affected/new batches. Empty on a fresh run.
+        self._annotations.update(self._data.get("carried_annotations") or {})
+        # Delta synthesis (item 4): affected-but-preexisting entities carry a
+        # keep-or-edit reference — their prior description + the ✎-marked
+        # facts that moved — fed into the summarize block below. Empty on a
+        # fresh run / for new entities (no prior) → plain full synthesis.
+        self._prior_summaries: dict[str, str] = (
+            self._data.get("prior_summaries") or {})
+        self._fact_states_by_gid: dict[str, dict] = (
+            self._data.get("fact_states_by_gid") or {})
+        # Deleted-fact tombstones per entity — shown so a summarize call can
+        # drop an entity that now rests only on removed facts.
+        self._deleted_facts_by_gid: dict[str, list] = (
+            self._data.get("deleted_facts_by_gid") or {})
+        if self._data.get("empty"):
+            # Zero groups from the grouping phase — its early result
+            # carries none of the group/batch keys. run_main's empty
+            # branch never touches them.
+            return True
         # Mutable group map: ``halve_llm_call`` registers clone groups here
         # so the post-run parse + assembly can see them.
         self._groups_by_gid = self._data["groups_by_gid"]
@@ -114,7 +134,10 @@ class EntitySummarizePhase(Phase):
     def _blocks_for(self, batch) -> list[str]:
         return [
             _render_entity_block(
-                g, self._candidates_by_gid.get(g.gid, []), self._groups_by_gid
+                g, self._candidates_by_gid.get(g.gid, []), self._groups_by_gid,
+                prior_summary=self._prior_summaries.get(g.gid),
+                fact_states=self._fact_states_by_gid.get(g.gid),
+                deleted_facts=self._deleted_facts_by_gid.get(g.gid),
             )
             for g in batch
         ]
@@ -184,7 +207,8 @@ class EntitySummarizePhase(Phase):
             if not payload or not isinstance(payload, str):
                 continue
             parsed, parse_error = _parse_per_entity_response(
-                payload, batch_all, self._groups_by_gid
+                payload, batch_all, self._groups_by_gid,
+                prior_summaries=self._prior_summaries,
             )
             if parse_error:
                 continue
@@ -292,7 +316,7 @@ class EntitySummarizePhase(Phase):
         on_phase_done = self._data.get("on_phase_done")
         if on_phase_done is not None:
             try:
-                from engine.entities import build_phase2_marker_payload
+                from engine.phases.entities import build_phase2_marker_payload
                 on_phase_done("phase_2", build_phase2_marker_payload(
                     self._annotations, self._groups_by_gid, len(self._batches),
                 ))

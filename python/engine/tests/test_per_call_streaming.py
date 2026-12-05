@@ -24,7 +24,7 @@ from __future__ import annotations
 
 
 
-from engine import llm  # noqa: E402
+from engine import llm_log  # noqa: E402
 from engine import llm_cache  # noqa: E402
 
 
@@ -43,13 +43,13 @@ class TestCompleteStreamingFlowsToStatRecord:
     def setup_method(self):
         # Reset the per-call stat threadlocal — these tests inspect the
         # active record after complete() returns.
-        llm.reset_stat_records()
-        self._prev_stage = llm._current_stage
-        llm.set_stage("extract")
+        llm_log.reset_stat_records()
+        self._prev_stage = llm_log.get_current_stage()
+        llm_log.set_stage("extract")
 
     def teardown_method(self):
-        llm.set_stage(self._prev_stage)
-        llm.set_calls_jsonl_path(None)
+        llm_log.set_stage(self._prev_stage)
+        llm_log.set_calls_jsonl_path(None)
 
 
 # ── Cache short-circuit — synthetic single-chunk observability ────────────────
@@ -63,12 +63,12 @@ class TestCacheHitObservability:
     fields zeroed (we don't store reasoning alongside the cached text)."""
 
     def setup_method(self):
-        llm.reset_stat_records()
-        self._prev_stage = llm._current_stage
-        llm.set_stage("extract")
+        llm_log.reset_stat_records()
+        self._prev_stage = llm_log.get_current_stage()
+        llm_log.set_stage("extract")
         llm_cache.reset_cache_stats()
 
     def teardown_method(self):
-        llm.set_stage(self._prev_stage)
+        llm_log.set_stage(self._prev_stage)
 
 

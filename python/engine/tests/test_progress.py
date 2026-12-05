@@ -55,13 +55,17 @@ def test_pipeline_total_sums_across_stages():
 
 def test_register_stage_does_not_shrink_below_completed():
     """Refining `est_calls` downward must not drop below already-
-    completed; otherwise remaining=negative."""
+    completed — nor, while the stage is still running, to it: an
+    in-flight stage always has a call left."""
     t = ProgressTracker()
     t.register_stage("extract", "m", 10)
     t.mark_stage_started("extract")
     for _ in range(7):
         t.record_call("extract", 60.0, completion_tokens=100)
     t.register_stage("extract", "m", 3)  # tries to shrink
+    assert t._stages["extract"].est_calls == 8
+    t.mark_stage_finished("extract")
+    t.register_stage("extract", "m", 3)
     assert t._stages["extract"].est_calls == 7
 
 
@@ -71,12 +75,12 @@ def test_embeddings_one_unit_while_running_real_count_on_finish():
 
     Embeddings registers as ONE collective unit so it does not balloon
     the pipeline denominator while the long stages run. As its many
-    sub-second batches complete, `record_call` bumps completed_calls
-    but does NOT re-widen est_calls (only register_stage /
-    bump_est_calls / mark_stage_finished move it) — so the denominator
-    stays put and the bar can't stall/lurch at embeddings. On stage
-    finish, `mark_stage_finished` snaps est_calls down to the REAL
-    completed count, restoring the true number for the done state."""
+    sub-second batches complete, each credit keeps the in-flight stage
+    one unit ahead of its completed count — the denominator grows with
+    the batches instead of being overrun by them, so the bar creeps
+    forward and never pins at N / N. On stage finish,
+    `mark_stage_finished` snaps est_calls to the REAL completed count,
+    restoring the true number for the done state."""
     t = ProgressTracker()
     t.register_stage("extract", "m", 5)
     # Embeddings comes in as a single collective unit, NOT its real
@@ -89,11 +93,10 @@ def test_embeddings_one_unit_while_running_real_count_on_finish():
     for _ in range(REAL_BATCHES):
         t.record_call("embeddings", 0.3, completion_tokens=0)
 
-    # While running: completed climbed, but the denominator did NOT
-    # balloon — embeddings still contributes its one unit.
+    # While running: the unit grew with the batches, one call ahead.
     assert t._stages["embeddings"].completed_calls == REAL_BATCHES
-    assert t._stages["embeddings"].est_calls == 1
-    assert t.compute_pipeline_total_calls() == 5 + 1
+    assert t._stages["embeddings"].est_calls == REAL_BATCHES + 1
+    assert t.compute_pipeline_total_calls() == 5 + REAL_BATCHES + 1
 
     # On completion: snap down to the REAL count.
     t.mark_stage_finished("embeddings")
@@ -410,7 +413,7 @@ def test_parallelism_uses_real_division_not_ceil():
     the ETA inside the first batch. Real division gives smooth
     proportional countdown as completed grows. With parallelism=16
     and per_call=70s, tail=2.0:
-       5 calls remaining → (5/16) × 70 × 2 = 43.75s
+       5 calls remaining → (5/16) × 70 × 2 = 43.75s, floored at one call: 70s
        130 calls remaining → (130/16) × 70 × 2 = 1137.5s
     """
     from engine.progress import BATCH_TAIL_FACTOR
@@ -422,12 +425,35 @@ def test_parallelism_uses_real_division_not_ceil():
     )
     t.register_stage("extract", "m", 5)
     assert t.estimate_stage_seconds("extract") == pytest.approx(
-        (5 / 16) * 70.0 * BATCH_TAIL_FACTOR
+        max(70.0, (5 / 16) * 70.0 * BATCH_TAIL_FACTOR)
     )
     t.register_stage("extract", "m", 130)
     assert t.estimate_stage_seconds("extract") == pytest.approx(
         (130 / 16) * 70.0 * BATCH_TAIL_FACTOR
     )
+
+
+def test_a_stage_with_calls_left_reads_at_least_one_call():
+    """One 30 s call left on a 16-slot stage takes a call's time, not
+    1/16 of it times the tail (3.75 s, "<5s remaining", then "taking
+    longer than estimated" for the rest of the call)."""
+    hist = {("extract", "m"): _no_tokens([30.0] * 5)}
+    t = ProgressTracker(
+        historical_durations=hist,
+        parallelism_per_stage={"extract": 16},
+    )
+    t.register_stage("extract", "m", 1)
+    assert t.estimate_stage_seconds("extract") == pytest.approx(30.0)
+
+
+def test_the_up_front_estimate_prices_a_one_call_stage_at_one_call():
+    """Before the tracker exists the estimate uses the same floor: one
+    extract call on 16 slots reads its 68 s fallback, not 8.5 s."""
+    from engine.progress import FALLBACK_SECONDS_PER_CALL, estimate_pipeline
+    est = estimate_pipeline({"n_text_files": 1, "text_bytes": 8000})
+    assert est.calls_per_stage["extract"] == 1
+    assert est.seconds_per_stage["extract"] == pytest.approx(
+        FALLBACK_SECONDS_PER_CALL["extract"])
 
 
 def test_eta_decreases_proportionally_as_calls_complete_within_batch():
@@ -437,7 +463,7 @@ def test_eta_decreases_proportionally_as_calls_complete_within_batch():
        0 done  → ETA ≈ (50/16) × 20 × 2 = 125.0s
       10 done  → ETA ≈ (40/16) × 20 × 2 = 100.0s
       30 done  → ETA ≈ (20/16) × 20 × 2 = 50.0s
-      50 done  → ETA = 0
+      50 done  → one call, 20s: the stage is still unfinished
     The pre-round-4 ceil() formula stuck at ceil(50/16)=4 batches
     (160s) for any completed < 50, which is what the user observed
     as the freeze.
@@ -448,7 +474,7 @@ def test_eta_decreases_proportionally_as_calls_complete_within_batch():
         parallelism_per_stage={"extract": 16},
     )
     t.register_stage("extract", "m", 50)
-    expected_at = {0: 125.0, 10: 100.0, 30: 50.0, 50: 0.0}
+    expected_at = {0: 125.0, 10: 100.0, 30: 50.0, 50: 20.0}
     for done, want in expected_at.items():
         # Reset and replay `done` completions.
         t._stages["extract"].completed_calls = done
@@ -462,14 +488,14 @@ def test_eta_decreases_proportionally_as_calls_complete_within_batch():
 def test_parallelism_per_stage_capped_at_16():
     """The global LLM-fan-out cap is 16 (matches Tinfoil router queue
     depth + bounds blast radius on disconnect events). PARALLELISM_PER_STAGE
-    mirrors llm.max_workers and must not drift back to 64 without an
+    mirrors budgets.max_workers and must not drift back to 64 without an
     intentional change to both files in lockstep."""
     from engine.progress import PARALLELISM_PER_STAGE
     assert PARALLELISM_PER_STAGE["vision"] == 16
     assert PARALLELISM_PER_STAGE["extract"] == 16
     assert PARALLELISM_PER_STAGE["entities"] == 16
     assert PARALLELISM_PER_STAGE["patterns"] == 16
-    assert PARALLELISM_PER_STAGE["entities_dedupe"] == 1
+    assert PARALLELISM_PER_STAGE["embeddings"] == 16
     assert PARALLELISM_PER_STAGE["insights"] == 1
     assert PARALLELISM_PER_STAGE["actions"] == 1
 
@@ -572,38 +598,32 @@ def test_bar_capped_at_99_with_999_of_1000_calls():
     assert bar <= 0.99
 
 
-def test_bar_no_jump_on_stage_transition():
-    """Round 4 (4): regression for the stage-boundary jump. With the
-    new call-completion bar, transitioning from stage 1 (all done) to
-    stage 2 (about to start) should NOT change the bar value other
-    than what the new stage's call-completion progress adds.
-
-    Concretely: before transition, stage 1 done, stage 2 not started
-    → bar = (s1.completed + 0) / (s1.est + s2.est).
-    After transition, stage 1 finished, stage 2 marked started but no
-    calls done yet → bar = same numerator / same denominator.
-    No jump.
+def test_stage_transition_releases_only_the_pending_unit():
+    """A running stage that has completed its whole estimate still
+    holds one pending unit — until its terminal marker it cannot be
+    known to be done, and it must not read as done. Finishing it
+    releases exactly that unit (numerator unchanged); starting the
+    next stage changes nothing. The display smooths the release (the
+    run row re-anchors on a denominator revision instead of jumping).
     """
 
     t = ProgressTracker()
     t.register_stage("extract", "m", 5)
     t.register_stage("entities", "m", 5)
-    # All 5 extract done.
+    # All 5 estimated extract calls done, stage still running.
     t.mark_stage_started("extract")
     for _ in range(5):
         t.record_call("extract", 10.0)
-    bar_before = t.compute_bar_position()
-    # Transition: extract finished, entities started.
+    assert t.compute_pipeline_total_calls() == 11
+    bar_running = t.compute_bar_position()
+    assert bar_running == pytest.approx(5 / 11, abs=1e-6)
+    # Terminal marker: the pending unit goes, nothing else moves.
     t.mark_stage_finished("extract")
+    assert t.compute_pipeline_total_calls() == 10
+    bar_finished = t.compute_bar_position()
     t.mark_stage_started("entities")
-    bar_after = t.compute_bar_position()
-    # Bar should be identical (no completed calls in entities yet).
-    assert bar_after == pytest.approx(bar_before, abs=1e-6), (
-        f"stage transition caused bar to jump: before={bar_before:.3f} "
-        f"after={bar_after:.3f}"
-    )
-    # Sanity: bar = 5/10 = 0.5.
-    assert bar_before == pytest.approx(0.5, abs=1e-3)
+    assert t.compute_bar_position() == pytest.approx(bar_finished, abs=1e-6)
+    assert bar_finished == pytest.approx(0.5, abs=1e-3)
 
 
 def test_finished_stage_drops_to_actual_completed_count():
@@ -693,10 +713,9 @@ def test_kernel_live_hook_credits_completed_calls(monkeypatch):
     """
     from engine import runner
     from kernel.abstractions import LlmResponse
-    from kernel.enums import LlmStatus, PhaseName
+    from kernel.enums import LlmStatus, PhaseName, RetryType
 
-    # _emit() prints + reads runner globals; isolate the test to the credit.
-    monkeypatch.setattr(runner, "_emit", lambda: None)
+
 
     class _Phase:
         def __init__(self, pn):
@@ -711,12 +730,15 @@ def test_kernel_live_hook_credits_completed_calls(monkeypatch):
 
     def ok():
         # status None + no exception == success (matches the scripted provider).
-        return LlmResponse(None, "x", None, 3, 5, 0, 0.02, 0.1)
+        return LlmResponse(None, "x", None, 3, 5, 0, 0, 0.02, 0.1)
 
     def load_fail():
         return LlmResponse.from_status(LlmStatus.LOAD, 0.1)
 
-    hook = runner._KernelLiveProgressHook()
+    rs = runner.RunState()
+    # emit() prints progress lines; isolate the test to the credit.
+    monkeypatch.setattr(rs, "emit", lambda: None)
+    hook = runner._KernelLiveProgressHook(rs)
     t = ProgressTracker()
     # Cold pipeline estimate: all stages registered up front, over-estimated
     # (entities 14 / patterns 13 vs actuals 5 / — the real ffqj shape).
@@ -724,23 +746,23 @@ def test_kernel_live_hook_credits_completed_calls(monkeypatch):
     t.register_stage("entities", "m", 14)
     t.register_stage("patterns", "m", 13)
     t.register_stage("insights", "m", 1)
-    monkeypatch.setattr(runner, "_progress_tracker", t)
+    rs.progress_tracker = t
 
     extract_env = _Env(PhaseName.EXTRACTION_LLM)
     # 6 productive extract leaves + 3 LOAD failures: only successes credit.
     for _ in range(6):
-        hook.hook_llm_completed(None, extract_env, ok(), None, False, False)
+        hook.hook_llm_completed(None, extract_env, ok(), RetryType.NO_RETRY, False, False)
     for _ in range(3):
-        hook.hook_llm_completed(None, extract_env, load_fail(), None, False, False)
+        hook.hook_llm_completed(None, extract_env, load_fail(), RetryType.NO_RETRY, False, False)
     # A cache hit is completed work too (served leaf), and must not decrement
     # in-flight below zero — exercise that path.
-    hook.hook_llm_completed(None, extract_env, ok(), None, True, False)
+    hook.hook_llm_completed(None, extract_env, ok(), RetryType.NO_RETRY, True, False)
     assert t._stages["extract"].completed_calls == 7   # 6 + 1 cache, 0 failures
 
     t.mark_stage_finished("extract")                   # snaps est 10 -> 7
     ent_env = _Env(PhaseName.ENTITY_GROUPING)           # ENTITY_* -> "entities"
     for _ in range(5):
-        hook.hook_llm_completed(None, ent_env, ok(), None, False, False)
+        hook.hook_llm_completed(None, ent_env, ok(), RetryType.NO_RETRY, False, False)
     t.mark_stage_finished("entities")                  # snaps est 14 -> 5
 
     # THE REGRESSION: pre-fix both finished stages snapped to 0 and the total
@@ -869,7 +891,7 @@ def test_load_historical_durations_returns_dur_token_tuples(tmp_path):
          "duration_ms": 80_000, "completion_tokens": 2500},
     ]
     jsonl.write_text("\n".join(json.dumps(e) for e in events) + "\n")
-    out = load_historical_durations(logs_root=tmp_path)
+    out = load_historical_durations(root=tmp_path)
     assert out == {("extract", "m"): [(60.0, 1500), (80.0, 2500)]}
 
 
@@ -891,7 +913,7 @@ def test_load_historical_durations_skips_failed_calls(tmp_path):
          "duration_ms": 70_000, "completion_tokens": 1200},
     ]
     jsonl.write_text("\n".join(json.dumps(e) for e in events) + "\n")
-    out = load_historical_durations(logs_root=tmp_path)
+    out = load_historical_durations(root=tmp_path)
     assert out == {("extract", "m"): [(60.0, 1000), (70.0, 1200)]}
 
 
@@ -906,7 +928,7 @@ def test_load_historical_durations_skips_in_flight_begin(tmp_path):
          "stage": "extract", "model": "m"},
     ]
     jsonl.write_text("\n".join(json.dumps(e) for e in events) + "\n")
-    out = load_historical_durations(logs_root=tmp_path)
+    out = load_historical_durations(root=tmp_path)
     assert out == {("extract", "m"): [(60.0, 1000)]}
 
 
@@ -926,7 +948,7 @@ def test_load_historical_durations_respects_window(tmp_path):
         jp.write_text("\n".join(json.dumps(e) for e in ev) + "\n")
         os.utime(jp, (ts, ts))
 
-    out = load_historical_durations(logs_root=tmp_path, window_runs=2)
+    out = load_historical_durations(root=tmp_path, window_runs=2)
     samples = sorted(out[("extract", "m")])
     assert samples == [(2.0, 200), (3.0, 300)]
 
@@ -944,7 +966,7 @@ def test_load_historical_durations_handles_missing_completion_tokens(tmp_path):
         # No completion_tokens.
     ]
     jsonl.write_text("\n".join(json.dumps(e) for e in events) + "\n")
-    out = load_historical_durations(logs_root=tmp_path)
+    out = load_historical_durations(root=tmp_path)
     assert out == {("extract", "m"): [(60.0, 0)]}
 
 

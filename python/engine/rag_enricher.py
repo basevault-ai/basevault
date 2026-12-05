@@ -25,6 +25,7 @@ materializing each StoredRecord.text.
 from __future__ import annotations
 
 import re
+import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -39,12 +40,12 @@ from engine.rag_vector_store import (
 )
 
 if TYPE_CHECKING:
-    from engine.actions import Action
-    from engine.content_extractor import ExtractedItem
-    from engine.entities import EntitiesOutput, EntityRecord, RelationEdge
-    from engine.ingestor import Document
-    from engine.insights import Insight, InsightOutput
-    from engine.patterns import Pattern
+    from engine.schema import Action
+    from engine.schema import ExtractedItem
+    from engine.schema import EntitiesOutput, EntityRecord, RelationEdge
+    from engine.schema import Document
+    from engine.schema import Insight, InsightOutput
+    from engine.schema import Pattern
 
 
 # Per-spec selection caps. Locked here (not buried at call sites) so a
@@ -61,10 +62,16 @@ TOP_FACTS_PATTERN = 5                # spec: top-5 fact titles for patterns
 # own full text (no truncation) — the limits below only apply to fields
 # included as upstream / downstream context on a DIFFERENT record's
 # prefix. Tuned so a heavily-enriched record stays well under the
-# nomic-embed 8192-token cap; the cascade halves if a record still
-# exceeds the wire cap.
+# nomic-embed 8192-token cap; the embeddings phase trims any record that
+# still exceeds it.
 MAX_PROSE_CHARS = 500
 MAX_QUOTE_CHARS = 400
+
+# A file's document card is built whole and only shed detail when it is
+# over its character budget (the active embedding model's window, set by
+# the caller). Over budget, a title or heading line longer than this is
+# cut first.
+MAX_CARD_LINE_CHARS = 200
 
 
 # Human-facing type label baked into each record's embedded text (as a
@@ -289,7 +296,7 @@ class GraphView:
     )
 
     # Per-canonical record of entity-mention-set drift across aliases:
-    # director invariant 1 says the set of entities mentioning each
+    # human invariant 1 says the set of entities mentioning each
     # underlying fact must be identical across its category-copies
     # (entity mention is a property of the fact, not the category). When
     # it isn't, the embeddings stage surfaces a per-stage warning record
@@ -415,9 +422,10 @@ def build_graph_view(
     for d in view.docs:
         view.docs_by_file_id[d.file_id] = d
 
-    # Split summaries by splitter chunk id (from runner's _extract_calls).
+    # Split summaries by split id (from runner's _extract_calls; older
+    # markers persist the id under the legacy "chunk_id" key).
     for call in extract_calls or []:
-        cid = str(call.get("chunk_id") or "").strip()
+        cid = str(call.get("split_id") or call.get("chunk_id") or "").strip()
         if not cid:
             continue
         summaries = []
@@ -482,7 +490,7 @@ def build_graph_view(
         view.relations_by_entity.setdefault(rel.from_id, []).append(rel)
         view.relations_by_entity.setdefault(rel.to_id, []).append(rel)
 
-    # Director invariant 1 — entity-mention drift across category-copies.
+    # Human invariant 1 — entity-mention drift across category-copies.
     # For each canonical fact with multiple aliases, the set of entities
     # referencing each alias must be identical (a property of the
     # underlying fact, not of the category it was binned under). Compute
@@ -1053,25 +1061,25 @@ def _document_sections(view: GraphView, file_id: str) -> list[tuple[str, ...]]:
 
 
 def _document_summaries(view: GraphView, file_id: str) -> list[str]:
-    """The split summaries belonging to this file, deduped in
-    first-seen order. A splitter chunk belongs to the file when a fact
-    drawn from it cites the file in its evidence ``file_path`` (set to
-    ``doc.file_id`` at extraction time). Reuses the summary signal the
+    """The split summaries belonging to this file, deduped, in file order.
+    A splitter chunk belongs to the file when a fact drawn from it cites
+    the file in its evidence ``file_path`` (set to ``doc.file_id`` at
+    extraction time); its position is the earliest ``file_offset`` those
+    citations carry (split id breaks ties). Reuses the summary signal the
     chunk builder already consults — no new LLM pass."""
+    placed: list[tuple[int, str]] = []
+    for splitter_id, fact_keys in view.facts_by_splitter_chunk.items():
+        offsets = [
+            ev.file_offset if ev.file_offset is not None else sys.maxsize
+            for (topic, idx) in fact_keys
+            for ev in getattr(view.fact_at(topic, idx), "evidence", None) or []
+            if ev.file_path == file_id
+        ]
+        if offsets:
+            placed.append((min(offsets), splitter_id))
     out: list[str] = []
     seen: set[str] = set()
-    for splitter_id, fact_keys in view.facts_by_splitter_chunk.items():
-        belongs = False
-        for (topic, idx) in fact_keys:
-            f = view.fact_at(topic, idx)
-            for ev in getattr(f, "evidence", None) or []:
-                if getattr(ev, "file_path", None) == file_id:
-                    belongs = True
-                    break
-            if belongs:
-                break
-        if not belongs:
-            continue
+    for _pos, splitter_id in sorted(placed):
         for s in view.summaries_by_splitter_chunk.get(splitter_id, []):
             if s and s not in seen:
                 seen.add(s)
@@ -1079,61 +1087,111 @@ def _document_summaries(view: GraphView, file_id: str) -> list[str]:
     return out
 
 
-def build_document_text(doc: "Document", view: GraphView) -> str:
+def _spread(items: list, k: int) -> list:
+    """At most ``k`` items spaced evenly from first to last, in order."""
+    if len(items) <= k:
+        return list(items)
+    if k == 1:
+        return [items[0]]
+    step = (len(items) - 1) / (k - 1)
+    return [items[round(i * step)] for i in range(k)]
+
+
+def _fit_card(render, title: str, sections: list[tuple[str, ...]],
+              summaries: list[str], max_chars: int) -> str:
+    """The whole card when it fits ``max_chars``. Over budget, shed detail
+    until it fits: cap overlong title and heading lines, drop the deepest
+    heading levels, then sample the outline and the summaries evenly
+    across the file (file order kept), thinning the longer list first.
+    ``render(title, outline_lines, omitted, summaries)`` lays out the card."""
+    card = render(title, [" › ".join(sp) for sp in sections], 0, summaries)
+    if len(card) <= max_chars:
+        return card
+    title = _truncate(title, MAX_CARD_LINE_CHARS)
+
+    def attempt(outline: list, kept: list[str]) -> str:
+        lines = [_truncate(" › ".join(sp), MAX_CARD_LINE_CHARS) for sp in outline]
+        return render(title, lines, len(sections) - len(outline), kept)
+
+    outline = sections
+    kept = summaries
+    card = attempt(outline, kept)
+    for depth in sorted({len(sp) for sp in sections}, reverse=True)[1:]:
+        if len(card) <= max_chars:
+            return card
+        outline = [sp for sp in sections if len(sp) <= depth]
+        card = attempt(outline, kept)
+    while len(card) > max_chars and (outline or kept):
+        if len(kept) > len(outline):
+            kept = _spread(kept, len(kept) // 2)
+        else:
+            outline = _spread(outline, len(outline) // 2)
+        card = attempt(outline, kept)
+    return card
+
+
+def build_document_text(doc: "Document", view: GraphView, max_chars: int) -> str:
     """Enriched embed text for a source-file record: filename + date +
     title + section structure + chunk count + the file's split
-    summaries. Embedding this lets a dense query about a file by name or
-    topic land on the document record directly."""
+    summaries, within ``max_chars`` (see ``_fit_card``). Embedding this
+    lets a dense query about a file by name or topic land on the document
+    record directly."""
     file_id = _document_file_id(doc)
-    lines: list[str] = [_type_header("document")]
     head = f"File: {file_id}"
     if doc.date:
         head += f" | {doc.date}"
-    lines.append(head)
-    if doc.title:
-        lines.append(f"Title: {doc.title}")
     n_chunks = len(view.rag_chunks_by_file_id.get(file_id, []))
-    lines.append(f"Chunks: {n_chunks}")
-    sections = _document_sections(view, file_id)
-    if sections:
-        lines.append("Sections:")
-        for sp in sections:
-            lines.append("  - " + " › ".join(sp))
-    summaries = _document_summaries(view, file_id)
-    if summaries:
-        lines.append("Summary:")
-        for s in summaries:
-            lines.append(f"  - {_truncate(s, MAX_PROSE_CHARS)}")
-    return "\n".join(lines)
+
+    def render(title, outline, omitted, summaries) -> str:
+        lines: list[str] = [_type_header("document"), head]
+        if title:
+            lines.append(f"Title: {title}")
+        lines.append(f"Chunks: {n_chunks}")
+        if outline or omitted:
+            lines.append("Sections:")
+            lines.extend(f"  - {ln}" for ln in outline)
+            if omitted:
+                lines.append(f"  - … and {omitted} more")
+        if summaries:
+            lines.append("Summary:")
+            lines.extend(f"  - {s}" for s in summaries)
+        return "\n".join(lines)
+
+    return _fit_card(render, doc.title or "", _document_sections(view, file_id),
+                     [_truncate(s, MAX_PROSE_CHARS)
+                      for s in _document_summaries(view, file_id)], max_chars)
 
 
-def build_document_display(doc: "Document", view: GraphView) -> str:
+def build_document_display(doc: "Document", view: GraphView, max_chars: int) -> str:
     """Bare-display form of a source-file record — what the answering
     model reads in CONTEXT. Names the file and describes its shape (date,
     title, chunk count, section list, summary) so the model can answer
     "do I have file X?" / "what's in file X?" / "how is file X
-    structured?" without inventing details. ``file_id`` is the basename /
-    corpus-relative identifier; the absolute path stays out of display."""
+    structured?" without inventing details; within ``max_chars`` (see
+    ``_fit_card``). ``file_id`` is the basename / corpus-relative
+    identifier; the absolute path stays out of display."""
     file_id = _document_file_id(doc)
-    lines: list[str] = [f"File: {file_id}"]
-    if doc.date:
-        lines.append(f"Date: {doc.date}")
-    if doc.title:
-        lines.append(f"Title: {doc.title}")
     n_chunks = len(view.rag_chunks_by_file_id.get(file_id, []))
-    lines.append(f"{n_chunks} chunk{'' if n_chunks == 1 else 's'}")
-    sections = _document_sections(view, file_id)
-    if sections:
-        lines.append(
-            "Sections: " + "; ".join(" › ".join(sp) for sp in sections)
-        )
-    summaries = _document_summaries(view, file_id)
-    if summaries:
-        lines.append("")
-        lines.append("Summary:")
-        for s in summaries:
-            lines.append(f"- {_truncate(s, MAX_PROSE_CHARS)}")
-    return "\n".join(lines)
+
+    def render(title, outline, omitted, summaries) -> str:
+        lines: list[str] = [f"File: {file_id}"]
+        if doc.date:
+            lines.append(f"Date: {doc.date}")
+        if title:
+            lines.append(f"Title: {title}")
+        lines.append(f"{n_chunks} chunk{'' if n_chunks == 1 else 's'}")
+        if outline or omitted:
+            more = f"; … and {omitted} more" if omitted else ""
+            lines.append("Sections: " + "; ".join(outline) + more)
+        if summaries:
+            lines.append("")
+            lines.append("Summary:")
+            lines.extend(f"- {s}" for s in summaries)
+        return "\n".join(lines)
+
+    return _fit_card(render, doc.title or "", _document_sections(view, file_id),
+                     [_truncate(s, MAX_PROSE_CHARS)
+                      for s in _document_summaries(view, file_id)], max_chars)
 
 
 def build_fact_text(
@@ -1199,7 +1257,7 @@ def build_fact_text(
     # Downstream: entities mentioning this fact. Union across all
     # aliases of the canonical so the record carries the maximally
     # informative entity list when the upstream entities stage gave
-    # each category-copy the same set (director invariant 1); a
+    # each category-copy the same set (human invariant 1); a
     # disagreement is surfaced separately via `entity_alias_drift`.
     seen_eid: set[str] = set()
     eids: list[str] = []
@@ -1635,7 +1693,7 @@ def build_edges(view: GraphView) -> list[Edge]:
     """
     # All fact endpoints emitted into the edges table use the canonical
     # (topic, idx) for the underlying fact under cross-category dedup
-    # (director invariant 4: no neighbor edge may resolve to a category-
+    # (human invariant 4: no neighbor edge may resolve to a category-
     # copy of the source fact). `_fact_id` projects any (topic, idx) to
     # the canonical record-id string the embeddings plan writes for the
     # surviving record.

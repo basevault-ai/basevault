@@ -110,6 +110,18 @@ MAX_LOOKUPS = 3
 # beside the rest of the result-shaping constants.
 MAX_TOTAL_RESULTS = 50
 
+# web_search result caps. Smaller than the vault caps: a web hit is a
+# title + snippet the model cites, not a record pool it walks, and each
+# extra hit is context spent on unvetted public text.
+WEB_DEFAULT_K = 5
+WEB_MAX_COUNT = 10
+
+# The record kind web results carry through the accumulator / CONTEXT /
+# citation surface. Not a vault kind: never stored, never a valid
+# ``entry_type`` or ``has_neighbor`` target — web hits live only for
+# the turn that fetched them.
+WEB_KIND = "web"
+
 
 # Per-tool-call forcing-function cap on the strategic ``plan`` field:
 # the model articulates the multi-step walk it's executing and where
@@ -223,8 +235,20 @@ TOOLS: dict[str, dict] = {
             ),
             "query": (
                 "Per-lookup: a full, self-contained natural-language "
-                "question. Ranks that lookup's hits by similarity to "
-                "the question."
+                "question. Ranks the lookup's hits by similarity to the "
+                "question AND discards any hit beyond a fixed distance "
+                "threshold in vector space — so a query can throw away "
+                "results the lookup's other filters had matched. Do NOT "
+                "typically pair a query with a narrow filter like "
+                "exact_match or has_neighbor: those filters already pin "
+                "the exact records you want, and adding a query may then "
+                "discard most or all of them. Use such filters on their "
+                "own (a filter-only lookup, no query): nothing is dropped "
+                "by distance, so the lookup keeps its matches — up to its "
+                "count, ranked by salience (facts and chunks newest first, "
+                "patterns and entities by mention count), not by "
+                "relevance; reach for a query only when you need semantic "
+                "ranking across a broad set."
             ),
             "has_neighbor": (
                 "Per-lookup: list of bracket-index strings anchoring "
@@ -269,6 +293,29 @@ TOOLS: dict[str, dict] = {
             "count": (
                 f"Per-lookup: max results (1-{MAX_COUNT}, default "
                 f"{DEFAULT_K})."
+            ),
+        },
+    },
+    "web_search": {
+        "summary": (
+            "Search the public web (Brave Search) for facts the user's "
+            "vault cannot hold — public knowledge, current events, "
+            "things about the wider world. Returns the top results as "
+            "numbered entries (title, snippet, and source URL) you cite "
+            "like any other CONTEXT entry. The query is sent to "
+            "the search service, OFF this machine: write it as a generic public "
+            "search that stands alone, and never include the user's "
+            "name, their private details, or text from their vault "
+            "entries."
+        ),
+        "params": {
+            "query": (
+                "The web search query — a self-contained public search "
+                "phrase, like one you'd type into a search engine."
+            ),
+            "count": (
+                f"Max results (1-{WEB_MAX_COUNT}, default "
+                f"{WEB_DEFAULT_K})."
             ),
         },
     },
@@ -531,6 +578,7 @@ def validate_tool_call(
     default_k: int = DEFAULT_K,
     max_count: int = MAX_COUNT,
     max_lookups: int = MAX_LOOKUPS,
+    web_search_enabled: bool = False,
 ) -> ToolCall:
     """Validate a raw tool call into a dispatch-ready ``ToolCall``.
 
@@ -557,6 +605,13 @@ def validate_tool_call(
     the cloud caps; the turn loop overrides them per-mode for LOCAL
     (smaller chat-model context window + tighter fan-out — see
     ``LOCAL_DEFAULT_K`` / ``LOCAL_MAX_COUNT`` / ``LOCAL_MAX_LOOKUPS``).
+
+    ``web_search_enabled`` mirrors the user's opt-in setting. Default
+    False: a ``web_search`` call is rejected unless the caller
+    explicitly enables it, so a disabled session cannot be steered
+    into a web egress even by a reply that emits the call unprompted —
+    the persona never shows the tool when disabled; this is the
+    enforcement behind that.
     """
     if not isinstance(raw, dict):
         raise ToolCallError("tool call is not an object")
@@ -565,6 +620,34 @@ def validate_tool_call(
         raise ToolCallError(f"unknown tool {tool!r}")
 
     plan = _parse_plan(raw)
+
+    if tool == "web_search":
+        if not web_search_enabled:
+            raise ToolCallError("web_search is disabled")
+        query = _opt_str(raw, "query")
+        count_src = raw
+        if query is None:
+            # Tolerant shape: models trained on the search tool's
+            # worked examples sometimes wrap the web call in the same
+            # ``lookups`` array ({"lookups": [{"query": ...}]}).
+            # Accept the first lookup's query/count rather than
+            # failing the turn on a shape the intent of which is
+            # unambiguous.
+            lookups = raw.get("lookups")
+            if isinstance(lookups, dict):
+                lookups = [lookups]
+            if (isinstance(lookups, list) and lookups
+                    and isinstance(lookups[0], dict)):
+                query = _opt_str(lookups[0], "query")
+                count_src = lookups[0]
+        if query is None:
+            raise ToolCallError("web_search: query is required")
+        count = _clamp_count(
+            count_src, default_k=WEB_DEFAULT_K, max_count=WEB_MAX_COUNT,
+        )
+        return ToolCall(
+            tool=tool, args={"query": query, "count": count}, plan=plan,
+        )
 
     if tool == "search":
         raw_lookups = _coerce_lookups(raw, tool)
@@ -601,7 +684,13 @@ def describe(call: ToolCall) -> str:
     the raw call JSON via ``json.dumps(raw_call)`` for repetition
     prevention, not this string — so ``describe`` only owes the UI a
     readable label.)
+
+    A ``web_search`` call describes as its outbound query verbatim —
+    the UI pairs it with the tool name to render "Searching the web
+    for …", the user-visible record of exactly what left the machine.
     """
+    if call.tool == "web_search":
+        return call.args.get("query") or call.tool
     if call.tool != "search":
         return call.tool
     lookups: tuple[Lookup, ...] = call.args.get("lookups") or ()
@@ -642,7 +731,16 @@ def audit_record(call: ToolCall, *, result_count: int) -> dict:
     without re-deriving it. No record bodies or vault content ride along
     here; the records themselves are surfaced (and audited for citation)
     through the resources block.
+
+    A ``web_search`` audit row carries the exact query that went out —
+    the replayable record of the turn's only egress — plus its count.
     """
+    if call.tool == "web_search":
+        return {
+            "tool": call.tool,
+            "args": dict(call.args),
+            "result_count": int(result_count),
+        }
     lookups: tuple[Lookup, ...] = call.args.get("lookups") or ()
     return {
         "tool": call.tool,
@@ -663,6 +761,9 @@ __all__ = [
     "MAX_TOTAL_RESULTS",
     "SEARCHABLE_KINDS",
     "TOOLS",
+    "WEB_DEFAULT_K",
+    "WEB_KIND",
+    "WEB_MAX_COUNT",
     "Lookup",
     "ToolCall",
     "ToolCallError",

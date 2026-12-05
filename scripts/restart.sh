@@ -10,78 +10,22 @@ set -uo pipefail
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$APP_DIR"
 
+# Wait (up to 5 s) until no process matches the pattern. Returns as soon as
+# the old process is gone instead of sleeping a fixed second.
+wait_gone() {
+    local i
+    for i in $(seq 1 50); do
+        pgrep -f "$1" >/dev/null 2>&1 || return 0
+        sleep 0.1
+    done
+    return 1
+}
+
 # ── 1. Pre-flight ─────────────────────────────────────────────────────
 echo "── 1. Pre-flight ─────────────────────────────────────────────────"
 echo "  app dir: $APP_DIR"
 
-# Each git worktree gets its own app/ tree; gitignored artifacts
-# (npm packages, the bundled Python sidecar) don't travel between
-# worktrees — only tracked files do.
-#
-# In a non-main worktree, prefer symlinking to the main worktree's
-# already-built artifacts. Saves ~hundreds of MB + 5+ min of install
-# per fresh worktree, and keeps everything in sync when deps change.
-#
-# Detect main: `git worktree list` always lists main first.
-MAIN_WT="$(git worktree list --porcelain 2>/dev/null | awk '/^worktree / {print $2; exit}')"
-MAIN_APP="$MAIN_WT/app"
-IN_MAIN="$([ "$APP_DIR" = "$MAIN_APP" ] && echo 1 || echo 0)"
-
-# node_modules: symlink from main when possible, install otherwise.
-# Without it, `npm run tauri dev` dies with "tauri: command not found"
-# (the tauri CLI lives in node_modules/.bin).
-if [ ! -e node_modules ]; then
-    if [ "$IN_MAIN" = "0" ] && [ -d "$MAIN_APP/node_modules" ]; then
-        ln -s "$MAIN_APP/node_modules" node_modules
-        echo "  ✓ node_modules → $MAIN_APP/node_modules (symlinked)"
-    else
-        echo "  node_modules missing — running npm install..."
-        npm install
-        echo "  ✓ npm install done"
-    fi
-else
-    echo "  ✓ node_modules present"
-fi
-
-# src-tauri/binaries/python: the Tauri Python sidecar. Required for
-# cargo build (bundled into the .app); restart can't launch without it.
-#
-# Freshness is owned by setup-bundled-python.sh, which stamps the
-# tree with sha256(PBS_URL) + sha256(requirements.txt). An existence
-# check here would skip rebuilds when requirements.txt changes but
-# a prior tree exists on disk. Defer unconditionally in the main
-# worktree — the script is idempotent (~5s no-op when the stamp
-# matches, full rebuild when it doesn't).
-if [ "$IN_MAIN" = "0" ] && [ -x "$MAIN_APP/src-tauri/binaries/python/bin/python3" ]; then
-    # Worker worktrees inherit main's sidecar via symlink; freshness
-    # piggybacks on whatever main maintains.
-    #
-    # Gate on the symlink-followed interpreter (bin/python3), not the
-    # parent dir. An empty src-tauri/binaries/python/ stub (e.g. one
-    # created by hand to silence cargo's "resource path doesn't
-    # exist" build error) would otherwise pass `-e` and silently skip
-    # the symlink, leaving the Tauri app to fall through python_bin's
-    # resolver to system /usr/bin/python3 (Apple-shipped 3.9.6, no
-    # openai/tinfoil) and fail at the first verify_attestation or
-    # pipeline call.
-    if [ ! -x src-tauri/binaries/python/bin/python3 ]; then
-        # Replace any empty stub that's blocking the symlink target.
-        rm -rf src-tauri/binaries/python
-        mkdir -p src-tauri/binaries
-        ln -s "$MAIN_APP/src-tauri/binaries/python" src-tauri/binaries/python
-        echo "  ✓ bundled python → $MAIN_APP/src-tauri/binaries/python (symlinked)"
-    else
-        echo "  ✓ bundled python present (symlinked to main)"
-    fi
-else
-    ./scripts/setup-bundled-python.sh
-fi
-
-if [ -n "${PIPELINE_PYTHON:-}" ]; then
-    echo "  ✓ pipeline python: $PIPELINE_PYTHON (override)"
-else
-    echo "  ✓ pipeline python: bundled sidecar (set PIPELINE_PYTHON to override)"
-fi
+"$APP_DIR/scripts/dev-prereqs.sh"
 
 # ── 2. Stop running instance ──────────────────────────────────────────
 echo
@@ -90,8 +34,11 @@ echo "── 2. Stop running instance ──────────────
 if pgrep -f "target/debug/basevault" >/dev/null 2>&1; then
     echo "  killing dev build..."
     pkill -f "target/debug/basevault" 2>/dev/null || true
-    sleep 1
-    echo "  ✓ killed"
+    if wait_gone "target/debug/basevault"; then
+        echo "  ✓ killed"
+    else
+        echo "  ⚠ dev build still exiting after 5 s — continuing"
+    fi
 else
     echo "  ✓ no dev build running"
 fi
@@ -112,7 +59,7 @@ echo "── 3. Ollama ───────────────────
 if pgrep -f ollama >/dev/null 2>&1; then
     echo "  restarting ollama..."
     pkill -f ollama 2>/dev/null || true
-    sleep 1
+    wait_gone ollama || echo "  ⚠ ollama still exiting after 5 s — continuing"
 fi
 
 # Only relaunch if installed. Comment out if you never use local mode.
@@ -128,10 +75,36 @@ echo
 echo "── 4. Launch tauri dev ───────────────────────────────────────────"
 
 LOG=/tmp/basevault-dev.log
-nohup npm run tauri dev >"$LOG" 2>&1 &
+VITE_LOG=/tmp/basevault-vite.log
+# The frontend dev server is started here, not by the tauri CLI, so the
+# app only launches once it is listening. Left to the CLI, the CLI checks
+# the dev URL once while Vite is still starting, then sleeps 2 s before
+# checking again. DEV_FRONTEND_CMD overrides the command (to exercise a
+# slow or failing frontend start).
+FRONTEND_CMD="${DEV_FRONTEND_CMD:-npm run dev}"
+nohup bash -c "$FRONTEND_CMD" >"$VITE_LOG" 2>&1 &
+VITE_PID=$!
 disown
+"$APP_DIR/scripts/wait-dev-frontend.sh" "$VITE_PID" "$VITE_LOG" || exit 1
+echo "  ✓ frontend dev server listening on :1420"
+
+# tauri.dev.conf.json: the CLI doesn't start a second dev server, and the
+# dev build carries no bundle resources. Dev builds read the bundled
+# Python runtime and the engine sources in place, so copying the 1 GB
+# runtime into target/ (and rebuilding whenever an engine .py changes)
+# only slowed every launch; release builds still bundle everything.
+nohup npm run tauri dev -- --config src-tauri/tauri.dev.conf.json >"$LOG" 2>&1 &
 PID=$!
+disown
+# The dev server outlives tauri dev otherwise (the CLI only stops servers
+# it started): when this tauri dev exits, stop THIS launch's server (its
+# process tree), never whatever listens on :1420 by then — a newer
+# restart may already have started the next one.
+nohup bash -c 'kill_tree() { local c; for c in $(pgrep -P "$1"); do kill_tree "$c"; done; kill "$1" 2>/dev/null; }
+    while kill -0 "$1" 2>/dev/null; do sleep 1; done
+    kill_tree "$2"' _ "$PID" "$VITE_PID" >/dev/null 2>&1 &
+disown
 
 echo "  ✓ tauri dev launched (pid $PID)"
-echo "  logs:  $LOG"
+echo "  logs:  $LOG (frontend: $VITE_LOG)"
 echo "  tail:  tail -f $LOG"

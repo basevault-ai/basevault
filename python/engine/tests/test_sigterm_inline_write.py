@@ -88,7 +88,7 @@ class TestSigtermInlineWrite:
         txt_path = tmp_path / "llm-stats.txt"
         assert txt_path.exists(), "llm-stats.txt missing — atexit didn't fire"
 
-        from engine.runner import materialize_run_stats
+        from engine.run_stats import materialize_run_stats
         rollup = materialize_run_stats(tmp_path / "llm-calls.jsonl")
         # 3 finalized + 2 in-flight = 5 total.
         assert rollup["totals"]["calls"] == 5

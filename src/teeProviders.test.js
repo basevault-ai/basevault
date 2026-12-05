@@ -12,6 +12,7 @@ import {
   REASONING_TOGGLE_MODELS,
   VISIBLE_STAGES,
   optionsForStage,
+  TEE_VISION_MODEL,
 } from "./teeProviders";
 
 describe("TEE_PROVIDERS shape", () => {
@@ -41,7 +42,7 @@ describe("defaultModelFor", () => {
     // Re-rooted on the extract/budget-anchor model after the mixed-mode
     // preset teardown — actual routing keys on stage_models, this only
     // seeds the legacy tee_model + dropdown muscle-memory.
-    expect(defaultModelFor("tinfoil")).toBe("gpt-oss-120b");
+    expect(defaultModelFor("tinfoil")).toBe("deepseek-v4-1-flash");
   });
 
   it("returns null for unknown providers", () => {
@@ -54,9 +55,12 @@ describe("defaultModelFor", () => {
 describe("isKnownCombo", () => {
   it("accepts registered (provider, model) pairs", () => {
     expect(isKnownCombo("tinfoil", "gpt-oss-120b")).toBe(true);
-    expect(isKnownCombo("tinfoil", "kimi-k2-6")).toBe(true);
-    // glm-5-2 wired into the selector (has a backend ModelSpec).
-    expect(isKnownCombo("tinfoil", "glm-5-2")).toBe(true);
+    expect(isKnownCombo("tinfoil", "glm-5-3")).toBe(true);
+    expect(isKnownCombo("tinfoil", "deepseek-v4-1-flash")).toBe(true);
+    expect(isKnownCombo("tinfoil", "kimi-k3-1-pro")).toBe(true);
+    // Retired by the provider — no longer a selectable combo.
+    expect(isKnownCombo("tinfoil", "kimi-k2-6")).toBe(false);
+    expect(isKnownCombo("tinfoil", "glm-5-2")).toBe(false);
   });
 
   it("rejects the retired whole-pipeline preset id", () => {
@@ -97,7 +101,8 @@ describe("providerDisplayName", () => {
 describe("modelDisplayName", () => {
   it("formats known TEE model ids with the TEE suffix", () => {
     expect(modelDisplayName("gpt-oss-120b")).toBe("gpt-oss-120b TEE");
-    expect(modelDisplayName("kimi-k2-6")).toBe("kimi-k2.6 TEE");
+    expect(modelDisplayName("glm-5-3")).toBe("glm-5.3 TEE");
+    expect(modelDisplayName("deepseek-v4-1-flash")).toBe("deepseek-v4.1-flash TEE");
   });
 
   it("formats local (ollama) models without a TEE suffix", () => {
@@ -126,13 +131,11 @@ describe("defaultStageModels", () => {
     }
   });
 
-  it("ships extract + entities on gpt-oss-120b reasoning ON (contention escape)", () => {
-    // Mirror of llm._DEFAULT_STAGE_MODELS — the heavy/dominant stages
-    // route off the single-enclave Kimi pinch point onto gpt-oss-120b
-    // (3 Tinfoil enclaves), reasoning ON.
+  it("ships extract + entities on deepseek-v4-1-flash reasoning OFF", () => {
+    // Mirror of models._DEFAULT_STAGE_MODELS.
     const map = defaultStageModels();
-    expect(map.extract).toEqual({ model: "gpt-oss-120b", reasoning: true });
-    expect(map.entities).toEqual({ model: "gpt-oss-120b", reasoning: true });
+    expect(map.extract).toEqual({ model: "deepseek-v4-1-flash", reasoning: false });
+    expect(map.entities).toEqual({ model: "deepseek-v4-1-flash", reasoning: false });
   });
 
   it("ships entities_dedupe on gemma4-31b reasoning OFF", () => {
@@ -140,27 +143,60 @@ describe("defaultStageModels", () => {
     expect(map.entities_dedupe).toEqual({ model: "gemma4-31b", reasoning: false });
   });
 
-  it("ships patterns on kimi-k2-6 reasoning OFF", () => {
+  it("ships patterns + insights + actions on glm-5-3 reasoning OFF", () => {
     const map = defaultStageModels();
-    expect(map.patterns).toEqual({ model: "kimi-k2-6", reasoning: false });
+    for (const stage of ["patterns", "insights", "actions"]) {
+      expect(map[stage]).toEqual({ model: "glm-5-3", reasoning: false });
+    }
   });
 
-  it("ships insights + actions + vision on kimi-k2-6 reasoning OFF", () => {
-    const map = defaultStageModels();
-    expect(map.insights).toEqual({ model: "kimi-k2-6", reasoning: false });
-    expect(map.actions).toEqual({ model: "kimi-k2-6", reasoning: false });
-    expect(map.vision).toEqual({ model: "kimi-k2-6", reasoning: false });
+  it("ships timeprop on deepseek-v4-1-flash reasoning OFF", () => {
+    expect(defaultStageModels().timeprop).toEqual({
+      model: "deepseek-v4-1-flash", reasoning: false,
+    });
+  });
+
+  it("ships vision on deepseek-v4-1-flash reasoning OFF", () => {
+    expect(TEE_VISION_MODEL).toBe("deepseek-v4-1-flash");
+    expect(defaultStageModels().vision).toEqual({
+      model: "deepseek-v4-1-flash", reasoning: false,
+    });
+  });
+
+  it("offers only image-capable models on the vision row", () => {
+    // glm-5-3 and gpt-oss-120b reject image input (measured 400s).
+    expect(optionsForStage("vision", "tinfoil")).toEqual([
+      "deepseek-v4-1-flash", "gemma4-31b",
+    ]);
+  });
+});
+
+describe("kimi-k3-1-pro", () => {
+  it("is offered on the text stages with a reasoning toggle", () => {
+    for (const stage of ["timeprop", "extract", "patterns"]) {
+      expect(optionsForStage(stage, "tinfoil")).toContain("kimi-k3-1-pro");
+    }
+    expect(REASONING_TOGGLE_MODELS.has("kimi-k3-1-pro")).toBe(true);
+    expect(modelDisplayName("kimi-k3-1-pro")).toBe("kimi-k3.1-pro TEE");
+  });
+
+  it("leaves the Chat model picker on the chat-checked models", () => {
+    expect(optionsForStage("chatbot", "tinfoil")).toEqual([
+      "gpt-oss-120b", "glm-5-3", "gemma4-31b", "deepseek-v4-1-flash",
+    ]);
   });
 });
 
 describe("stageMapFromPreset", () => {
   it("broadcasts a single-model id to every chat stage", () => {
-    const map = stageMapFromPreset("kimi-k2-6");
+    const map = stageMapFromPreset("glm-5-3");
     // Vision is excluded from chat-stage broadcasting — chat routing
     // only, vision keeps its own ship default.
     for (const [stageId, stage] of Object.entries(map)) {
-      if (stageId === "vision") continue;
-      expect(stage.model).toBe("kimi-k2-6");
+      // vision + timeprop keep dedicated defaults; the preset only
+      // broadcasts to the chat-routed stages.
+      if (stageId === "vision" || stageId === "timeprop") continue;
+      expect(stage.model).toBe("glm-5-3");
       expect(stage.reasoning).toBe(false);
     }
   });
@@ -212,26 +248,24 @@ describe("STAGE_MODEL_OPTIONS / REASONING_TOGGLE_MODELS contract", () => {
   });
 });
 
-describe("kimi+glm multi-scheduler preset (#666)", () => {
-  it("is a selectable Tinfoil preset but NOT the ship-default", () => {
+describe("retired model ids", () => {
+  const RETIRED = ["kimi-k2-6", "glm-5-2", "kimi+glm"];
+
+  it("are not selectable anywhere", () => {
     const ids = TEE_PROVIDERS.tinfoil.models.map((m) => m.id);
-    expect(ids).toContain("kimi+glm");
-    // kimi+glm is opt-in; the ship default re-rooted on the budget
-    // anchor after the mixed-mode preset teardown.
-    expect(defaultModelFor("tinfoil")).toBe("gpt-oss-120b");
+    for (const stage of ["vision", "timeprop", "extract", "patterns", "chatbot"]) {
+      for (const id of RETIRED) {
+        expect(optionsForStage(stage, "tinfoil")).not.toContain(id);
+      }
+    }
+    for (const id of RETIRED) {
+      expect(ids).not.toContain(id);
+      expect(REASONING_TOGGLE_MODELS.has(id)).toBe(false);
+    }
   });
 
-  it("renders the within-stage sentinel as the parallel pair", () => {
-    expect(modelDisplayName("kimi+glm", "tee")).toBe(
-      "kimi-k2.6 TEE + glm-5.2 TEE (parallel)",
-    );
-  });
-
-  it("is offered in the patterns per-stage dropdown", () => {
-    expect(optionsForStage("patterns", "tinfoil")).toContain("kimi+glm");
-  });
-
-  it("exposes a reasoning toggle for the sentinel", () => {
-    expect(REASONING_TOGGLE_MODELS.has("kimi+glm")).toBe(true);
+  it("still render a readable label on historical run rows", () => {
+    expect(modelDisplayName("kimi-k2-6")).toBe("kimi-k2.6 TEE (retired)");
+    expect(modelDisplayName("glm-5-2")).toBe("glm-5.2 TEE (retired)");
   });
 });

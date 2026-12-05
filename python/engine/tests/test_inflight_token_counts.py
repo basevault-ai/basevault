@@ -48,7 +48,7 @@ class TestMaterializerStreamProgress:
     a stream_progress event is in the log. End event takes priority."""
 
     def _materialize(self, jsonl_path: Path) -> list[dict]:
-        from engine.runner import _materialize_calls_from_jsonl
+        from engine.run_stats import _materialize_calls_from_jsonl
         return _materialize_calls_from_jsonl(
             jsonl_path, ended_at_iso="2026-05-10T12:00:00Z",
         )

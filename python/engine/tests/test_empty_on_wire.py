@@ -33,7 +33,7 @@ from pathlib import Path
 
 
 
-from engine import llm
+from engine import llm_log
 
 
 # ── Bug 1: _raise_if_empty_on_wire ────────────────────────────────────────────
@@ -51,85 +51,106 @@ class TestPromptTokensEstimateStamping:
     falsy provider value clobber it."""
 
     def setup_method(self):
-        llm.reset_stat_records()
+        llm_log.reset_stat_records()
 
     def test_begin_with_estimate_stamps_rec(self):
-        llm.begin_stat_record(
+        llm_log.begin_stat_record(
             "extract", "cat-x", "kimi-k2-6",
             prompt_tokens_est=14000,
         )
-        rec = llm.get_stat_records()[-1]
+        rec = llm_log.get_stat_records()[-1]
         assert rec["prompt_tokens"] == 14000
 
     def test_begin_without_estimate_stamps_none(self):
         # Backward-compatible default — pre-fix callers (tests, ad-hoc
         # scripts, the vision path which has its own helper) keep
         # working without the new kwarg.
-        llm.begin_stat_record("extract", "cat-x", "kimi-k2-6")
-        rec = llm.get_stat_records()[-1]
+        llm_log.begin_stat_record("extract", "cat-x", "kimi-k2-6")
+        rec = llm_log.get_stat_records()[-1]
         assert rec["prompt_tokens"] is None
 
     def test_record_usage_zero_does_not_overwrite_estimate(self):
         # The wire-cut shape: usage chunk never arrived, _record_usage
         # is called with prompt_tokens=0. Estimate must survive.
-        cid = llm.begin_stat_record(
+        cid = llm_log.begin_stat_record(
             "extract", "cat-x", "kimi-k2-6",
             prompt_tokens_est=14000,
         )
-        llm._record_usage(
+        llm_log._record_usage(
             "tinfoil", "kimi-k2-6", prompt_tokens=0, completion_tokens=0,
             finish_reason=None, ttft_ms=None, last_token_ms=None, call_id=cid,
         )
-        rec = llm.get_stat_records()[-1]
+        rec = llm_log.get_stat_records()[-1]
         assert rec["prompt_tokens"] == 14000  # estimate intact
 
     def test_record_usage_truthy_overwrites_estimate(self):
         # When the provider's usage chunk arrives, its number is
         # ground truth. Estimate is just a fallback.
-        cid = llm.begin_stat_record(
+        cid = llm_log.begin_stat_record(
             "extract", "cat-x", "kimi-k2-6",
             prompt_tokens_est=14000,
         )
-        llm._record_usage(
+        llm_log._record_usage(
             "tinfoil", "kimi-k2-6", prompt_tokens=13957, completion_tokens=420,
             finish_reason="stop", ttft_ms=100, last_token_ms=8000, call_id=cid,
         )
-        rec = llm.get_stat_records()[-1]
+        rec = llm_log.get_stat_records()[-1]
         assert rec["prompt_tokens"] == 13957  # provider value wins
 
     def test_end_event_carries_estimate_on_wire_cut(self, tmp_path):
         # Full event-log integration: a wire-cut call's end event
         # carries the begin-time estimate, not 0.
         p = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(p)
+        llm_log.set_calls_jsonl_path(p)
         try:
-            cid = llm.begin_stat_record(
+            cid = llm_log.begin_stat_record(
                 "extract", "cat-x", "kimi-k2-6",
                 prompt_tokens_est=14000,
             )
-            llm._record_usage(
+            llm_log._record_usage(
                 "tinfoil", "kimi-k2-6", prompt_tokens=0, completion_tokens=0,
                 finish_reason=None, ttft_ms=None, last_token_ms=None, call_id=cid,
             )
-            llm.finalize_stat_record(cid, success=False, duration_ms=1412000)
+            llm_log.finalize_stat_record(cid, success=False, duration_ms=1412000)
         finally:
-            llm.set_calls_jsonl_path(None)
+            llm_log.set_calls_jsonl_path(None)
         events = [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
         begin = next(e for e in events if e["event"] == "begin")
         end = next(e for e in events if e["event"] == "end")
         assert begin["prompt_tokens_est"] == 14000
         assert end["prompt_tokens"] == 14000  # estimate, not 0
+        assert end["prompt_tokens_estimated"] is True
+
+    def test_end_event_marks_provider_prompt_count_as_real(self, tmp_path):
+        p = tmp_path / "llm-calls.jsonl"
+        llm_log.set_calls_jsonl_path(p)
+        try:
+            cid = llm_log.begin_stat_record(
+                "extract", "cat-x", "kimi-k2-6",
+                prompt_tokens_est=14000,
+            )
+            llm_log._record_usage(
+                "tinfoil", "kimi-k2-6", prompt_tokens=13957, completion_tokens=420,
+                finish_reason="stop", ttft_ms=100, last_token_ms=8000, call_id=cid,
+            )
+            llm_log.finalize_stat_record(cid, success=True, duration_ms=9000)
+        finally:
+            llm_log.set_calls_jsonl_path(None)
+        events = [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+        end = next(e for e in events if e["event"] == "end")
+        assert end["prompt_tokens"] == 13957
+        assert end["prompt_tokens_estimated"] is False
 
     def test_begin_event_omits_estimate_field_when_unset(self, tmp_path):
         # Callers without an estimate (vision, tests, ad-hoc scripts)
         # don't pollute the event with a null field — keeps older
         # readers backward-compatible.
         p = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(p)
+        llm_log.set_calls_jsonl_path(p)
         try:
-            llm.begin_stat_record("extract", "cat-x", "kimi-k2-6")
+            llm_log.begin_stat_record("extract", "cat-x", "kimi-k2-6")
         finally:
-            llm.set_calls_jsonl_path(None)
+            llm_log.set_calls_jsonl_path(None)
         events = [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
         begin = events[0]
         assert "prompt_tokens_est" not in begin
@@ -147,7 +168,7 @@ class TestMaterializerPreservesEstimate:
         # Local import: runner.py is the materializer's home and it
         # imports a pile of pipeline modules; only pull it in when
         # actually needed.
-        from engine.runner import _materialize_calls_from_jsonl
+        from engine.run_stats import _materialize_calls_from_jsonl
         return _materialize_calls_from_jsonl(
             jsonl_path, ended_at_iso="2026-05-10T05:00:00Z",
         )

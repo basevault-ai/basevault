@@ -5,10 +5,14 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
-import { open as openDialog, confirm as askConfirm } from "@tauri-apps/plugin-dialog";
+import { createPortal } from "react-dom";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
+import { invokeRead } from "./singleFlight";
+import { useLiveResult } from "./useLiveResult";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import Wizard from "./Wizard";
@@ -27,12 +31,15 @@ import {
   ActionsView,
 } from "./RunViews";
 import {
-  regenVault,
+  renderVaultFiles,
   computeFactAnchorsForTopic,
   computePatternAnchorsForTopic,
 } from "./obsidianRenderer";
 import { providerDisplayName, modelDisplayName } from "./teeProviders";
-import { validateInputs } from "./validateInputs";
+import {
+  validateInputs, ACCEPTED_FAMILIES, MAX_FILE_SIZE_TEXT,
+} from "./validateInputs";
+import { suggestFirstQuestions } from "./firstQuestions";
 import { localModeUsable } from "./localUsable";
 import "./App.css";
 
@@ -44,17 +51,30 @@ import "./App.css";
 // layer becomes that layer's t=0; `wall` is unix epoch seconds for
 // cross-layer correlation.
 //
-// The Rust `record_dev_trace` command short-circuits when the config
-// flag is off, so the JS side does not cache the flag locally — that
-// caching pattern raced against the click (initial async invoke had not
-// resolved when doRun ran, leaving _DEV_TRACING_ENABLED false through
-// the entire click → row chain even when the setting was on). The Rust
-// gate is the single source of truth; every ltrace pays one IPC call,
-// and ltrace fires only at coarse boundaries (click, listener fire,
-// coalesce fire, refresh entry/exit) so the per-marker IPC cost is
-// negligible.
+// Gating: the flag starts ON and is flipped to the real `dev_tracing`
+// setting the instant config resolves (`setDevTracingEnabled`, called from
+// the config-load paths). Starting ON is deliberate — a false default
+// would drop any markers emitted before the initial config invoke
+// resolves. Starting ON captures that early window; flipping OFF once
+// config lands stops the steady state.
+//
+// This replaced "always fire the IPC, gate only in Rust." That paid one
+// `ipc://record_dev_trace` round-trip PER marker regardless of the flag,
+// on the assumption the cost was negligible "at coarse boundaries." Under
+// the live-refresh loop those boundaries (coalesce fire, refresh entry/
+// exit, listener fire) recur many times a second, so an off-by-default
+// feature was paying a full IPC round-trip on every marker — pure idle
+// overhead for users who never turned tracing on. Gating at the JS
+// boundary drops that to zero when the setting is off.
 let _DEV_TRACING_T0_MS = 0;
+let _DEV_TRACING_ENABLED = true;
+// Set from the config-load paths so a stale/off setting stops the IPC at
+// the JS boundary instead of paying a round-trip Rust then discards.
+function setDevTracingEnabled(on) {
+  _DEV_TRACING_ENABLED = !!on;
+}
 function ltrace(step) {
+  if (!_DEV_TRACING_ENABLED) return;
   const now = performance.now();
   if (_DEV_TRACING_T0_MS === 0) _DEV_TRACING_T0_MS = now;
   const t = ((now - _DEV_TRACING_T0_MS) / 1000).toFixed(3);
@@ -64,23 +84,19 @@ function ltrace(step) {
 }
 // ── /DEV TRACING ─────────────────────────────────────────────────────────
 
-// Mode metadata. The CSS class drives the Run button color:
-//   green = local (nothing leaves)
-//   blue  = tee   (encrypted to Tinfoil TEE, attested)
+// Mode metadata.
 const MODE_META = {
   local: {
     label: "Local",
-    btnClass: "run-btn-local",
     trust: "🔒 Nothing leaves your machine. All processing is local.",
   },
   tee: {
     label: "Private Cloud",
-    btnClass: "run-btn-tee",
-    trust: "🔒 Private Cloud — only encrypted, anonymized data reaches a Trusted Execution Environment (TEE). Raw files never leave your machine. Attested backend: Tinfoil.",
+    trust: "🔒 Private Cloud — your files' text and images are sent encrypted to an attested secure enclave and processed there.",
   },
 };
 
-const CONFIG_PERSISTED_KEYS = ["inputs", "mode"];
+const CONFIG_PERSISTED_KEYS = ["vault_files", "mode"];
 
 // Privacy slider stops, left → right = increasingly raw / less private.
 // One tick per pipeline level; `name` is the label drawn above the tick.
@@ -126,6 +142,12 @@ const STAGE_LABELS = {
   // friendly label so the run-row progress line and Details modal
   // don't show the bare stage id.
   vision: "Transcribing images",
+  // `timeprop` (Stage 2, full ingest only) propagates date context
+  // across a source's splits before extraction. Announced by
+  // `acquire_full_documents` (it's the full job's FIRST phase, so no
+  // prior stage's on_stage_done boundary exists to name it). Label
+  // verbatim from Settings' VISIBLE_STAGES entry (teeProviders.js).
+  timeprop: "Time propagation",
   extract: "Extracting facts",
   vault_export: "Writing vault",
   entities: "Resolving entities",
@@ -150,7 +172,10 @@ const STATUS_LABELS = {
 // room for two-line metadata (status + mode + ETA) AND the file tree
 // enough room for nested provenance file names. Markdown pane gets
 // the rest (~800px on the 1440px default window).
-const DEFAULT_SPLIT = { runs: 320, tree: 320 };
+// Jobs collapsed by default. On the 1280 ship-default window the tree is
+// 280 and the two draggable splitters take 8px, so a 496px chat leaves the
+// content pane 496px too — content and chat come up equal.
+const DEFAULT_SPLIT = { runs: 240, tree: 320, chat: 496 };
 
 // How long to wait for the runner to commit its new status (paused
 // or running) on disk before we give up polling. Real transitions
@@ -225,10 +250,24 @@ function displayBasename(p) {
 }
 
 function runTitle(run) {
+  // The specific ingestion/consolidation tag lives in `job_type`
+  // (`job_kind` is the coarse machine kind — "pipeline" for every run).
+  const type = run?.job_type;
+  // Consolidation jobs have no input files (they roll up the set), so
+  // name them by what they do rather than "No inputs".
+  if (type === "consolidation") return "Vault Consolidation";
   if (!run?.inputs?.length) return "No inputs";
   const first = displayBasename(run.inputs[0]);
-  if (run.inputs.length === 1) return first;
-  return `${first} +${run.inputs.length - 1} more`;
+  const label =
+    run.inputs.length === 1
+      ? first
+      : `${first} +${run.inputs.length - 1} more`;
+  // Ingestion jobs are per file — tag the row with the ingestion depth
+  // (fast = vision + embeddings; full = extract → synthesis) so the two
+  // passes over the same file are distinguishable in the jobs list.
+  if (type === "ingestion-fast") return `${label} · fast`;
+  if (type === "ingestion-full") return `${label} · full`;
+  return label;
 }
 
 function formatDuration(ms) {
@@ -302,10 +341,50 @@ export function formatEta(seconds) {
   return m ? `~${h}h ${m}m remaining` : `~${h}h remaining`;
 }
 
+// Shown in place of "~Xs remaining" once a running job's estimate has run
+// out: its last tick's time remaining has elapsed (a long call, a stall),
+// or the tick priced nothing because the work went past its plan.
+export const ETA_PAST_LABEL = "taking longer than estimated";
+
+// A running job's time remaining, counted down from the tick that carried
+// it (`bar_position_at` is that tick's time). The engine re-estimates only
+// when a call completes, so between ticks the estimate would otherwise
+// stand still. Paused jobs, and ticks without a time, keep the estimate as
+// sent. Null when there is no estimate.
+export function liveEtaSeconds(run, nowMs) {
+  const eta = run?.progress?.eta_seconds;
+  if (!Number.isFinite(eta)) return null;
+  if (run.status !== "running") return eta;
+  const at = Date.parse(run.progress?.bar_position_at ?? "");
+  if (!Number.isFinite(at)) return eta;
+  return eta - Math.max(0, nowMs - at) / 1000;
+}
+
 // Run list / run header timestamps go through the ONE shared
 // formatter (same as chats + attestation) — see dateFormat.js.
 function formatDate(iso) {
   return prettyDateTime(iso);
+}
+
+// Every app startup re-attests, and each attempt writes a new attestation
+// job record; when the target enclave is down that's a `failed` record on
+// every launch + hourly, and nothing prunes them — they pile into the
+// hundreds. A stale-attestation backlog is pure noise — the only
+// attestation that matters is the latest good one. Collapse the backlog
+// in the UX: keep every
+// attestation row up to and INCLUDING the most-recent successful one, drop
+// the older ones. The list arrives newest-first, so once we've passed a
+// `completed` attestation, every further attestation row is older → dropped.
+// Non-attestation rows (pipeline / chat / prewarm) pass through untouched.
+function pruneStaleAttestations(list) {
+  if (!Array.isArray(list)) return [];
+  let seenGoodAttestation = false;
+  return list.filter((row) => {
+    if (row?.job_kind !== "attestation") return true;
+    if (seenGoodAttestation) return false;
+    if (row?.status === "completed") seenGoodAttestation = true;
+    return true;
+  });
 }
 
 // Live elapsed-time formatter for in-flight runs (issue #159). Distinct
@@ -358,24 +437,76 @@ export function liveElapsedMs(run, nowMs) {
   return null;
 }
 
-// Single shared 1Hz wallclock (issue #159). Active flag gates the
-// setInterval registration: when no run is running, the interval is
-// never mounted — idle CPU when nothing's in flight. Re-snapshots
-// Date.now() on activation so the first render after a run starts
-// shows the correct elapsed instead of a stale value frozen at mount.
+// Shared 1Hz wallclock backing the live "elapsed" labels (issue #159).
+//
+// This lives in a module-level external store, subscribed via
+// useSyncExternalStore, NOT in a hook on the top-level <App> — on
+// purpose. The previous `useElapsedNow` held the 1Hz `setNow`
+// state on <App>, so every tick re-rendered the ENTIRE ~7k-line
+// application tree for as long as ANY run read "running". A stuck
+// record-job (e.g. an orphaned local-cache-warmup with a null
+// duration_ms and a days-old created_at) keeps `hasRunningRuns` true
+// forever, so that whole-app re-render ran unbounded at idle and grew
+// the WebKit renderer's native memory ~47 MB/min until WebContent hit
+// its ~8 GB phys_footprint cap and was killed — the post-lock /
+// display-sleep greyout. Confining the tick to a shared store means
+// only the components that actually read the clock (useNowMs) re-render
+// each second — a handful of elapsed <span>s — instead of the whole
+// app. Measured flat (jobs left stuck) after the change; the leak was
+// the re-render surface, not the IPC poll or the progress animation.
 //
 // Independent of the pipeline-progress event coalescer (progressTick):
 // progressTick fires on per-call returns (gaps of minutes), this one
 // fires on each second of wallclock so the user sees the run is alive.
-export function useElapsedNow(active) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!active) return undefined;
-    setNow(Date.now());
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [active]);
-  return now;
+const nowStore = (() => {
+  let now = Date.now();
+  const listeners = new Set();
+  let timer = null;
+  return {
+    subscribe(cb) {
+      listeners.add(cb);
+      // Re-snapshot on (re)subscribe so a newly-live row reads the
+      // current wallclock immediately rather than a value frozen at
+      // module load — the same fresh-on-activation the old
+      // `useElapsedNow` gave via `setNow(Date.now())`. useSyncExternalStore
+      // re-reads getSnapshot right after subscribing, so this fresh value
+      // renders without waiting for the first interval tick.
+      now = Date.now();
+      // Mount the interval lazily on the first subscriber and tear it
+      // down when the last one leaves, so an idle UI (no live run) runs
+      // no timer — the same gating the old `active` flag gave.
+      if (timer === null) {
+        timer = setInterval(() => {
+          now = Date.now();
+          listeners.forEach((l) => l());
+        }, 1000);
+      }
+      return () => {
+        listeners.delete(cb);
+        if (listeners.size === 0 && timer !== null) {
+          clearInterval(timer);
+          timer = null;
+        }
+      };
+    },
+    getSnapshot: () => now,
+  };
+})();
+// Stable no-op backing for inactive callers so useSyncExternalStore
+// neither subscribes nor keeps the interval alive.
+const noopSubscribe = () => () => {};
+const frozenSnapshot = () => 0;
+
+// Read the shared 1Hz wall-clock, but ONLY when `active` — i.e. when
+// this component genuinely needs a live-ticking elapsed (a running run
+// that has not yet stamped a backend duration_ms). Inactive callers
+// don't subscribe, don't re-render on tick, and don't keep the interval
+// alive.
+export function useNowMs(active) {
+  return useSyncExternalStore(
+    active ? nowStore.subscribe : noopSubscribe,
+    active ? nowStore.getSnapshot : frozenSnapshot,
+  );
 }
 
 // Track the user's prefers-reduced-motion preference. Used to drop
@@ -419,6 +550,25 @@ export function normalizeNavRelPath(relPath) {
   if (!relPath) return relPath;
   if (relPath.startsWith("0-inputs/")) return `${relPath}.md`;
   return relPath.endsWith(".md") ? relPath : `${relPath}.md`;
+}
+
+// The vault file source that owns the document `0-inputs/<name>.md`. A
+// file's own view (a `file:` source or its `new:` overlay) owns its
+// documents: the read stays exactly that source, even when the document is
+// gone, so a click there never opens another file's document, and a quote
+// from the overlay's facts reads the overlay's version (its offsets are the
+// overlay's). From anywhere else
+// the backend finds the one file dir that holds the document (a journal
+// split by year or a history split by month keeps every document in the
+// uploaded file's dir, so the name doesn't say which); with no answer,
+// the source named after the document.
+function vaultDocumentSource(relPath, from) {
+  const m = /^0-inputs\/(.+)\.md$/.exec(relPath || "");
+  if (!m) return Promise.resolve(null);
+  if (/^(?:new:)?file:./.test(from || "")) return Promise.resolve(from);
+  return invokeRead("vault_document_source", { relPath })
+    .catch(() => null)
+    .then((source) => (typeof source === "string" && source) || `file:file-${m[1]}`);
 }
 
 // Parse a chatbot citation ({kind, record_id}) into the deterministic
@@ -517,12 +667,53 @@ const EXPANDABLE_TREE_FILES = [INSIGHTS_FILE, ACTIONS_FILE];
 // `seenTopDirsRef` so the refresh path won't re-open a node the user
 // explicitly closed; `toOpen` is `all` minus `0-inputs`.
 function treeDefaultDirs(tree) {
-  const dirs = tree.filter((n) => n.is_dir).map((n) => n.rel_path);
-  const expandableFiles = tree
-    .filter((n) => !n.is_dir && EXPANDABLE_TREE_FILES.includes(n.rel_path))
-    .map((n) => n.rel_path);
-  const all = [...dirs, ...expandableFiles];
-  return { all, toOpen: all.filter((r) => r !== "0-inputs") };
+  // Keys must match what TreeNode checks openDirs against: the minted
+  // `state_key` (rel_path only as a fallback for old-shape nodes) — a
+  // "(new)" twin root keyed `new:<rel_path>` would otherwise miss
+  // default/refresh auto-open. The 0-inputs exclusion filters on the
+  // NODE (rel_path), before mapping to keys, so `new:0-inputs` is
+  // excluded too.
+  const keyOf = (n) => n.state_key || n.rel_path;
+  const nodes = [
+    ...tree.filter((n) => n.is_dir),
+    ...tree.filter(
+      (n) => !n.is_dir && EXPANDABLE_TREE_FILES.includes(n.rel_path),
+    ),
+  ];
+  return {
+    all: nodes.map(keyOf),
+    toOpen: nodes.filter((n) => n.rel_path !== "0-inputs").map(keyOf),
+  };
+}
+
+// Ancestor dir stateKeys on the path to the tree node whose rel_path ===
+// targetRelPath, found by walking actual parent/child links — NOT string
+// prefixes. Entity leaves keep rel_path `2-entities/<stem>.md` but nest
+// under a synthetic `2-entities/__type__/<TYPE>` group whose rel_path is
+// not a prefix of the leaf's, so a prefix walk would miss it. Opening
+// these keys reveals a navigated-to record (fact/entity/pattern/…) in the
+// tree even when its group was collapsed. Returns [] if not found.
+function ancestorKeysForTarget(nodes, targetRelPath) {
+  if (!targetRelPath) return [];
+  const keyOf = (n) => n.state_key || n.rel_path;
+  let found = null;
+  const walk = (node, ancestors) => {
+    if (!node.is_dir && node.rel_path === targetRelPath) {
+      found = ancestors;
+      return true;
+    }
+    if (node.is_dir) {
+      const next = [...ancestors, keyOf(node)];
+      for (const c of node.children || []) {
+        if (walk(c, next)) return true;
+      }
+    }
+    return false;
+  };
+  for (const n of nodes || []) {
+    if (walk(n, [])) break;
+  }
+  return found || [];
 }
 
 // Run-view data is immutable per (run, kind, topic); cache fetches so a
@@ -562,7 +753,13 @@ export async function resolveCitation(runId, kind, recordId, invoke) {
   // anchor + highlight the grounded passage (set by resourceNavTarget's
   // chunk branch; absent for every other kind).
   if (base.chunkOffset != null) out.chunkOffset = base.chunkOffset;
-  if (!runId) return out;
+  // Set-source turns (#618: chat bound to a live per-set DB) have no
+  // run dir behind them — the enrichment path below indexes into a
+  // run's topic lists, so degrade to the deterministic file-level
+  // target for set:/file: sources. Follow-up: resolve via the jobs
+  // tracker (record file_id → its current job) for full enrichment.
+  if (!runId || runId.startsWith("set:") || runId.startsWith("file:")
+      || runId.startsWith("new:")) return out;
   try {
     if (kind === "fact" || kind === "pattern") {
       const cmd = kind === "fact"
@@ -639,22 +836,27 @@ export default function App() {
   // transient-highlight. A ref (not state) because it's read at
   // effect-fire time, not rendered.
   const newlyAddedInputsRef = useRef([]);
+  // Accumulates every path added this session (not cleared) — the durable
+  // "was this added now vs loaded from a populated vault" signal the
+  // first-file content auto-open gates on.
+  const sessionAddedInputsRef = useRef(new Set());
   const [inputsHighlightTick, setInputsHighlightTick] = useState(0);
   // Per-path size cache for the staging list, keyed by absolute path.
-  // Populated by stat_paths() after pickFiles / pickFolder, consumed
+  // Populated by stat_paths() after pickInputs / drag-drop, consumed
   // by StagingPane to render `<basename> · <kb|mb>` next to each row.
   // Missing entries render no size (the row still shows the basename).
   const [inputSizes, setInputSizes] = useState({});
+  // Paths whose source file is gone/unreadable right now (stat_paths
+  // exists:false). Existence-checked at startup + on every panel refresh;
+  // a dead input is KEPT in the list and marked red (never pruned), with
+  // a Relocate action offered on the row.
+  const [missingInputs, setMissingInputs] = useState(() => new Set());
 
   const [runs, setRuns] = useState([]);
-  // 1Hz wallclock for the live elapsed-time labels (issue #159). The
-  // hook gates its setInterval on `hasRunningRuns` so an idle UI
-  // mounts no timer.
-  const hasRunningRuns = useMemo(
-    () => runs.some((r) => r.status === "running"),
-    [runs],
-  );
-  const elapsedNow = useElapsedNow(hasRunningRuns);
+  // The live 1Hz elapsed-time clock (issue #159) is no longer held here
+  // on <App>: each row / modal that shows a ticking elapsed subscribes
+  // to the shared `nowStore` via useNowMs() itself, so a tick re-renders
+  // only those leaves and not the whole app. See nowStore.
   const prefersReducedMotion = usePrefersReducedMotion();
   // User-editable display aliases for runs. Keyed by run_id → string.
   // Persisted to config.run_aliases. The canonical short_id stays
@@ -683,11 +885,8 @@ export default function App() {
   const [selectedRunIds, setSelectedRunIds] = useState(() => new Set());
   const [currentRunId, setCurrentRunId] = useState(null);
   const [runAnchorIndex, setRunAnchorIndex] = useState(null);
-  // Scrolls the run-list row into view after a programmatic selection
-  // (run-again-from-a-run). Holds the target run id until its row has
-  // mounted in `runsListRef`; the layout effect below consumes it.
+  // Ref to the runs-list <ul> for row lookups.
   const runsListRef = useRef(null);
-  const pendingSelectScrollRef = useRef(null);
 
   const [wizardOpen, setWizardOpen] = useState(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -700,8 +899,8 @@ export default function App() {
   // when no modal is open. Cleared on close; replaced when the next
   // staging action produces rejections.
   const [rejectedFiles, setRejectedFiles] = useState(null);
-  // Privacy Level export gate. `privacyModal` holds the
-  // run-ids being exported + per-level counts while the modal is open;
+  // Privacy Level export gate. `privacyModal` holds the resolved vault
+  // export source + per-level counts while the modal is open;
   // `successModal` holds the destination path of a finished export for
   // the Day-One-style confirmation. `exportDir` + `privacyLevel` are
   // session-stable, persisted into the global app config.
@@ -812,9 +1011,11 @@ export default function App() {
 
   const [pausingRunId, setPausingRunId] = useState(null);
   const [resumingRunId, setResumingRunId] = useState(null);
-  const [startError, setStartError] = useState(null);
   const [configLoaded, setConfigLoaded] = useState(false);
 
+  // The Rust-side attestation switch, read from get_settings at launch. Off,
+  // there is no indicator and no attestation check from the UI.
+  const [attestationEnabled, setAttestationEnabled] = useState(false);
   const [attestation, setAttestation] = useState(null);
   // Tracked separately from `attestation` so a Recheck doesn't unmount
   // the previous result's chain — the modal stays the same size while
@@ -840,6 +1041,13 @@ export default function App() {
       const r = await invoke("verify_attestation");
       setAttestation(r);
     } catch (e) {
+      // An IPC-transport rejection means the verify couldn't even run — a
+      // not-ready/transport problem, not a proven-bad enclave. Mark it
+      // `transient` so the badge shows the soft ⏳ "verifying… (retrying)"
+      // state and the auto-recheck effect recovers it, instead of the
+      // hard-red else branch that used to stick on a cold-start blip (#1135).
+      // (The common host-not-ready case returns Ok(transient) from Rust and
+      // lands on the success path above; this covers a genuine throw.)
       setAttestation({
         provider: "",
         model: "",
@@ -847,19 +1055,65 @@ export default function App() {
         fingerprint: null,
         error: String(e?.message || e),
         ts: 0,
+        transient: true,
       });
     } finally {
       setAttestationChecking(false);
     }
   }, []);
 
+  // Attestation IS a job — every verify persists a record under
+  // jobs/attestation/, so the last result survives a restart (it's right
+  // there in the jobs list). The badge used to ignore that: it started at
+  // `null` and re-ran a *live* verify on every launch, so a launch-time
+  // enclave blip flashed "failed" even seconds after a success. Seed the
+  // badge from the most-recent persisted attestation job instead, so a
+  // restart reflects the last real result immediately. The live re-check in
+  // bootstrap still runs and remains the source of truth — the functional
+  // update below refuses to clobber a result that already landed.
+  const seedAttestationFromLastJob = useCallback(async () => {
+    try {
+      const jobs = await invokeRead("list_jobs");
+      const last = (Array.isArray(jobs) ? jobs : []).find(
+        (j) => j?.job_kind === "attestation",
+      );
+      if (!last) return;
+      setAttestation((prev) => {
+        if (prev !== null) return prev; // live result already won
+        return {
+          provider: "",
+          model: "",
+          ok: last.status === "completed",
+          fingerprint: null,
+          error: last.error || null,
+          ts: 0,
+          seeded: true,
+        };
+      });
+    } catch {
+      // Best-effort; the live verify is authoritative.
+    }
+  }, []);
+
   const refreshEnv = useCallback(async () => {
     try {
       const [s, cfg, localStat] = await Promise.all([
-        invoke("get_settings"),
+        // Defend every leg so an IPC-transport rejection can't reject the
+        // whole Promise.all and skip setDevTracingEnabled below (which
+        // would leave the gate default-ON and re-arm the record_dev_trace
+        // IPC spam this change exists to stop). get_settings returns null
+        // (not {}) on failure: an empty settings object would read
+        // teeKeySet=false and stickily demote a TEE user to Local, so the
+        // key/mode-fallback block below is skipped entirely when s is null.
+        invoke("get_settings").catch(() => null),
         invoke("get_config").catch(() => ({})),
         invoke("local_model_status").catch(() => null),
       ]);
+      // Resolve the dev-tracing gate as soon as config lands (see ltrace):
+      // OFF stops the per-marker IPC at the JS boundary.
+      setDevTracingEnabled(
+        cfg && typeof cfg === "object" ? !!cfg.dev_tracing : false,
+      );
       const localMode =
         cfg && typeof cfg === "object" ? cfg.local_setup_mode || null : null;
       const backend = String(
@@ -888,25 +1142,32 @@ export default function App() {
       // the bundled half, a keyed build with no user key wrongly shows
       // Private Cloud "(disabled)" and the fallback below kicks the user off
       // tee, even though inference would work.
-      const teeKeySet = !!s.tinfoil_key_set || !!s.bundled_key_set;
-      setEnvFlags({
-        tinfoil_key_set: !!s.tinfoil_key_set,
-        tee_key_set: teeKeySet,
-        local_usable: localUsable,
-        local_disabled_reason: localDisabledReason,
-      });
-      const localAvailable = localUsable;
-      const desired = mode;
-      let fallback = null;
-      if (desired === "tee" && !teeKeySet) fallback = "local";
-      else if (desired === "local" && !localAvailable) fallback = "tee";
-      if (fallback) {
-        if (fallback === "local" && !localAvailable) {
-          fallback = teeKeySet ? "tee" : null;
-        } else if (fallback === "tee" && !teeKeySet) {
-          fallback = null;
+      // Only derive key flags + mode fallback when settings actually
+      // loaded. On a get_settings failure (s === null) leave envFlags and
+      // mode untouched — running this on empty settings reads
+      // teeKeySet=false and would stickily kick a TEE user to Local on a
+      // transient blip (the fallback only moves down, never restores).
+      if (s) {
+        const teeKeySet = !!s.tinfoil_key_set || !!s.bundled_key_set;
+        setEnvFlags({
+          tinfoil_key_set: !!s.tinfoil_key_set,
+          tee_key_set: teeKeySet,
+          local_usable: localUsable,
+          local_disabled_reason: localDisabledReason,
+        });
+        const localAvailable = localUsable;
+        const desired = mode;
+        let fallback = null;
+        if (desired === "tee" && !teeKeySet) fallback = "local";
+        else if (desired === "local" && !localAvailable) fallback = "tee";
+        if (fallback) {
+          if (fallback === "local" && !localAvailable) {
+            fallback = teeKeySet ? "tee" : null;
+          } else if (fallback === "tee" && !teeKeySet) {
+            fallback = null;
+          }
+          if (fallback) setMode(fallback);
         }
-        if (fallback) setMode(fallback);
       }
     } catch (e) {
       console.error("get_settings failed:", e);
@@ -928,11 +1189,15 @@ export default function App() {
   const refreshRuns = useCallback(async () => {
     ltrace("refreshruns_fired");
     try {
-      const list = await invoke("list_runs");
+      // The left panel lists ALL jobs (#1064) — pipeline runs, chat turns,
+      // cache-warmups, attestations — merged newest-first by list_jobs.
+      // Pipeline rows come through unchanged (rich progress intact); other
+      // kinds carry a `job_kind`/`job_label` for the row's type badge.
+      const list = await invokeRead("list_jobs");
       ltrace("runs_received");
-      setRuns(Array.isArray(list) ? list : []);
+      setRuns(pruneStaleAttestations(list));
     } catch (e) {
-      console.error("list_runs failed:", e);
+      console.error("list_jobs failed:", e);
     }
   }, []);
 
@@ -1053,22 +1318,6 @@ export default function App() {
     setRunAnchorIndex(null);
   }
 
-  // Bring a programmatically-selected run into view. `block: "nearest"`
-  // is a no-op when the row is already visible (the common case — a new
-  // run lands at the top of the list), so it never jumps the list when
-  // it doesn't need to. Re-runs on every `runs` change until the target
-  // row has mounted, then clears the pending id.
-  useLayoutEffect(() => {
-    const id = pendingSelectScrollRef.current;
-    if (!id) return;
-    const row = runsListRef.current?.querySelector(
-      `[data-run-id="${id}"]`,
-    );
-    if (!row) return;
-    row.scrollIntoView({ block: "nearest" });
-    pendingSelectScrollRef.current = null;
-  }, [runs]);
-
   // The "current" run drives the middle/right pane content. Derived
   // from currentRunId so it auto-resolves when runs refreshes (e.g. a
   // poll tick picks up freshly-derived state from llm-calls.jsonl).
@@ -1104,28 +1353,75 @@ export default function App() {
   // maps it onto the on-disk shape. The anchor (with `^` already
   // stripped by splitWikiTarget) flows through to the right pane,
   // which scrolls to the matching element after the file renders.
+  const navSeqRef = useRef(0);
+  // Any navigation — a file opened from the tree, Back/Forward, a run
+  // switch — supersedes a document lookup still in flight, so its late
+  // answer never reopens the earlier target. A layout effect, so the bump
+  // lands in the same commit as the navigation, before any later answer.
+  useLayoutEffect(() => {
+    navSeqRef.current += 1;
+  }, [selectedFile, currentRunId, selectedRunIds]);
   const handleMarkdownNavigate = useCallback(
-    ({ runId, relPath, anchor, chunkOffset, chunkLen }) => {
+    ({ runId, relPath, anchor, chunkOffset, chunkLen, citation }) => {
       if (!runId || !relPath) return;
       const normalized = normalizeNavRelPath(relPath);
-      if (selectedRun?.run_id !== runId) {
-        const target = runs.find((r) => r.run_id === runId);
-        if (!target) return; // run isn't loaded; nothing to navigate to
-        setSelectedRunIds(new Set([runId]));
-        setCurrentRunId(runId);
+      const go = (navRunId) => {
+        // Source-addressed targets — a vault `set:`/`file:`/`new:` source —
+        // are NOT rows in `runs`; they render in place (the vault view /
+        // overlay), so they must NOT go through the run-selection switch.
+        // Only a cross-RUN hop (a chat citation into a DIFFERENT actual run)
+        // needs the runs lookup + selection change. Without this guard,
+        // EVERY wikilink in the vault view (runId "set:vault") failed the
+        // `runs.find` and dead-ended here — links "from anywhere to
+        // anywhere" silently no-op'd.
+        const isSourceAddressed =
+          navRunId.startsWith("set:") ||
+          navRunId.startsWith("file:") ||
+          navRunId.startsWith("new:");
+        if (!isSourceAddressed && selectedRun?.run_id !== navRunId) {
+          const target = runs.find((r) => r.run_id === navRunId);
+          if (!target) return; // run isn't loaded; nothing to navigate to
+          setSelectedRunIds(new Set([navRunId]));
+          setCurrentRunId(navRunId);
+        }
+        navigateToFile({
+          runId: navRunId,
+          relPath: normalized,
+          anchor: anchor || "",
+          // Only chunk citations carry this; it tells the input view to
+          // mark + highlight the grounded passage at this source offset.
+          ...(chunkOffset != null ? { chunkOffset } : {}),
+          // The chunk's raw char length, when the embeddings run
+          // persisted it: lets the input view highlight the whole chunk
+          // span instead of approximating to the paragraph end.
+          ...(chunkLen != null ? { chunkLen } : {}),
+          // Opened from a chat citation: a missing document reads as a
+          // citation the vault no longer holds, not as an error.
+          ...(citation ? { citation: true } : {}),
+        });
+      };
+      // Retarget a document target (`0-inputs/<file>`) reached from a
+      // vault source (the consolidated `set:`, a `file:`, or a `new:`
+      // overlay) to the per-file source that holds the document.
+      // Documents are stored per file in the vault, and BOTH the vault
+      // input row's selection AND the doc's fact highlights key off that
+      // per-file source — so a wikilink/citation from the consolidated
+      // Insights/Facts to a raw file would open the doc but leave its
+      // input row un-selected + un-highlighted. A run source keeps the
+      // run (its view has no vault input rows). The lookup is async: a
+      // newer navigation of any kind supersedes it (`navSeqRef`).
+      const seq = ++navSeqRef.current;
+      const fromVaultSource =
+        runId.startsWith("set:") ||
+        runId.startsWith("file:") ||
+        runId.startsWith("new:");
+      if (fromVaultSource && normalized.startsWith("0-inputs/")) {
+        vaultDocumentSource(normalized, runId).then((source) => {
+          if (seq === navSeqRef.current) go(source || runId);
+        });
+        return;
       }
-      navigateToFile({
-        runId,
-        relPath: normalized,
-        anchor: anchor || "",
-        // Only chunk citations carry this; it tells the input view to
-        // mark + highlight the grounded passage at this source offset.
-        ...(chunkOffset != null ? { chunkOffset } : {}),
-        // The chunk's raw char length, when the embeddings run
-        // persisted it: lets the input view highlight the whole chunk
-        // span instead of approximating to the paragraph end.
-        ...(chunkLen != null ? { chunkLen } : {}),
-      });
+      go(runId);
     },
     [runs, selectedRun, navigateToFile]
   );
@@ -1142,8 +1438,28 @@ export default function App() {
   useEffect(() => {
     refreshEnv();
     refreshRuns();
-    // Sanctioned attestation call site #1: app-startup verify.
-    refreshAttestation();
+    // Seed the badge from the last persisted attestation job first (it's a
+    // job — the result is on disk), so the badge is correct at launch instead
+    // of flashing null → live-check.
+    // Only when the attestation switch is on.
+    const attestationOn = invoke("get_settings")
+      .then((s) => !!s?.attestation_enabled)
+      .catch(() => false);
+    attestationOn.then((on) => {
+      setAttestationEnabled(on);
+      if (on) seedAttestationFromLastJob();
+    });
+    // Gate the launch verify on the host being spawned (#1135, fix A): the
+    // first verify_attestation otherwise races its OWN cold sidecar spawn and
+    // loses ("host exited before attestation completed" → red). Spawn one
+    // canonical warm host up front, then verify — so verify reuses it instead
+    // of racing. The verify would trigger this same spawn internally, so this
+    // adds no new process; it just does it once, first. Best-effort: on
+    // failure we still fire the verify, whose transient classification + auto-
+    // recheck (fix B) recover the badge. Sanctioned attestation call site #1.
+    invoke("ensure_engine_host")
+      .catch(() => {})
+      .finally(() => attestationOn.then((on) => on && refreshAttestation()));
     // First-run gate + config/settings, resolved together so the
     // wizard variant is known before it opens. On a build that carries
     // a bundled Tinfoil key, a fresh user gets the name-only Easy
@@ -1161,12 +1477,20 @@ export default function App() {
           needsWiz ? { firstRun: true, easy: !!s?.bundled_key_set } : false
         );
         const cfgSafe = cfg && typeof cfg === "object" ? cfg : {};
-        if (Array.isArray(cfgSafe.inputs)) {
-          setInputs(cfgSafe.inputs);
-          fetchSizesFor(cfgSafe.inputs);
+        // The vault's file list. A folder from a release before the
+        // single vault keeps its old list under `inputs`; it is never
+        // read here, so that folder opens with an empty vault.
+        if (Array.isArray(cfgSafe.vault_files)) {
+          setInputs(cfgSafe.vault_files);
+          fetchSizesFor(cfgSafe.vault_files);
         }
         if (cfgSafe.run_aliases && typeof cfgSafe.run_aliases === "object") {
           setRunAliases(cfgSafe.run_aliases);
+        }
+        // Restore persisted pane widths, merged over the defaults so a
+        // partial/legacy record keeps sane values for any missing pane.
+        if (cfgSafe.split_widths && typeof cfgSafe.split_widths === "object") {
+          setSplitWidths((prev) => ({ ...prev, ...cfgSafe.split_widths }));
         }
         if (typeof cfgSafe.export_dir === "string" && cfgSafe.export_dir) {
           setExportDir(cfgSafe.export_dir);
@@ -1179,9 +1503,11 @@ export default function App() {
         }
         if (typeof cfgSafe.mode === "string" && MODE_META[cfgSafe.mode]) {
           setMode(cfgSafe.mode);
+          fireStartupBackfill(cfgSafe.mode);
         } else {
           const hasTee = !!s?.tinfoil_key_set || !!s?.bundled_key_set;
           if (hasTee) setMode("tee");
+          fireStartupBackfill(hasTee ? "tee" : "local");
         }
       })
       .catch((e) => {
@@ -1192,16 +1518,61 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // The file list and mode persist as separate narrow patches: adding a file
+  // writes only the file list, never a copy of the mode read earlier.
   useEffect(() => {
     if (!configLoaded) return;
     let cancelled = false;
-    invoke("update_config", { patch: { inputs, mode } }).catch((e) => {
-      if (!cancelled) console.error("update_config (inputs/mode):", e);
+    invoke("update_config", { patch: { vault_files: inputs } }).catch((e) => {
+      if (!cancelled) console.error("update_config (vault_files):", e);
     });
     return () => {
       cancelled = true;
     };
-  }, [inputs, mode, configLoaded]);
+  }, [inputs, configLoaded]);
+
+  useEffect(() => {
+    if (!configLoaded) return;
+    let cancelled = false;
+    invoke("update_config", { patch: { mode } }).catch((e) => {
+      if (!cancelled) console.error("update_config (mode):", e);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, configLoaded]);
+
+  // Prewarm the local prefill cache when the user ENTERS local mode OR
+  // launches the app already in local mode (#1060). Both are the same intent
+  // signal — about to chat locally — and this one effect covers both: it
+  // fires on the transition into local AND on startup once config hydrates to
+  // `mode === "local"` (configLoaded flips false→true). Depends on
+  // `[mode, configLoaded]` only (NOT inputs), so it does not re-fire on every
+  // edit while already local. `prewarm_local_chat` eagerly ENSURES a warm
+  // sidecar exists (spawns one if none is live) so the ~model-load+preamble-
+  // prefill overlaps the user's compose time instead of landing on their
+  // first message — the sidecar is otherwise lazy-spawned at first-message
+  // time, too late to prewarm ahead. Best-effort; the sidecar self-gates on
+  // LOCAL+mlx, so correctness does not hinge on ordering vs the config write
+  // above. Fires after that write so the spawned sidecar reads mode=local.
+  // Fire ONCE per entry into local mode. `prewarmedRef` dedupes the
+  // StrictMode double-invoke of this effect (dev mounts effects twice) so two
+  // `prewarm_local_chat` calls can't race the ~ms spawn window and orphan a
+  // second sidecar holding the model. Re-armed when mode leaves local, so a
+  // later re-entry warms again.
+  const prewarmedRef = useRef(false);
+  useEffect(() => {
+    if (!configLoaded) return;
+    if (mode !== "local") {
+      prewarmedRef.current = false;
+      return;
+    }
+    if (prewarmedRef.current) return;
+    prewarmedRef.current = true;
+    invoke("prewarm_local_chat").catch((e) => {
+      console.error("prewarm_local_chat:", e);
+    });
+  }, [mode, configLoaded]);
 
   useEffect(() => {
     // ci-allow:listen-guard — handler only flips a boolean modal flag;
@@ -1264,6 +1635,18 @@ export default function App() {
   // the same fail.
   useEffect(() => {
     if (attestation === null) return;
+    // A seeded badge (last session's persisted result) must neither arm
+    // nor trigger the modal. Otherwise seeding to ok:true and then the live
+    // check returning ok:false — the exact launch-time enclave blip — would
+    // auto-pop the modal on every startup. Leave lastAttOkRef untouched for
+    // seeded values so the arming edge only ever comes from a real result.
+    if (attestation.seeded) return;
+    // A transient failure must neither open the modal NOR disarm the
+    // arming edge: return before touching lastAttOkRef so a real prior ok
+    // stays armed for the eventual hard (non-transient) failure the bounded
+    // recheck escalates to. Updating the ref on the transient would drop
+    // prev true→false and swallow that genuine auto-open.
+    if (attestation.transient) return;
     const prev = lastAttOkRef.current;
     const now = !!attestation.ok;
     if (prev === true && !now) setAttModalOpen(true);
@@ -1289,8 +1672,21 @@ export default function App() {
     return () => clearTimeout(t);
   }, [attestation, refreshAttestation]);
 
+  // Only live PIPELINE runs drive the refresh loop. `runs` comes from
+  // list_jobs, which merges record-backed jobs (prewarm/local-cache-warmup,
+  // attestation, chat) whose status is a STATIC field written by the job
+  // itself. When such a job's process dies before finalizing, its record is
+  // stuck at "running" forever (no liveness reconciliation) — and counting
+  // it here pinned `hasActive` true, keeping the 500ms poll running at idle
+  // and driving the WebKit native-memory climb behind the post-lock greyout
+  // (#1115). The loop exists to track live pipeline runs; a warmup or
+  // attestation job finishing changes neither the runs tree nor the vault,
+  // so scope hasActive to job_kind === "pipeline".
   const activeModes = new Set(
-    runs.filter((r) => r.status === "running").map((r) => r.mode).filter(Boolean)
+    runs
+      .filter((r) => r.status === "running" && r.job_kind === "pipeline")
+      .map((r) => r.mode)
+      .filter(Boolean),
   );
   const hasActive = activeModes.size > 0;
   // While any run is active, poll the runs list on a fixed cadence so
@@ -1310,6 +1706,14 @@ export default function App() {
     if (!hasActive) return;
     const id = setInterval(() => {
       scheduleRefreshersRef.current.runs();
+      // The default vault pane live-refreshes off refreshTick, which
+      // only the file refresher bumps. A hosted job's pipeline-progress
+      // events don't reliably reach the frontend, so without a poll-side
+      // bump the vault sat frozen mid-job — its per-stage-published
+      // records only appeared on a manual remount (select another run +
+      // back). Funnel through the same coalescer so it stays one fetch
+      // per window.
+      scheduleRefreshersRef.current.file();
     }, 500);
     return () => clearInterval(id);
   }, [hasActive]);
@@ -1343,7 +1747,7 @@ export default function App() {
       treeRefreshTimerRef.current = null;
       const runId = selectedRunIdRef.current;
       if (!runId) return;
-      invoke("list_run_tree", { runId })
+      invokeRead("list_run_tree", { runId })
         .then((t) => {
           // Re-check at resolve-time: if the user switched runs while
           // the fetch was in flight, drop the stale result.
@@ -1361,11 +1765,12 @@ export default function App() {
           // auto-handled, so a dir the user explicitly closes after
           // auto-open stays closed across refreshes.
           const seen = seenTopDirsRef.current;
-          const { all } = treeDefaultDirs(tree);
+          const { all, toOpen: openable } = treeDefaultDirs(tree);
           const newlyArrived = all.filter((r) => !seen.has(r));
           if (newlyArrived.length > 0) {
             for (const r of newlyArrived) seen.add(r);
-            const toOpen = newlyArrived.filter((r) => r !== "0-inputs");
+            const openableSet = new Set(openable);
+            const toOpen = newlyArrived.filter((r) => openableSet.has(r));
             if (toOpen.length > 0) {
               setOpenDirs((prev) => {
                 const next = new Set(prev);
@@ -1404,7 +1809,7 @@ export default function App() {
       factsRefreshTimerRef.current = null;
       const runId = selectedRunIdRef.current;
       if (!runId) return;
-      invoke("read_run_facts", { runId })
+      invokeRead("read_run_facts", { runId })
         .then((facts) => {
           if (selectedRunIdRef.current !== runId) return;
           setRunFacts((prev) => ({
@@ -1423,13 +1828,21 @@ export default function App() {
     if (fileRefreshTimerRef.current) return;
     fileRefreshTimerRef.current = setTimeout(() => {
       fileRefreshTimerRef.current = null;
+      // Bump on EVERY progress burst, before any selection guard: stage
+      // views AND the default vault view (VaultPane, which has no
+      // selectedRun/file) consume refreshTick to re-fetch. Gating this
+      // on a selected file is what left the vault view frozen while a
+      // job wrote intermediate results.
+      setRefreshTick((t) => t + 1);
       const file = selectedFileRef.current;
       if (!file) return;
-      // Bump for any open file: stage views consume this to re-fetch.
-      setRefreshTick((t) => t + 1);
       if (!/^0-inputs\//.test(file.relPath)) return;
-      invoke("read_run_file", {
-        runId: file.runId,
+      // `file.runId` is a browse source token (run_id / set:/file:);
+      // read_source_file resolves all three, so an open VAULT doc
+      // live-refreshes like a run doc (read_run_file errored + no-op'd
+      // on set:/file: sources — reviewer follow-up).
+      invokeRead("read_source_file", {
+        source: file.runId,
         relPath: file.relPath,
       })
         .then((text) => {
@@ -1554,7 +1967,7 @@ export default function App() {
     setFileHistoryIdx(-1);
     if (!selectedRun) return;
     let cancelled = false;
-    invoke("list_run_tree", { runId: selectedRun.run_id })
+    invokeRead("list_run_tree", { runId: selectedRun.run_id })
       .then((t) => {
         if (cancelled) return;
         const tree = Array.isArray(t) ? t : [];
@@ -1583,7 +1996,7 @@ export default function App() {
     // while the user holds this run selected.
     const isRunning = selectedRun.status === "running";
     if (isRunning || !(selectedRun.run_id in runFacts)) {
-      invoke("read_run_facts", { runId: selectedRun.run_id })
+      invokeRead("read_run_facts", { runId: selectedRun.run_id })
         .then((facts) => {
           if (cancelled) return;
           setRunFacts((prev) => ({
@@ -1602,6 +2015,25 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRun?.run_id]);
 
+  // Reveal a navigated-to record in the RUN tree: when selectedFile
+  // points into the current run, open every ancestor dir on the path to
+  // it (a wikilink/citation hop lands on a record whose group may be
+  // collapsed). The leaf's `.selected` row then scrolls itself into view
+  // (TreeNode). Tree-click navigation already has its ancestors open, so
+  // this is a no-op there — it only expands closed groups on hops.
+  useEffect(() => {
+    if (!selectedFile || !runTree.length) return;
+    if (selectedFile.runId !== selectedRun?.run_id) return;
+    const keys = ancestorKeysForTarget(runTree, selectedFile.relPath);
+    if (!keys.length) return;
+    setOpenDirs((prev) => {
+      if (keys.every((k) => prev.has(k))) return prev; // already open
+      const next = new Set(prev);
+      keys.forEach((k) => next.add(k));
+      return next;
+    });
+  }, [selectedFile, runTree, selectedRun?.run_id]);
+
   // Load file content when the user clicks a file in the run tree.
   // Only 0-inputs/* paths flow through read_run_file → fileContent.
   // Stage views (1-facts, 2-entities, 3-patterns, 4-insights, 5-actions)
@@ -1619,10 +2051,28 @@ export default function App() {
       return;
     }
     let cancelled = false;
-    invoke("read_run_file", {
-      runId: selectedFile.runId,
-      relPath: selectedFile.relPath,
-    })
+    // `selectedFile.runId` is a browse source token — a run_id, or a
+    // vault `set:<id>` / `file:<key>`. read_source_file resolves all
+    // three (bare token → run dir), so run + vault documents load the
+    // same way.
+    //
+    // Per-file fallback: preprocessed documents are stored PER FILE in
+    // the vault, at `file-<original-name>/stages/00-ingestion/documents/`
+    // — NOT aggregated into every run dir or the set. A chunk citation
+    // over the vault-wide chat often pins a run that didn't ingest the
+    // cited file, so its run dir 404s ("file not available"). On a miss,
+    // retry against the vault file source that holds the document.
+    const relPath = selectedFile.relPath;
+    const primary = selectedFile.runId;
+    invokeRead("read_source_file", { source: primary, relPath })
+      .catch((e) =>
+        vaultDocumentSource(relPath, primary).then((fileSource) => {
+          if (fileSource && primary !== fileSource) {
+            return invokeRead("read_source_file", { source: fileSource, relPath });
+          }
+          throw e;
+        })
+      )
       .then((text) => {
         if (cancelled) return;
         setFileContent(typeof text === "string" ? text : "");
@@ -1645,13 +2095,28 @@ export default function App() {
   const fetchSizesFor = useCallback(async (paths) => {
     if (!paths.length) return [];
     try {
-      const results = await invoke("stat_paths", { paths });
+      const results = await invokeRead("stat_paths", { paths });
       setInputSizes((prev) => {
         const next = { ...prev };
         for (const r of results || []) {
           if (r && typeof r.path === "string") next[r.path] = r.size_bytes ?? 0;
         }
         return next;
+      });
+      // Fold the exists flag into the dead-input set — add a path that's
+      // gone, clear one that's back (a Relocate or a re-created file).
+      setMissingInputs((prev) => {
+        let changed = false;
+        const next = new Set(prev);
+        for (const r of results || []) {
+          if (!r || typeof r.path !== "string") continue;
+          if (r.exists === false) {
+            if (!next.has(r.path)) { next.add(r.path); changed = true; }
+          } else if (next.has(r.path)) {
+            next.delete(r.path); changed = true;
+          }
+        }
+        return changed ? next : prev;
       });
       return results || [];
     } catch {
@@ -1660,13 +2125,55 @@ export default function App() {
     }
   }, []);
 
+  // Re-existence-check the config inputs on every panel refresh (startup is
+  // covered by the bootstrap fetchSizesFor). A file deleted out from under
+  // us then flips to the red "source missing" state without a restart.
+  useEffect(() => {
+    if (!configLoaded) return;
+    const paths = inputsRef.current;
+    if (paths?.length) fetchSizesFor(paths);
+  }, [refreshTick, configLoaded, fetchSizesFor]);
+
+  // "Is this a newer version?": asked about a file being added whose text
+  // keeps most of one loaded file. Resolves true for Reload, false for the
+  // default, Add as a separate file (also Escape or a click outside).
+  // Questions from two adds wait for each other.
+  const askChainRef = useRef(Promise.resolve());
+  // The latest reloadCarrying (defined with the reload menu, below).
+  const reloadCarryingRef = useRef(null);
+  const askNewerVersion = useCallback(({ path, of, unchanged }) => {
+    const [a, b] = [displayBasename(of), displayBasename(path)];
+    const pct = Math.floor(unchanged * 100 + 1e-9);
+    const asked = askChainRef.current.then(
+      () =>
+        new Promise((resolve) =>
+          setConfirmDialog({
+            title: `Adding “${b}”`,
+            message:
+              `This looks like a newer version of “${a}”: ${pct}% of it is unchanged. ` +
+              `Reload from it (“${a}” is removed once it has loaded), or add it as a separate file?`,
+            confirmLabel: "Reload",
+            cancelLabel: "Add as a separate file",
+            focusCancel: true,
+            onConfirm: () => {
+              setConfirmDialog(null);
+              resolve(true);
+            },
+            onCancel: () => resolve(false),
+          }),
+        ),
+    );
+    askChainRef.current = asked;
+    return asked;
+  }, []);
+
   // Stage-time validation common to all three entry paths (picker,
   // folder, drop). Stat the candidates so the size check runs against
   // real bytes, then filter through validateInputs. Accepted paths
   // merge into the staging list; rejected paths populate the modal
   // (issue #156). Centralizing here keeps the three entry points in
   // sync — a new rejection rule lands once and applies everywhere.
-  const stageCandidates = useCallback(async (candidates, { folder = false } = {}) => {
+  const stageCandidates = useCallback(async (candidates, { folder = false, skipped = [] } = {}) => {
     if (!candidates?.length) return;
     const stats = await fetchSizesFor(candidates);
     // stat_paths returns [{ path, size_bytes }, …]. Build a lookup so
@@ -1675,11 +2182,15 @@ export default function App() {
     // validator skips the size check in that case (still classifies on
     // extension/system rules so we don't leak `.DS_Store` into staging
     // when stat_paths failed).
-    const sizeByPath = new Map();
+    const statByPath = new Map();
     for (const r of Array.isArray(stats) ? stats : []) {
-      if (r && typeof r.path === "string") sizeByPath.set(r.path, r.size_bytes);
+      if (r && typeof r.path === "string") statByPath.set(r.path, r);
     }
-    const pathsWithSizes = candidates.map((p) => ({ path: p, size: sizeByPath.get(p) }));
+    const pathsWithSizes = candidates.map((p) => ({
+      path: p,
+      size: statByPath.get(p)?.size_bytes,
+      exists: statByPath.get(p)?.exists,
+    }));
     const { accepted, rejected } = validateInputs(pathsWithSizes);
     // Split accepted into genuinely-new vs already-staged. Read prior
     // state via inputsRef so this is a pure pre-state computation (no
@@ -1698,33 +2209,173 @@ export default function App() {
         added.push(p);
       }
     }
+    // One engine check on the files being added: which not to add (empty,
+    // unsupported, or a loaded file's text again), and which look like a
+    // newer version of a loaded file. A check that fails answers nothing:
+    // the files are added as before.
+    let versions = [];
     if (added.length) {
-      newlyAddedInputsRef.current = added;
+      const check = await invokeRead("check_added_files", {
+        paths: [...added],
+        loaded: [...existing],
+      }).catch(() => null);
+      for (const { path, reason } of Array.isArray(check?.refusals) ? check.refusals : []) {
+        const i = added.indexOf(path);
+        if (i >= 0) {
+          added.splice(i, 1);
+          rejected.push({ path, reason });
+        }
+      }
+      versions = (Array.isArray(check?.versions) ? check.versions : []).filter((v) =>
+        added.includes(v.path),
+      );
+      for (const v of versions) added.splice(added.indexOf(v.path), 1);
+    }
+    // Files that are neither are added at once; a newer version waits for
+    // its answer, without holding up the rest of the batch. While this
+    // batch's questions are open, its files whose reading fails to start
+    // are held for the one summary after them.
+    let holding = versions.length > 0;
+    const held = [];
+    let heldRemoved = 0;
+    // A report not yet closed (another add's, or this one's) is added to,
+    // never replaced; this add's count joins it once.
+    let imported = added.length;
+    let counted = false;
+    const report = (items, removed = 0) => {
+      const delta = counted ? -removed : imported;
+      counted = true;
+      setRejectedFiles((prev) => ({
+        items: [...(prev?.items || []), ...items],
+        imported: Math.max(0, (prev?.imported ?? 0) + delta),
+        folder: folder || !!prev?.folder,
+      }));
+    };
+    const addFiles = (paths) => {
+      newlyAddedInputsRef.current = paths;
+      // Persisted record of paths added THIS session (never cleared, unlike
+      // newlyAddedInputsRef which the highlight effect wipes right away).
+      // The first-file content auto-open needs it to still be true seconds
+      // later when the file finishes ingesting.
+      for (const p of paths) sessionAddedInputsRef.current.add(p);
       // Append in arrival order so display-order == append-order: the
       // new rows land contiguously at the bottom, which StagingPane
       // scrolls to and transient-highlights. The defensive dedupe
       // guards a stale-ref race without re-introducing a side effect.
       setInputs((prev) => {
         const s = new Set(prev);
-        const fresh = added.filter((p) => !s.has(p));
+        const fresh = paths.filter((p) => !s.has(p));
         return fresh.length ? [...prev, ...fresh] : prev;
       });
       // Only signal scroll+highlight when at least one file is
       // genuinely new — a pure-duplicate batch leaves the list put.
       setInputsHighlightTick((t) => t + 1);
+      // Fast-ingest background job (#618 Job 1): the added files
+      // become chat-usable via RAG within seconds, before any Run
+      // click. Fire-and-forget — the job shows up in the runs panel
+      // via the normal spawn/progress path; a spawn failure surfaces
+      // there, not as a staging error.
+      // register: these files join `inputs` before any job starts.
+      invoke("run_fast_ingest", { paths, mode, register: true })
+        .then((res) => {
+          // Nudge the runs + tree fetch as soon as the job is submitted
+          // (the run is registered before the command returns) so the
+          // file's fast-ingest animation — name pulse + spinner — starts
+          // right away, instead of waiting for the job's first progress
+          // event to arrive on its own.
+          scheduleRefreshersRef.current.runs();
+          scheduleRefreshersRef.current.tree();
+          // Files whose job didn't start are registered and stay listed;
+          // say which, so the user can Refresh them.
+          const failed = (Array.isArray(res?.failed) ? res.failed : []).map(
+            ({ path, error }) => ({
+              path,
+              reason: `added, but reading didn't start; select it and Reload (${error})`,
+            }),
+          );
+          if (failed.length && holding) held.push(...failed);
+          else if (failed.length) report(failed);
+        })
+        .catch((e) => {
+          // Registration refused, so nothing was submitted: take the rows
+          // back out and list them as not added (the inputs save that
+          // follows persists their removal), so adding them again is a
+          // plain retry.
+          console.error("run_fast_ingest (add):", e);
+          const failed = new Set(paths);
+          setInputs((prev) => prev.filter((p) => !failed.has(p)));
+          const reason = `could not be added (${e?.message || e})`;
+          const items = paths.map((p) => ({ path: p, reason }));
+          if (holding) {
+            held.push(...items);
+            heldRemoved += paths.length;
+            return;
+          }
+          if (!counted) imported -= paths.length;
+          report(items, paths.length);
+        });
+    };
+    if (added.length) addFiles(added);
+    const notAdded = [
+      ...rejected,
+      ...skipped,
+      ...dupes.map((p) => ({ path: p, reason: "already imported" })),
+    ];
+    // Ask about each newer version in turn; the files not added are listed
+    // once every question is answered.
+    for (const v of versions) {
+      const reload = await askNewerVersion(v);
+      if (!reload) {
+        addFiles([v.path]);
+        imported += 1;
+        continue;
+      }
+      const out = await reloadCarryingRef.current(v.of, v.path);
+      if (out?.stage === "done") imported += 1;
+      else notAdded.push({ path: v.path, reason: out?.reason || "could not reload from it" });
     }
-    const notAdded = dupes.length
-      ? [
-          ...rejected,
-          ...dupes.map((p) => ({ path: p, reason: "already imported" })),
-        ]
-      : rejected;
+    holding = false;
+    notAdded.push(...held);
+    imported -= heldRemoved;
     // The "X imported" summary is only meaningful for a folder load
     // (bulk, opaque) — a file pick is explicit about what was chosen.
     if (notAdded.length) {
-      setRejectedFiles({ items: notAdded, imported: added.length, folder });
+      report(notAdded);
     }
-  }, [fetchSizesFor]);
+  }, [fetchSizesFor, mode, askNewerVersion]);
+
+  // Startup reconciliation backfill: once per app launch, fast-ingest
+  // every tracker-known file that still has no completed ingestion-fast
+  // job (crash recovery + pre-Job-1 vaults). Fired AFTER config
+  // resolution so it runs with the user's real mode (at mount the mode
+  // state is still the "local" default). This is ONE fast job PER
+  // FILE: fetch the backlog, hand it to run_fast_ingest, which
+  // fans out one job per path — no batch reconciliation job. Empty
+  // backlog → nothing fires.
+  const backfillFiredRef = useRef(false);
+  const fireStartupBackfill = useCallback((resolvedMode) => {
+    if (backfillFiredRef.current) return;
+    backfillFiredRef.current = true;
+    invokeRead("staged_files_needing_ingest")
+      .then((paths) => {
+        if (Array.isArray(paths) && paths.length) {
+          invoke("run_fast_ingest", { paths, mode: resolvedMode }).catch(
+            () => {},
+          );
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        // Set-level half of the startup rebuild: a set whose vault
+        // store is missing re-consolidates (should_consolidate
+        // Condition C) — fired here so it happens at launch, not at
+        // the scheduler's first 15-min tick. Ordering is safe: while
+        // the per-file ingests above run, Condition C holds off, and
+        // each job's completion re-fires this same check — so
+        // ingestion first, then consolidation.
+        invoke("recheck_consolidation").catch(() => {});
+      });
+  }, []);
 
   // Record the source directory of a successful import. update_config
   // merges import_dir server-side under a lock, so an export persisting
@@ -1741,67 +2392,64 @@ export default function App() {
     [importDir]
   );
 
-  // ── Input picker ──────────────────────────────────────────────────────────
-  async function pickFiles() {
-    const sel = await openDialog({
-      multiple: true,
-      directory: false,
-      defaultPath: importDir || undefined,
-    });
-    if (!sel) return;
-    const arr = Array.isArray(sel) ? sel : [sel];
-    await stageCandidates(arr);
-    // Multi-pick can span directories; key off the last-selected file
-    // (most recent click, best predictor of where the next add goes).
-    persistImportDir(dirname(arr[arr.length - 1]));
-  }
-
-  async function pickFolder() {
-    const sel = await openDialog({
-      directory: true,
-      defaultPath: importDir || undefined,
-    });
-    if (!sel) return;
-    const files = await invoke("expand_paths", { paths: [sel] });
-    await stageCandidates(Array.isArray(files) ? files : [], { folder: true });
-    // The picked folder is itself the source directory.
-    persistImportDir(sel);
-  }
-
   function deselectAllInputs() {
     setSelectedInputs(new Set());
     setLastSelectedIndex(null);
   }
 
-  // Ingest paths delivered by the Tauri drag-drop event. The drop can
-  // mix files and directories (Finder lets you grab both), so route
-  // through expand_paths the same way pickFolder does — that flattens
-  // dirs and passes files through unchanged. Stage-time validation
-  // (whitelist + size + system files) happens in stageCandidates so
-  // the picker and drop path share the same rejection modal.
-  const ingestDroppedPaths = useCallback(async (paths) => {
-    if (!paths?.length) return;
-    let expanded = paths;
-    try {
-      const out = await invoke("expand_paths", { paths });
-      if (Array.isArray(out)) expanded = out;
-    } catch (e) {
-      // Fall back to raw paths so a transient IPC failure doesn't
-      // silently swallow the drop.
-      console.error("expand_paths (drop):", e);
+  // Add paths from the Add picker or a drop. Both can mix files and
+  // folders, so route through expand_paths, which flattens folders (the
+  // folder-walk rules live there) and passes files through unchanged.
+  // Stage-time validation (whitelist + size + system files) happens in
+  // stageCandidates, so both share the same rejection modal.
+  // `refused`: items already turned away before the walk (ignored-pop-up
+  // rows), shown with whatever the walk skips.
+  const addPaths = useCallback(async (paths, refused = []) => {
+    if (!paths?.length) {
+      if (refused.length) setRejectedFiles({ items: refused, imported: 0, folder: false });
+      return;
     }
-    if (!expanded.length) return;
-    // A drop is a "folder" load when expand_paths flattened a
-    // directory — i.e. the expanded set differs from what was dropped.
+    // Only expand_paths' output is ever staged: a raw selection can hold
+    // folders, which must never reach validation or ingest as inputs.
+    let out;
+    try {
+      out = await invokeRead("expand_paths", { paths });
+      if (!Array.isArray(out?.files) || !Array.isArray(out?.skipped)) {
+        throw new Error(`unexpected result: ${JSON.stringify(out)}`);
+      }
+    } catch (e) {
+      console.error("expand_paths:", e);
+      alert(`Nothing was added: couldn't read the selection.\n\n${String(e?.message || e)}`);
+      return;
+    }
+    const expanded = out.files;
+    // What the folder walk left out (hidden entries, links, unreadable
+    // folders), each with its reason: shown in the "ignored" pop-up.
+    const skipped = [...refused, ...out.skipped];
+    if (!expanded.length) {
+      // Something was chosen but holds no files to add: say so (with
+      // what the walk skipped, if anything) instead of doing nothing.
+      setRejectedFiles({
+        items: skipped.length
+          ? skipped
+          : paths.map((p) => ({ path: p, reason: "no readable files found" })),
+        imported: 0,
+        folder: true,
+      });
+      return;
+    }
+    // A "folder" load when expand_paths flattened a directory — i.e.
+    // the expanded set differs from what was given.
     const folder =
+      skipped.length > 0 ||
       expanded.length !== paths.length ||
       expanded.some((p, i) => p !== paths[i]);
-    await stageCandidates(expanded, { folder });
-    // Same last-wins rule as the file picker: parent of the last
-    // expanded path. For a dropped folder that's a directory inside
-    // it — still a real source dir near where the user was working.
-    persistImportDir(dirname(expanded[expanded.length - 1]));
-    // Drop signals "I want to add input" — return to the neutral
+    await stageCandidates(expanded, { folder, skipped });
+    // Last-wins: the parent of the last item given (the most recent
+    // click, best predictor of where the next add goes). For a folder
+    // that is the directory it sits in.
+    persistImportDir(dirname(paths[paths.length - 1]));
+    // An add signals "I want to add input" — return to the neutral
     // staging view so the user sees the inputs list, not whatever run
     // they were inspecting. No-op when nothing is selected.
     setSelectedRunIds(new Set());
@@ -1809,6 +2457,21 @@ export default function App() {
     setRunAnchorIndex(null);
     setDetailsModalRunId(null);
   }, [stageCandidates, persistImportDir]);
+
+  // ── Input picker ──────────────────────────────────────────────────────────
+  // One native panel for files, folders or a mix; empty on cancel. A picked
+  // package (an app, a Photos library) shows as one file in the panel, so
+  // it is refused rather than walked into like a folder.
+  async function pickInputs() {
+    const { paths = [], packages = [] } =
+      (await invoke("pick_inputs", { defaultPath: importDir || null })) || {};
+    const refused = packages.map((p) => ({
+      path: p,
+      reason: "App or library package (not opened)",
+      kind: "file",
+    }));
+    await addPaths(paths, refused);
+  }
 
   // Tauri 2 webview drag-drop event. Tauri 2 default is dragDropEnabled,
   // which routes the OS-level drop to this listener with absolute file
@@ -1828,7 +2491,7 @@ export default function App() {
           } else if (t === "drop") {
             setIsDragOver(false);
             const paths = event?.payload?.paths || [];
-            ingestDroppedPaths(paths);
+            addPaths(paths);
           }
         });
         if (cancelled) off?.();
@@ -1841,7 +2504,7 @@ export default function App() {
       cancelled = true;
       unlisten?.();
     };
-  }, [ingestDroppedPaths]);
+  }, [addPaths]);
 
   // Shift-click anchor for range select — preserved from the pre-3pane
   // layout. Without this, picking 50 files out of 200 means 50 clicks
@@ -1871,26 +2534,292 @@ export default function App() {
   }
 
   function askRemoveSelectedInputs() {
-    const n = selectedInputs.size;
+    askRemoveInputs([...selectedInputs]);
+  }
+
+  // Remove `paths` (the checked files, or one right-clicked row).
+  function askRemoveInputs(paths) {
+    const n = paths.length;
     if (n === 0) return;
     setConfirmDialog({
       title: n === 1 ? "Remove this file?" : `Remove ${n} files?`,
       message:
-        "They'll be dropped from the Inputs list. The files themselves aren't deleted from disk.",
+        "They'll be dropped from the Inputs list and their data leaves the vault. The files themselves aren't deleted from disk.",
       confirmLabel: "Yes, remove",
-      onConfirm: () => {
-        setInputs((prev) => prev.filter((p) => !selectedInputs.has(p)));
+      onConfirm: async () => {
+        // Per-file deletion cascade (#618): vector rows out of every
+        // live set db + tombstone in the files tracker. Best-effort —
+        // a staged-but-never-ingested path has nothing to cascade and
+        // the backend errors benignly.
+        const targets = [...paths];
+        const gone = new Set(targets);
+        // Optimistic UI: drop the rows + close the dialog immediately.
+        setInputs((prev) => prev.filter((p) => !gone.has(p)));
         setInputSizes((prev) => {
           const next = { ...prev };
-          for (const p of selectedInputs) delete next[p];
+          for (const p of targets) delete next[p];
           return next;
         });
-        setSelectedInputs(new Set());
+        setSelectedInputs((prev) => new Set([...prev].filter((p) => !gone.has(p))));
         setLastSelectedIndex(null);
         setConfirmDialog(null);
+        // Delete SEQUENTIALLY, matching the CLI (whose cascades run one at
+        // a time): running the per-file cascades in parallel races the
+        // shared set-membership rewrite AND makes each intermediate state
+        // look consolidation-ready.
+        for (const p of targets) {
+          // eslint-disable-next-line no-await-in-loop
+          await invoke("delete_ingested_file", { fileRef: p }).catch(() => {});
+        }
+        // ONE consolidation re-check against the FINAL membership (the
+        // per-file cascade no longer re-checks, so a batch never spawns a
+        // consolidation for an intermediate set): a shrink that stays >=2
+        // re-consolidates survivors; below the gate the cascade already
+        // dropped the set-vault and this finds nothing ready. Mirrors the
+        // CLI `delete` verb's single post-cascade `_consolidate_ready`.
+        await invoke("recheck_consolidation").catch(() => {});
+        // Removing either side of a replacement ends it.
+        refreshReplacements();
+        // Refresh both surfaces: the jobs list (a re-consolidation may have
+        // spawned) and the vault pane. A below-gate drop runs NO job, so
+        // no pipeline-progress bumps refreshTick — without this explicit
+        // bump the now-deleted set-vault would linger until app restart.
+        refreshRuns();
+        setRefreshTick((t) => t + 1);
       },
     });
   }
+
+  // Reload: read each file again where it is; only what changed, in the
+  // file or in the models, is redone. A missing file has nothing to read
+  // and is skipped (it needs Reload from a different file…).
+  function reloadInputs(paths) {
+    const live = paths.filter((p) => !missingInputs.has(p));
+    if (!live.length) return;
+    invoke("run_fast_ingest", { paths: live, mode }).catch(() => {});
+  }
+  function selectAllInputs() {
+    setSelectedInputs(new Set(inputs));
+    setLastSelectedIndex(null);
+  }
+
+  // Pick one file to stand in for the input `path` (Reload from a
+  // different file…).
+  // Returns the picked path, or null when nothing acceptable was picked.
+  async function pickSuccessor(path) {
+    const sel = await openDialog({
+      multiple: false,
+      directory: false,
+      defaultPath: importDir || undefined,
+    });
+    if (!sel) return null;
+    const next = Array.isArray(sel) ? sel[0] : sel;
+    if (!next || next === path) return null;
+
+    // Enforce the SAME acceptance contract as Add File before touching the
+    // persisted input registry: validate the picked file (extension / size
+    // / system-file rules) and reject a duplicate of an existing input
+    // (other than the one being replaced). A rejected pick surfaces
+    // the standard modal and leaves the row untouched — never writes a
+    // duplicate or unsupported path into `inputs` or straight to ingest.
+    const stats = await fetchSizesFor([next]);
+    const stat = (Array.isArray(stats) ? stats : []).find((r) => r?.path === next);
+    const { accepted, rejected } = validateInputs([
+      { path: next, size: stat?.size_bytes, exists: stat?.exists },
+    ]);
+    const isDuplicate = inputsRef.current.includes(next); // next !== path already
+    if (!accepted.includes(next) || isDuplicate) {
+      setRejectedFiles({
+        items: isDuplicate
+          ? [...rejected, { path: next, reason: "already imported" }]
+          : rejected,
+        imported: 0,
+        folder: false,
+      });
+      return null;
+    }
+    return next;
+  }
+
+  // Start reading the file a reload switched to. It is registered with the
+  // submission (React persists the inputs list later, and an unregistered
+  // path is not admitted); a refusal says so.
+  function startReading(next) {
+    const failed = (why, retry) =>
+      alert(`Reloading from ${basename(next)} could not start: ${why}\n\n${retry}`);
+    invoke("run_fast_ingest", { paths: [next], mode, register: true })
+      .then((res) => {
+        scheduleRefreshersRef.current.runs();
+        scheduleRefreshersRef.current.tree();
+        // Registered, but its job was not submitted: Reload can retry it.
+        const [f] = Array.isArray(res?.failed) ? res.failed : [];
+        if (f) failed(f.error, "Select it and use Reload to try again.");
+      })
+      // Nothing was submitted (the inputs list could not be saved): the
+      // row points at the new file, which Reload cannot read until it is
+      // registered.
+      .catch((e) => failed(e?.message || e, "Remove it, then add it again."));
+    persistImportDir(dirname(next));
+  }
+
+  // Reload a missing file from `next` when its state can't be carried over
+  // (same name, or never loaded): swaps the path in place (same slot),
+  // drops the old vault data, and reads the new file from scratch.
+  async function relocateTo(path, next) {
+    setInputs((prev) => prev.map((p) => (p === path ? next : p)));
+    setMissingInputs((prev) => {
+      const s = new Set(prev);
+      s.delete(path);
+      return s;
+    });
+    // This IS a delete cascade: drop the old source's vault data, then
+    // run ONE recheck_consolidation against the final membership — mirroring
+    // the batch-delete path, since delete_ingested_file no longer rechecks
+    // inside the Rust command. Then fast-ingest the new source (nudging
+    // runs+tree so its ingest animation shows immediately).
+    await invoke("delete_ingested_file", { fileRef: path }).catch(() => {});
+    await invoke("recheck_consolidation").catch(() => {});
+    startReading(next);
+    refreshRuns();
+    setRefreshTick((t) => t + 1);
+  }
+
+  // ── Replace an input with a newer version of itself ──────────────────────
+  // The engine carries the old file's last completed state into the new
+  // file's vault dir as its previous version, so the new file loads like
+  // any added file and only what changed is extracted again. The old file
+  // stays loaded, and both answer, until the new file's full ingest has
+  // completed; then the old one is removed as if deleted.
+  // Under way, from the engine: [{ old, new, done }].
+  const [replacements, setReplacements] = useState([]);
+  const finishingRef = useRef(new Set());
+  const refreshReplacements = useCallback(() => {
+    invoke("list_replacements")
+      .then((list) => setReplacements(Array.isArray(list) ? list : []))
+      .catch(() => {});
+  }, []);
+
+  // Reload from a different file…: pick it, then carry the old file's work
+  // over (see above). When the engine says the work can't be carried (a
+  // refusal with a code: the same name, whose keys the two would share; or
+  // no completed state) — which it says only once B's own name is free — a
+  // missing file may instead be reloaded from scratch, after its own
+  // confirmation, since that removes A at once.
+  async function reloadFromFile(path) {
+    const next = await pickSuccessor(path);
+    if (!next) return;
+    const [a, b] = [displayBasename(path), displayBasename(next)];
+    const missing = missingInputs.has(path);
+    const prepare = () =>
+      invoke("replace_prepare", { old: path, new: next }).catch((e) => ({
+        stage: "refused",
+        reason: String(e),
+      }));
+    const refuse = (out) =>
+      setRejectedFiles({
+        items: [{ path: next, reason: out?.reason || "could not reload from it" }],
+        imported: 0,
+        folder: false,
+      });
+    const fromScratch = () =>
+      setConfirmDialog({
+        title: `Reload from “${b}”?`,
+        message:
+          `“${a}”'s work can't be carried over, so “${b}” is read from the start. ` +
+          `“${a}” and its data are removed now, including from sets you made.`,
+        confirmLabel: "Reload",
+        onConfirm: async () => {
+          setConfirmDialog(null);
+          await relocateTo(path, next);
+        },
+      });
+    if (missing && basename(next) === basename(path)) {
+      // Known not to carry: ask the engine only whether B's name is free
+      // (a refusal writes nothing), then confirm the from-scratch reload.
+      const out = await prepare();
+      if (out?.code === "same_name") fromScratch();
+      else refuse(out);
+      return;
+    }
+    setConfirmDialog({
+      title: `Reload from “${b}”?`,
+      message: `“${a}” is removed once the new one has loaded.`,
+      confirmLabel: "Reload",
+      onConfirm: async () => {
+        setConfirmDialog(null);
+        const out = await reloadCarrying(path, next);
+        if (out?.stage !== "done") {
+          if (missing && out?.code === "not_finished") fromScratch();
+          else refuse(out);
+        }
+      },
+    });
+  }
+
+  // Reload `path` from `next`, carrying its work over, once the person has
+  // agreed (from the menu, or when adding a newer version): the engine
+  // carries the state, then the new file is listed after the old one and
+  // starts loading. Returns the engine's answer; a refusal changed nothing.
+  async function reloadCarrying(path, next) {
+    const out = await invoke("replace_prepare", { old: path, new: next }).catch((e) => ({
+      stage: "refused",
+      reason: String(e),
+    }));
+    if (out?.stage === "done") {
+      setInputs((prev) => {
+        const i = prev.indexOf(path);
+        return i < 0 ? [...prev, next] : [...prev.slice(0, i + 1), next, ...prev.slice(i + 1)];
+      });
+      refreshReplacements();
+      startReading(next);
+    }
+    return out;
+  }
+  reloadCarryingRef.current = reloadCarrying;
+
+  useEffect(() => {
+    if (configLoaded) refreshReplacements();
+  }, [configLoaded, refreshReplacements]);
+  // A full ingest of a file that is replacing another has completed: ask
+  // the engine again, and the old file goes once it says `done`.
+  const replacingPaths = new Set(replacements.map((r) => r.new));
+  const replaceDoneSig = runs
+    .filter(
+      (r) =>
+        r.job_type === "ingestion-full" &&
+        r.status === "completed" &&
+        (r.inputs || []).some((p) => replacingPaths.has(String(p))),
+    )
+    .map((r) => r.run_id)
+    .join("|");
+  useEffect(() => {
+    if (replaceDoneSig) refreshReplacements();
+  }, [replaceDoneSig, refreshReplacements]);
+  useEffect(() => {
+    for (const r of replacements) {
+      if (!r.done || finishingRef.current.has(r.old)) continue;
+      finishingRef.current.add(r.old);
+      invoke("finish_replacement", { old: r.old, new: r.new })
+        .then(async (out) => {
+          if (out?.finished) {
+            setInputs((prev) => prev.filter((p) => p !== r.old));
+            setSelectedInputs((prev) => {
+              const next = new Set(prev);
+              next.delete(r.old);
+              return next;
+            });
+            await invoke("recheck_consolidation").catch(() => {});
+            refreshRuns();
+            setRefreshTick((t) => t + 1);
+          }
+          refreshReplacements();
+        })
+        // Left as is: the next completed full ingest or launch retries.
+        .catch((e) => console.error("finish_replacement:", e))
+        .finally(() => finishingRef.current.delete(r.old));
+    }
+  }, [replacements, refreshReplacements, refreshRuns]);
+  const replacedBy = new Map(replacements.map((r) => [r.old, r.new]));
 
 
   // ── Run lifecycle ─────────────────────────────────────────────────────────
@@ -1899,41 +2828,6 @@ export default function App() {
   // runs.length first exceeds the at-click count.
   const ltPendingRowRef = useRef(false);
   const ltBaselineLenRef = useRef(0);
-  // `fromRunId` is set only when the run was started from an existing
-  // run (the run-details "run again with these inputs" action). On
-  // success the new run becomes the sole selection so the view follows
-  // it with no manual click; the source run is dropped. The staging
-  // path passes no fromRunId and keeps its selection untouched.
-  async function doRun(pathsOverride, fromRunId) {
-    ltrace("click");
-    ltBaselineLenRef.current = runs.length;
-    ltPendingRowRef.current = true;
-    ltFirstStatusSeenRef.current = false;
-    setStartError(null);
-    const paths =
-      pathsOverride && pathsOverride.length
-        ? pathsOverride
-        : selectedInputs.size > 0
-        ? inputs.filter((p) => selectedInputs.has(p))
-        : inputs;
-    if (!paths.length) return;
-    try {
-      const newRunId = await invoke("run_pipeline", { paths, mode });
-      ltrace("run_pipeline_invoke_returned");
-      if (fromRunId && typeof newRunId === "string" && newRunId) {
-        setSelectedRunIds(new Set([newRunId]));
-        setCurrentRunId(newRunId);
-        // Stale anchor would point at the now-deselected source row.
-        setRunAnchorIndex(null);
-        // Row isn't in `runs` until a refresh lands; the scroll effect
-        // keyed on `runs` picks this up once the row mounts.
-        pendingSelectScrollRef.current = newRunId;
-      }
-      refreshRuns();
-    } catch (e) {
-      setStartError(e?.message || String(e));
-    }
-  }
   // dev_tracing: tracks the row's first appearance + its first observed
   // status. Two separate markers:
   //   row_rendered          — first commit where runs.length > baseline
@@ -1964,17 +2858,20 @@ export default function App() {
     }
   }, [runs]);
 
-  // Poll list_runs until the given run hits the desired status (or
+  // Poll the jobs list until the given run hits the desired status (or
   // times out). Returns the matched run, or null on timeout. Each
   // tick refreshes the runs list so the row updates in place — no
-  // blind setTimeout wait, no missed state.
+  // blind setTimeout wait, no missed state. It reads the SAME list_jobs
+  // as refreshRuns: one single-flight read per key answers in issue order,
+  // so this poll and a concurrent refresh can never publish an older
+  // snapshot over a newer one, and both publish the full Jobs list.
   const pollUntilRunStatus = useCallback(async (runId, predicate) => {
     const deadline = Date.now() + PAUSE_RESUME_POLL_TIMEOUT_MS;
     while (Date.now() < deadline) {
       let list = null;
       try {
-        list = await invoke("list_runs");
-        if (Array.isArray(list)) setRuns(list);
+        list = await invokeRead("list_jobs");
+        if (Array.isArray(list)) setRuns(pruneStaleAttestations(list));
       } catch (e) {
         // Tolerate transient IPC failures; just retry on the next tick.
       }
@@ -2101,21 +2998,15 @@ export default function App() {
     }).catch((e) => console.error("update_config (export prefs):", e));
   }
 
-  // Open the Privacy Level gate in front of the export. Resolves the
-  // persisted destination (defaulting to ~/Documents/BaseVault) and
-  // loads per-level counts for the selected run(s) so the modal can
-  // show the privacy/completeness tradeoff at the moment of choice.
-  async function openPrivacyExport() {
-    const ids = [...selectedRunIds];
-    if (ids.length === 0) return;
-    // Both entry points (button + native menu) are gated on
-    // canExportSelection; guard here too so a stale-enabled native
-    // menu click can't export an all-unfinished selection.
-    const exportable = ids.filter((id) => {
-      const r = runs.find((x) => x.run_id === id);
-      return r && r.status !== "running" && r.status !== "paused";
-    });
-    if (exportable.length === 0) return;
+  // Open the Privacy Level gate in front of the whole-vault export.
+  // Resolves the persisted destination (defaulting to ~/Documents/BaseVault)
+  // and the vault export source — the consolidated `set:vault`, or the
+  // single member file below the consolidation gate — then loads that
+  // source's counts so the modal shows the privacy/completeness tradeoff
+  // at the moment of choice.
+  async function openVaultExport() {
+    const source = vaultExportSource;
+    if (!source) return; // guard: menu is disabled when nothing to export
     let dir = exportDir;
     if (!dir) {
       try {
@@ -2126,118 +3017,75 @@ export default function App() {
         return;
       }
     }
-    // Aggregate counts across the selection — one privacy level + one
-    // destination apply to the whole batch.
-    const counts = { actions: 0, insights: 0, patterns: 0, entities: 0, facts: 0, rawDocs: 0 };
-    await Promise.all(ids.map(async (id) => {
-      const [facts, ents, pats, ins, acts, inputs] = await Promise.all([
-        invoke("read_run_facts_all", { runId: id }).catch(() => ({})),
-        invoke("read_run_entities", { runId: id }).catch(() => null),
-        invoke("read_run_patterns_all", { runId: id }).catch(() => ({})),
-        invoke("read_run_insights", { runId: id }).catch(() => null),
-        invoke("read_run_actions", { runId: id }).catch(() => ({ actions: [] })),
-        invoke("read_run_preprocessed_inputs", { runId: id }).catch(() => ({})),
-      ]);
-      counts.facts += Object.values(facts || {}).reduce((n, l) => n + (l || []).length, 0);
-      counts.entities += (ents?.entities || []).length;
-      counts.patterns += Object.values(pats || {}).reduce((n, l) => n + (l || []).length, 0);
-      counts.insights += (ins?.cross_domain || []).length + (ins?.critical || []).length;
-      counts.actions += Array.isArray(acts?.actions) ? acts.actions.length : 0;
-      counts.rawDocs += Object.keys(inputs || {}).length;
-    }));
-    setPrivacyModal({ ids, counts });
+    const [facts, ents, pats, ins, acts, inputs] = await Promise.all([
+      invokeRead("read_source_facts_all", { source }).catch(() => ({})),
+      invokeRead("read_source_entities", { source }).catch(() => null),
+      invokeRead("read_source_patterns_all", { source }).catch(() => ({})),
+      invokeRead("read_source_insights", { source }).catch(() => null),
+      invokeRead("read_source_actions", { source }).catch(() => ({ actions: [] })),
+      invokeRead("read_source_preprocessed_inputs", { source }).catch(() => ({})),
+    ]);
+    const counts = {
+      facts: Object.values(facts || {}).reduce((n, l) => n + (l || []).length, 0),
+      entities: (ents?.entities || []).length,
+      patterns: Object.values(pats || {}).reduce((n, l) => n + (l || []).length, 0),
+      insights: (ins?.cross_domain || []).length + (ins?.critical || []).length,
+      actions: Array.isArray(acts?.actions) ? acts.actions.length : 0,
+      rawDocs: Object.keys(inputs || {}).length,
+    };
+    setPrivacyModal({ counts, source });
   }
 
-  // Run the export at the chosen privacy level + destination. The cut
-  // is applied during manifest assembly inside regenVault → exportRun;
-  // export_run then mirrors the (already-filtered) vault dir.
-  async function runPrivacyExport() {
-    const modal = privacyModal;
-    if (!modal) return;
-    const { ids } = modal;
+  // Run the whole-vault export at the chosen privacy level + destination.
+  // Writes a fresh timestamped snapshot dir `<dest>/<iso-z>-vault/`
+  // containing the consolidated view plus each file's extracted data under
+  // `0-inputs/<name>/`. The cut is applied during manifest assembly inside
+  // renderVaultFiles → exportRun. The source is captured at open time so it
+  // can't shift between the modal opening and the export firing.
+  async function runVaultExport() {
+    if (!privacyModal) return;
     const dest = exportDir;
     const level = privacyLevel;
+    const source = privacyModal.source;
     persistExportPrefs(dest, level);
     setPrivacyModal(null);
-    const failures = [];
-    for (const id of ids) {
-      // run_id is canonical `<iso-z>-<short_id>` (e.g.
-      // 2026-04-30T15-43-57Z-xqp4). Strip the trailing `-<short_id>`
-      // to derive the timestamp prefix when an alias is set, so the
-      // exported subdir keeps a sortable name (`<iso-z>-<alias>`).
-      // No alias → use the full run_id verbatim.
-      const alias = runAliases[id];
-      const tsPrefix = id.lastIndexOf("-") > 0 ? id.slice(0, id.lastIndexOf("-")) : id;
-      const label = alias ? `${tsPrefix}-${alias}` : id;
-      // Pre-flight: ask Rust where the export will land and whether
-      // anything already lives there. Pre-checking + prompting before
-      // the destructive copy keeps the Replace/Skip prompt out of the
-      // error-handling path (where any IPC quirk could swallow the
-      // EXISTS marker silently).
-      let overwrite = false;
-      try {
-        const [targetPath, exists] = await invoke("export_target_path", {
-          runId: id,
-          dest,
-          label,
-        });
-        if (exists) {
-          const replace = await askConfirm(
-            `"${targetPath}" already exists. Replacing will delete the existing folder and its contents.`,
-            {
-              title: "Replace existing export?",
-              okLabel: "Replace",
-              cancelLabel: "Skip",
-              kind: "warning",
-            },
-          );
-          if (!replace) continue;
-          overwrite = true;
-        }
-      } catch (e) {
-        failures.push(`${label}: ${String(e?.message || e)}`);
-        continue;
-      }
-      try {
-        // Materialize the vault dir on demand. The runtime pipeline
-        // no longer auto-emits a vault — `regenVault` is the only
-        // path that produces ~/Documents/BaseVault/<run-name>/, and
-        // export_run expects the dir to already exist on disk.
-        await regenVault({ runId: id, invoke, privacyLevel: level });
-        await invoke("export_run", { runId: id, dest, label, overwrite });
-      } catch (e) {
-        failures.push(`${label}: ${String(e?.message || e)}`);
-      }
+    // A fresh snapshot dir per export — sortable, never clobbers a prior
+    // one. Millisecond precision so two exports in the same second stay
+    // distinct. `2026-05-02T12:10:32.847Z` → `2026-05-02T12-10-32-847Z-vault`.
+    const leaf = `${new Date().toISOString().replace(/[:.]/g, "-")}-vault`;
+    // Per-file breakdown only when the consolidated set is the source (a
+    // multi-file vault); a single-file vault's root IS that file's data.
+    let perFileSources = [];
+    if (source.startsWith("set:")) {
+      const rows = await invokeRead("list_vault_inputs", {}).catch(() => []);
+      perFileSources = (Array.isArray(rows) ? rows : [])
+        .filter((r) => r.ready && r.file_key)
+        .map((r) => ({ key: r.file_key }));
     }
-    if (failures.length) {
-      alert(`Export had errors:\n\n${failures.join("\n")}`);
+    try {
+      const files = await renderVaultFiles({
+        // Reads only (read_source_*): single-flight like every other read.
+        invoke: invokeRead, runName: leaf, privacyLevel: level, source, perFileSources,
+      });
+      await invoke("export_vault", { dest, leaf, files });
+    } catch (e) {
+      alert(`Export had errors:\n\n${String(e?.message || e)}`);
       return;
     }
     setSuccessModal({ dest });
   }
 
-  // Native File-menu items (Rust emits these on click). Add File /
-  // Add Folder reuse the in-app pickers, then deselect the run so the
-  // user lands back on the staging/file view to see what was added —
-  // the same "return to neutral view" the drag-drop ingest path does.
-  // Export Selected routes into openPrivacyExport — the same front-door
-  // the bottom-bar Export button uses, which opens the Privacy Level
-  // modal before any copy. One shared path: the menu can't bypass the
-  // privacy cut. Read through a ref kept fresh each render: the
-  // listen() registration stays mount-once while the handlers still
-  // see current state (openPrivacyExport reads the live selection at
-  // fire time).
+  // Native File-menu items (Rust emits these on click). Add reuses the
+  // in-app picker; an add that lands returns to the neutral view, and a
+  // cancelled one leaves the view as it was.
+  // Export Vault routes into openVaultExport, which opens the Privacy
+  // Level modal before writing. Read through a ref kept fresh each
+  // render so the listen() registration stays mount-once while the
+  // handlers still see current state at fire time.
   const menuActionsRef = useRef(null);
   menuActionsRef.current = {
-    addFile: async () => {
-      await pickFiles();
-      clearRunSelection();
-    },
-    addFolder: async () => {
-      await pickFolder();
-      clearRunSelection();
-    },
-    exportSelected: openPrivacyExport,
+    addFile: pickInputs,
+    exportVault: openVaultExport,
   };
   useEffect(() => {
     const unlisteners = [];
@@ -2248,39 +3096,107 @@ export default function App() {
         else unlisteners.push(u);
       });
     wire("menu-add-file", () => menuActionsRef.current.addFile());
-    wire("menu-add-folder", () => menuActionsRef.current.addFolder());
-    wire("menu-export-selected", () => menuActionsRef.current.exportSelected());
+    wire("menu-export-vault", () => menuActionsRef.current.exportVault());
     return () => {
       cancelled = true;
       unlisteners.forEach((u) => u?.());
     };
   }, []);
 
-  // Export needs finished output: a still-running or paused run has
-  // nothing to export. Count only finished selected runs (completed /
-  // failed / cancelled — all terminal); that count gates both the
-  // native menu item and the bottom-bar Export button (kept in
-  // lockstep) and is what the button label shows.
-  const exportableSelectedCount = useMemo(
-    () =>
-      [...selectedRunIds].filter((id) => {
-        const r = runs.find((x) => x.run_id === id);
-        return r && r.status !== "running" && r.status !== "paused";
-      }).length,
-    [selectedRunIds, runs],
-  );
-  const canExportSelection = exportableSelectedCount > 0;
-
-  // Mirror that onto the native File ▸ Export Selected item (it starts
-  // disabled in Rust).
+  // Resolve which source the vault export reads from — the consolidated
+  // `set:vault`, the single member file below the consolidation gate, or
+  // null when there's nothing coherent to export. Drives both the native
+  // File ▸ Export Vault enabled state and the export itself, so the menu
+  // is enabled exactly when the export would produce real content.
+  // Recompute when files change (`inputs`) or the pipeline advances
+  // (`refreshTick`).
+  const [vaultExportSource, setVaultExportSource] = useState(null);
+  const issueExportSourceRead = useLiveResult("vault_export_source");
   useEffect(() => {
-    invoke("set_export_menu_enabled", {
-      enabled: canExportSelection,
-    }).catch(() => {});
-  }, [canExportSelection]);
+    const live = issueExportSourceRead();
+    invokeRead("vault_export_source")
+      .then((src) => {
+        if (live()) setVaultExportSource(src || null);
+      })
+      .catch(() => {});
+  }, [inputs, refreshTick, issueExportSourceRead]);
+  useEffect(() => {
+    invoke("set_export_menu_enabled", { enabled: !!vaultExportSource }).catch(() => {});
+  }, [vaultExportSource]);
+
+  // Grounded first questions for the cold-start chat. Reuses
+  // `vaultExportSource` — already resolved above as "the source that has
+  // readable extracted data" (consolidated set, or the single member
+  // file below the gate), which is exactly the grounding requirement.
+  // GROUNDED-AND-LATE by construction: no source, or a source whose
+  // entities stage hasn't published, yields no suggestions rather than a
+  // guess the vault can't answer.
+  //
+  // The questions are tagged with the source they were read from. The
+  // chat panel shows them only while it is bound to that same source, so
+  // a chat pointed at a different file can't be handed (and send) names
+  // from another corpus.
+  //
+  // A read is settled per (source, published generation). The generation
+  // is the set of completed pipeline jobs: a source keeps its token across
+  // a rebuild (a member deleted, the set reconsolidated), so the token
+  // alone would keep suggesting names the rebuild removed. A NULL doc
+  // means the entities stage hasn't published yet and a later tick
+  // retries; a real doc settles the key for good, even when it yields no
+  // questions (a vault of one-mention entities must not re-read a large
+  // JSON on every tick). Any key change clears the old questions up
+  // front: the new read can return null or fail, and stale questions
+  // would describe a corpus that no longer exists.
+  const publishedGeneration = runs
+    .filter(
+      (r) => (r.job_kind ?? "pipeline") === "pipeline" && r.status === "completed",
+    )
+    .map((r) => r.run_id)
+    .sort()
+    .join("|");
+  const questionsKey = vaultExportSource
+    ? `${vaultExportSource}#${publishedGeneration}`
+    : null;
+  const [firstQuestions, setFirstQuestions] = useState({
+    key: null, source: null, items: [],
+  });
+  const questionsReadForRef = useRef(null);
+  const issueQuestionsRead = useLiveResult(questionsKey);
+  useEffect(() => {
+    if (questionsReadForRef.current !== questionsKey) {
+      // Functional so an already-empty list doesn't churn a re-render on
+      // every tick of an unsettled source.
+      setFirstQuestions((prev) =>
+        prev.items.length ? { key: null, source: null, items: [] } : prev,
+      );
+    }
+    if (!questionsKey) {
+      questionsReadForRef.current = null;
+      return;
+    }
+    if (questionsReadForRef.current === questionsKey) return;
+    const source = vaultExportSource;
+    const live = issueQuestionsRead();
+    invokeRead("read_source_entities", { source })
+      .then((ents) => {
+        if (!live() || ents == null) return;
+        questionsReadForRef.current = questionsKey;
+        setFirstQuestions({
+          key: questionsKey, source, items: suggestFirstQuestions(ents),
+        });
+      })
+      .catch(() => {});
+  }, [questionsKey, vaultExportSource, refreshTick, issueQuestionsRead]);
+  // Forward the questions only on a render where they belong to the
+  // CURRENT key. The clearing above runs in an effect, after the render
+  // in which the key changed; without this the chat would get one render
+  // of questions from the corpus that was just replaced.
+  const currentQuestions =
+    firstQuestions.key && firstQuestions.key === questionsKey
+      ? firstQuestions
+      : { source: null, items: [] };
 
   // ── Derived UI state ──────────────────────────────────────────────────────
-  const sameModeActive = activeModes.has(mode);
   const modeAvailable = {
     local: envFlags.local_usable,
     // Cloud availability gates on the key ONLY. Attestation is a
@@ -2292,27 +3208,52 @@ export default function App() {
     tee: envFlags.tee_key_set,
   };
 
-  const canStartNewRun =
-    !sameModeActive &&
-    modeAvailable[mode] &&
-    (selectedRun ? (selectedRun.inputs?.length || 0) > 0 : inputs.length > 0);
-
-  let runLabel;
-  if (selectedRun) {
-    const n = selectedRun.inputs?.length || 0;
-    runLabel = `Run again with ${n} file${n === 1 ? "" : "s"}`;
-  } else if (inputs.length === 0) {
-    runLabel = "Run pipeline";
-  } else if (selectedInputs.size === 0) {
-    runLabel = `Run with all ${inputs.length} file${inputs.length === 1 ? "" : "s"}`;
-  } else if (selectedInputs.size === 1) {
-    runLabel = "Run with 1 file";
-  } else {
-    runLabel = `Run with ${selectedInputs.size} files`;
-  }
-
   // ── Pane width state — three columns; the markdown pane stretches.
   const [splitWidths, setSplitWidths] = useState(DEFAULT_SPLIT);
+  // The Jobs pane starts COLLAPSED — the tree is leftmost, with a compact
+  // status line at its top-left. Clicking that line opens the Jobs pane,
+  // which pushes the tree + content panes to the right.
+  const [jobsOpen, setJobsOpen] = useState(false);
+  // One click from a tree row's progress bar or spinner to its job: its
+  // details window, over the vault tree as it is, so closing it leaves the
+  // user where they were. A job that finished in the meantime still opens
+  // (finished jobs stay listed); one no longer listed is a no-op.
+  const openJob = (runId) => {
+    if (runs.some((r) => r.run_id === runId)) setDetailsModalRunId(runId);
+  };
+
+  // Mirrors the chat panel's open state (reported up by ChatbotHelper) so
+  // the draggable content/chat splitter renders only when the panel is
+  // actually beside the content — not when it's collapsed to the pill.
+  // Starts false: the chat is minimized until the first file is
+  // fast-ingested (see chatOpenSignal below).
+  const [chatOpen, setChatOpen] = useState(false);
+  // Bumped once, when the vault gains its first fast-ingested (ready) file,
+  // to pop the chat open (first-file onboarding). VaultPane detects the
+  // first ready file and calls onFirstReadyFile → openChatOnce.
+  const [chatOpenSignal, setChatOpenSignal] = useState(0);
+  // Vault chat-readiness, reported up by VaultPane. Held in
+  // App because the chat panel — not the tree — is where the beat is
+  // surfaced. Identity-stable: VaultPane re-reports on every tree
+  // refresh, and a fresh object each time would churn the chat props.
+  const [vaultReadiness, setVaultReadiness] = useState({
+    readyCount: 0,
+    firstReadyName: "",
+  });
+  const handleVaultReadiness = useCallback((next) => {
+    setVaultReadiness((prev) =>
+      prev.readyCount === next.readyCount
+        && prev.firstReadyName === next.firstReadyName
+        ? prev
+        : next,
+    );
+  }, []);
+  const chatOpenedRef = useRef(false);
+  const openChatOnce = useCallback(() => {
+    if (chatOpenedRef.current) return;
+    chatOpenedRef.current = true;
+    setChatOpenSignal((s) => s + 1);
+  }, []);
   const dragRef = useRef(null);
   const onDragStart = (which) => (e) => {
     dragRef.current = {
@@ -2320,6 +3261,7 @@ export default function App() {
       startX: e.clientX,
       runs: splitWidths.runs,
       tree: splitWidths.tree,
+      chat: splitWidths.chat,
     };
     e.preventDefault();
   };
@@ -2332,6 +3274,12 @@ export default function App() {
         if (drag.which === "runs") {
           const next = Math.max(180, Math.min(480, drag.runs + dx));
           return { ...prev, runs: next };
+        }
+        if (drag.which === "chat") {
+          // The chat splitter sits to the LEFT of the chat panel, so
+          // dragging right narrows chat (widens content) and vice versa.
+          const next = Math.max(320, Math.min(720, drag.chat - dx));
+          return { ...prev, chat: next };
         }
         const next = Math.max(220, Math.min(560, drag.tree + dx));
         return { ...prev, tree: next };
@@ -2347,6 +3295,128 @@ export default function App() {
       window.removeEventListener("mouseup", up);
     };
   }, []);
+
+  // Persist pane widths so they survive an app restart (update_config
+  // merges the patch; loaded back in the bootstrap effect). Debounced so a
+  // drag writes once on settle, not per mousemove. Skips the mount render
+  // so it can't clobber the saved value before the bootstrap load applies
+  // it (the load's setSplitWidths then persists the same value, a no-op).
+  const splitSaveReadyRef = useRef(false);
+  useEffect(() => {
+    if (!splitSaveReadyRef.current) {
+      splitSaveReadyRef.current = true;
+      return undefined;
+    }
+    const t = setTimeout(() => {
+      invoke("update_config", { patch: { split_widths: splitWidths } }).catch(
+        () => {},
+      );
+    }, 400);
+    return () => clearTimeout(t);
+  }, [splitWidths]);
+
+  // Compact summary the collapsed Jobs status line shows: an active run's
+  // stage takes priority, then paused, then an idle job count, then empty.
+  const activeRuns = runs.filter((r) => r.status === "running");
+  const pausedRuns = runs.filter((r) => r.status === "paused");
+  const jobsStatus = activeRuns.length
+    ? {
+        cls: "running",
+        label:
+          activeRuns.length === 1
+            ? STAGE_LABELS[activeRuns[0].progress?.stage] ||
+              activeRuns[0].progress?.stage ||
+              "Running"
+            : `${activeRuns.length} running`,
+      }
+    : pausedRuns.length
+    ? { cls: "paused", label: `${pausedRuns.length} paused` }
+    : runs.length
+    ? { cls: "idle", label: `${runs.length} job${runs.length > 1 ? "s" : ""}` }
+    : { cls: "empty", label: "No jobs" };
+
+  // Per-file + consolidation activity for the vault tree spinners: the set
+  // of input basenames with a running fast/full ingestion job, and whether
+  // a consolidation job is running (shown on the Extracted data header).
+  const runningInputBasenames = new Set();
+  // Same, but keyed by FULL input path — used where a same-named file in a
+  // different folder must not be confused for the one actually ingesting.
+  const runningInputPaths = new Set();
+  // FULL input paths whose running ingest is a FAST (chat-usable) pass. A
+  // fast ingest's whole run IS the "loading, not yet usable by this run"
+  // window (the file only becomes usable once it completes), so the
+  // name-loading pulse must key on this RUN-SCOPED fact — not the vault-wide
+  // `ready` flag (`file_key` non-empty), which stays true on a re-ingest from
+  // the PRIOR ingest's data and would wrongly suppress the pulse. Keyed by
+  // full path (like `runningInputPaths`) so a fast re-ingest of /a/notes.md
+  // does not pulse a ready /b/notes.md sibling.
+  const fastIngestingPaths = new Set();
+  let consolidationRunning = false;
+  // Current stages of the jobs that FEED the vault's extracted buckets: full
+  // ingests produce facts (and, per file, entities); consolidation produces
+  // the set-wide entities/patterns/insights/actions. The least-advanced of
+  // these gates the per-bucket spinner. Plus each file's own full-ingest stage.
+  const vaultRunningStages = [];
+  const fileRunningStage = new Map(); // full input path → its full-ingest stage
+  // The job each tree row's inline progress bar shows and opens on click:
+  // per full input path, its running ingestion job (the newest when a fast
+  // and a full pass overlap — `runs` arrives newest-first, so the first one
+  // seen wins); and the running consolidation of the vault set, the set
+  // Extracted data shows (other sets consolidate as their own jobs).
+  const runningJobByPath = new Map();
+  let consolidationJob = null;
+  for (const r of runs) {
+    if (r.status !== "running") continue;
+    // The ingestion/consolidation tag is `job_type` (job_kind is
+    // "pipeline" for every run — it doesn't distinguish them).
+    if (r.job_type === "consolidation") {
+      consolidationRunning = true;
+      if (r.set === "vault") consolidationJob ||= r;
+      vaultRunningStages.push(r.progress?.stage);
+    } else if (r.job_type === "ingestion-fast" || r.job_type === "ingestion-full") {
+      for (const p of r.inputs || []) {
+        const base = String(p).split(/[/\\]/).pop();
+        runningInputBasenames.add(base);
+        runningInputPaths.add(String(p));
+        if (!runningJobByPath.has(String(p))) runningJobByPath.set(String(p), r);
+        if (r.job_type === "ingestion-fast") fastIngestingPaths.add(String(p));
+      }
+      if (r.job_type === "ingestion-full") {
+        vaultRunningStages.push(r.progress?.stage);
+        for (const p of r.inputs || [])
+          fileRunningStage.set(String(p), r.progress?.stage);
+      }
+    }
+  }
+  const vaultSpinning = spinningBucketRelPaths(vaultRunningStages, EXTRACTED_BUCKETS);
+
+  // "Has the user got pipeline work to look at?" — the question the
+  // empty-vault state actually asks. Rows with no `job_kind` are legacy
+  // pipeline runs, which predate the tag and must still count.
+  const pipelineRunsCount = runs.filter(
+    (r) => (r.job_kind ?? "pipeline") === "pipeline",
+  ).length;
+
+  // The chat panel's first-file beats. `tier` is what the
+  // vault can honestly answer RIGHT NOW; `deepPassRunning` says whether
+  // the next tier is on its way (a full ingest or a consolidation in
+  // flight), which is what makes "not yet" read as progress rather than
+  // as a limitation.
+  //
+  // "full" keys on the PROMOTED consolidation (`vault_export_source`
+  // resolves `set:vault` only once `set-vault/stages` exists, which the
+  // consolidation writes after the set-wide records are in the chat's
+  // vector store). Not on the vault tree: that tree also shows the
+  // in-flight `stages-new` overlay, which a cancel discards and which
+  // chat can't search yet.
+  const chatReadiness = {
+    tier: vaultReadiness.readyCount === 0
+      ? "empty"
+      : vaultExportSource === "set:vault" ? "full" : "fast",
+    fileName: vaultReadiness.firstReadyName,
+    fileCount: vaultReadiness.readyCount,
+    deepPassRunning: vaultRunningStages.length > 0,
+  };
 
   return (
     <main className="app">
@@ -2401,7 +3471,8 @@ export default function App() {
               also whenever there's a non-clean attestation state so the
               failure context never vanishes after switching to Local
               (#899). It's a de-emphasized status light, not a gate. */}
-          {(mode === "tee" || (attestation && !attestation.ok)) && (
+          {attestationEnabled &&
+            (mode === "tee" || (attestation && !attestation.ok)) && (
             <AttestationIndicator
               attestation={attestation}
               checking={attestationChecking}
@@ -2421,6 +3492,7 @@ export default function App() {
       </header>
 
       <div className="body body-3pane">
+        {jobsOpen && (<>
         <aside
           className="pane runs-pane"
           style={{ width: splitWidths.runs }}
@@ -2448,7 +3520,30 @@ export default function App() {
           }}
         >
           <div className="pane-header">
-            <span className="pane-title">Pipeline runs</span>
+            {/* The whole "◀ Jobs" lead is the collapse target, not just
+                the caret — clicking anywhere on it collapses the pane. */}
+            <button
+              type="button"
+              className="jobs-collapse-lead"
+              onClick={() => {
+                // Collapsing the Jobs pane leaves the jobs context, so
+                // deselect any selected run — the tree/content fall back
+                // to the vault (staging) view rather than keeping a run
+                // selected behind a hidden pane. The tree also reclaims
+                // the width it yields to the open Jobs pane (280 vs 240).
+                clearRunSelection();
+                setJobsOpen(false);
+                setSplitWidths((w) => ({ ...w, tree: 280 }));
+              }}
+              title="Collapse jobs"
+              aria-label="Collapse jobs"
+            >
+              <span className="jobs-collapse-caret" aria-hidden="true">◀</span>
+              <span className="pane-title">Jobs</span>
+              <span className="jobs-collapse-hint" aria-hidden="true">
+                collapse
+              </span>
+            </button>
             {selectedRunIds.size > 0 && (
               <span className="pane-selection-count">
                 {selectedRunIds.size} selected
@@ -2456,7 +3551,7 @@ export default function App() {
             )}
           </div>
           {runs.length === 0 ? (
-            <p className="empty">No runs yet. Pick files in the middle pane and run the pipeline.</p>
+            <p className="empty">No jobs yet. Pick files in the middle pane and run the pipeline.</p>
           ) : (
             <ul className="runs-list" ref={runsListRef}>
               {runs.map((run, idx) => (
@@ -2468,7 +3563,6 @@ export default function App() {
                   current={currentRunId === run.run_id}
                   isPausing={pausingRunId === run.run_id}
                   isResuming={resumingRunId === run.run_id}
-                  nowMs={elapsedNow}
                   reducedMotion={prefersReducedMotion}
                   onSelect={(e) => handleSelectRun(run, idx, e)}
                   onPause={() => doPause(run.run_id)}
@@ -2479,12 +3573,9 @@ export default function App() {
               ))}
             </ul>
           )}
-          {/* Run-selection actions only render when something is
-              actually selected. The primary Run-again button moved to
-              the FILES pane footer (so the Run button always lives in
-              the same physical slot regardless of whether the user is
-              staging files or viewing a run); only the bulk actions
-              live here. */}
+          {/* Run-selection bulk actions (Clear / Delete) only render when
+              one or more runs are selected. Vault export is not run-scoped —
+              it lives on the File ▸ Export Vault menu item. */}
           {selectedRunIds.size > 0 && (
             <div className="pane-footer run-selection-actions">
               <div className="actions-row">
@@ -2498,33 +3589,12 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  className="nav-btn"
-                  onClick={openPrivacyExport}
-                  disabled={!canExportSelection}
-                  title={
-                    canExportSelection
-                      ? "Pick a destination dir, copy each selected run's vault output there"
-                      : "Select at least one finished run to export"
-                  }
-                >
-                  {canExportSelection
-                    ? `Export (${exportableSelectedCount})`
-                    : "Export"}
-                </button>
-                <button
-                  type="button"
                   className="btn-danger"
                   onClick={askDeleteSelectedRuns}
                 >
                   Delete ({selectedRunIds.size})
                 </button>
               </div>
-              {selectedRun && sameModeActive && (
-                <p className="hint">
-                  A {MODE_META[mode].label} run is already active — pause
-                  or cancel it, or switch modes to run in parallel.
-                </p>
-              )}
             </div>
           )}
         </aside>
@@ -2534,8 +3604,26 @@ export default function App() {
           onMouseDown={onDragStart("runs")}
           aria-hidden="true"
         />
+        </>)}
 
         <section className="pane tree-pane" style={{ width: splitWidths.tree }}>
+          {!jobsOpen && (
+            <button
+              type="button"
+              className={`jobs-status-line jobs-status-${jobsStatus.cls}`}
+              onClick={() => {
+                // Opening the Jobs pane; the tree yields some width to it.
+                setJobsOpen(true);
+                setSplitWidths((w) => ({ ...w, tree: 240 }));
+              }}
+              title="Show jobs"
+              data-testid="jobs-status-line"
+            >
+              <span className="jobs-status-dot" aria-hidden="true" />
+              <span className="jobs-status-text">{jobsStatus.label}</span>
+              <span className="jobs-status-chevron" aria-hidden="true">▸</span>
+            </button>
+          )}
           {selectedRun ? (
             <RunTreePane
               run={selectedRun}
@@ -2549,31 +3637,44 @@ export default function App() {
               alias={runAliases[selectedRun.run_id] || ""}
               onRename={(label) => renameRun(selectedRun.run_id, label)}
               mode={mode}
-              canRun={canStartNewRun}
-              runLabel={runLabel}
-              onRun={() => doRun(selectedRun.inputs, selectedRun.run_id)}
-              sameModeActive={sameModeActive}
               onOpenDetails={() => setDetailsModalRunId(selectedRun.run_id)}
               refreshTick={refreshTick}
             />
           ) : (
-            <StagingPane
+            <VaultPane
               inputs={inputs}
+              selectedFile={selectedFile}
+              setSelectedFile={(file) =>
+                file ? navigateToFile(file) : setSelectedFile(null)
+              }
               inputSizes={inputSizes}
-              newlyAddedInputsRef={newlyAddedInputsRef}
-              inputsHighlightTick={inputsHighlightTick}
               selectedInputs={selectedInputs}
               handleRowClick={handleStagingRowClick}
-              deselectAllInputs={deselectAllInputs}
               askDeleteSelected={askRemoveSelectedInputs}
-              pickFiles={pickFiles}
-              pickFolder={pickFolder}
-              mode={mode}
-              canRun={canStartNewRun}
-              runLabel={runLabel}
-              onRun={() => doRun()}
-              sameModeActive={sameModeActive}
-              startError={startError}
+              onRemoveInputs={askRemoveInputs}
+              onReloadInputs={reloadInputs}
+              onSelectAllInputs={selectAllInputs}
+              deselectAllInputs={deselectAllInputs}
+              newlyAddedInputsRef={newlyAddedInputsRef}
+              sessionAddedInputsRef={sessionAddedInputsRef}
+              inputsHighlightTick={inputsHighlightTick}
+              pickInputs={pickInputs}
+              refreshTick={refreshTick}
+              runningInputBasenames={runningInputBasenames}
+              fastIngestingPaths={fastIngestingPaths}
+              runningInputPaths={runningInputPaths}
+              consolidationRunning={consolidationRunning}
+              vaultSpinning={vaultSpinning}
+              fileRunningStage={fileRunningStage}
+              runningJobByPath={runningJobByPath}
+              consolidationJob={consolidationJob}
+              onOpenJob={openJob}
+              reducedMotion={prefersReducedMotion}
+              onFirstReadyFile={openChatOnce}
+              onVaultReadiness={handleVaultReadiness}
+              missingInputs={missingInputs}
+              onReloadFrom={reloadFromFile}
+              replacedBy={replacedBy}
             />
           )}
         </section>
@@ -2591,7 +3692,13 @@ export default function App() {
             content={fileContent}
             error={fileError}
             inputsCount={inputs.length}
-            runsCount={runs.length}
+            // PIPELINE runs only. `runs` is the all-kinds jobs list (chat
+            // turns, attestations, cache-warmups), and the app mints a
+            // conversation at startup — so a `runs.length` gate made the
+            // empty-vault state unreachable on a genuinely fresh install.
+            runsCount={pipelineRunsCount}
+            onAddFile={pickInputs}
+            mode={mode}
             onNavigate={handleMarkdownNavigate}
             onOpenUrl={handleOpenUrl}
             canBack={fileHistoryIdx > 0}
@@ -2603,6 +3710,72 @@ export default function App() {
             refreshTick={refreshTick}
           />
         </section>
+
+        {/* Draggable content/chat edge — only while the chat panel is
+            open (a collapsed pill has no edge to drag). */}
+        {chatOpen && (
+          <div
+            className="splitter"
+            onMouseDown={onDragStart("chat")}
+            aria-hidden="true"
+          />
+        )}
+
+        {/* Chat is a PERMANENT right-hand panel (tree | content | chat),
+            in-flow beside the content pane rather than a bottom-right
+            overlay. Collapsing it (header close) reverts to the docked
+            pill, which reclaims the width for the content pane. Because
+            the panel now sits beside content instead of over it, a
+            citation click's navigation is visible in the content pane. */}
+        <ChatbotHelper
+          resolveRunName={resolveRunName}
+          panelWidth={splitWidths.chat}
+          onOpenChange={setChatOpen}
+          openSignal={chatOpenSignal}
+          readiness={chatReadiness}
+          suggestions={currentQuestions.items}
+          suggestionsSource={currentQuestions.source}
+          // Attestation does not gate chat send — it's a non-blocking
+          // visibility signal on the top-bar indicator, so no mode /
+          // attestation props are threaded down here.
+          // Reuse the app's ONE confirm dialog (run cancel/delete, input
+          // removal). The chat panel is a child of App, so the single
+          // source is threaded down — no second modal, no duplicated
+          // modal state. The wrapper auto-dismisses on confirm so callers
+          // only supply title/message/confirmLabel/onConfirm.
+          requestConfirm={(opts) =>
+            setConfirmDialog({
+              ...opts,
+              onConfirm: async () => {
+                await opts.onConfirm?.();
+                setConfirmDialog(null);
+              },
+            })
+          }
+          resolveResource={(resource, runId) =>
+            resolveCitation(runId, resource.kind, resource.record_id, invokeRead)
+          }
+          onOpenResource={(resolved, runId) => {
+            if (resolved?.relPath) {
+              // handleMarkdownNavigate retargets a document target from a
+              // vault source to its per-file source (so a vault-chat
+              // chunk/document citation opens the doc WITH highlights +
+              // input-row selection), and keeps a run-bound chat's runId
+              // (switching to that run, #536) — so just pass runId here.
+              handleMarkdownNavigate({
+                runId,
+                relPath: resolved.relPath,
+                anchor: resolved.anchor || "",
+                chunkOffset: resolved.chunkOffset,
+                // The raw chunk length rides the backend resource (not
+                // the record_id, which has only the start offset), so
+                // it's read straight off the merged resource here.
+                chunkLen: resolved.chunk_len,
+                citation: true,
+              });
+            }
+          }}
+        />
       </div>
 
       {wizardOpen && (
@@ -2612,7 +3785,7 @@ export default function App() {
           onComplete={(resultingMode) => {
             setWizardOpen(false);
             refreshEnv();
-            refreshAttestation();
+            if (attestationEnabled) refreshAttestation();
             if (resultingMode && MODE_META[resultingMode]) {
               setMode(resultingMode);
             }
@@ -2628,12 +3801,16 @@ export default function App() {
           onChanged={() => {
             refreshEnv();
           }}
+          onReloadAll={() => reloadInputs(inputs)}
           onResetPaneSizes={() => {
-            // Reset both the in-app pane widths AND the OS-level
-            // window size to the ship default (1440×900). The window
-            // resize lives Rust-side so we don't have to broaden
-            // capabilities/default.json with `core:window:allow-set-size`
-            // — invoking commands is already permitted.
+            // Reset EVERYTHING to the ship default: collapse the Jobs pane
+            // (+ deselect its run), reset all pane widths (runs/tree/chat),
+            // and reset the OS window to 1280×900. With jobs collapsed and
+            // those default widths, the content and chat panes come up
+            // equal. The window resize lives Rust-side so we don't have to
+            // broaden capabilities with `core:window:allow-set-size`.
+            clearRunSelection();
+            setJobsOpen(false);
             setSplitWidths(DEFAULT_SPLIT);
             invoke("reset_window_size").catch((e) =>
               console.error("reset_window_size:", e)
@@ -2641,7 +3818,7 @@ export default function App() {
           }}
         />
       )}
-      {attModalOpen && (
+      {attestationEnabled && attModalOpen && (
         <AttestationModal
           attestation={attestation}
           checking={attestationChecking}
@@ -2656,19 +3833,25 @@ export default function App() {
           title={confirmDialog.title}
           message={confirmDialog.message}
           confirmLabel={confirmDialog.confirmLabel}
+          cancelLabel={confirmDialog.cancelLabel}
+          focusCancel={confirmDialog.focusCancel}
           onConfirm={confirmDialog.onConfirm}
-          onCancel={() => setConfirmDialog(null)}
+          onCancel={() => {
+            setConfirmDialog(null);
+            confirmDialog.onCancel?.();
+          }}
         />
       )}
       {detailsModalRunId && (
         <RunDetailsModal
           runId={detailsModalRunId}
           run={runs.find((r) => r.run_id === detailsModalRunId)}
-          nowMs={elapsedNow}
+          alias={runAliases[detailsModalRunId] || ""}
           onClose={() => setDetailsModalRunId(null)}
         />
       )}
-      {rejectedFiles && rejectedFiles.items.length > 0 && (
+      {/* Not over an open question or confirm: both take Escape. */}
+      {rejectedFiles && rejectedFiles.items.length > 0 && !confirmDialog && (
         <IgnoredFilesModal
           data={rejectedFiles}
           onClose={() => setRejectedFiles(null)}
@@ -2677,7 +3860,6 @@ export default function App() {
       {privacyModal && (
         <PrivacyLevelModal
           counts={privacyModal.counts}
-          runCount={privacyModal.ids.length}
           privacyLevel={privacyLevel}
           setPrivacyLevel={setPrivacyLevel}
           exportDir={exportDir}
@@ -2689,7 +3871,7 @@ export default function App() {
               console.error("pick_export_dir:", e);
             }
           }}
-          onExport={runPrivacyExport}
+          onExport={runVaultExport}
           onCancel={() => setPrivacyModal(null)}
         />
       )}
@@ -2711,187 +3893,7 @@ export default function App() {
           </div>
         </div>
       )}
-      {/* Floating chat helper — fixed bottom-right, overlays every view
-          (Runs / Wizard / Settings / Attestation modal). Non-modal:
-          the rest of the UI stays interactive behind it. Ships in
-          release builds: the #451 dev-only gate (hide until the
-          conversational persona + transcript landed) was removed by
-          director decision once #488 delivered that keystone. */}
-      <ChatbotHelper
-        resolveRunName={resolveRunName}
-        // Attestation does not gate chat send — it's a non-blocking
-        // visibility signal on the top-bar indicator, so no mode /
-        // attestation props are threaded down here.
-        // Reuse the app's ONE confirm dialog (run cancel/delete, input
-        // removal). The chat panel is a child of App, so the single
-        // source is threaded down — no second modal, no duplicated
-        // modal state. The wrapper auto-dismisses on confirm so callers
-        // only supply title/message/confirmLabel/onConfirm.
-        requestConfirm={(opts) =>
-          setConfirmDialog({
-            ...opts,
-            onConfirm: async () => {
-              await opts.onConfirm?.();
-              setConfirmDialog(null);
-            },
-          })
-        }
-        resolveResource={(resource, runId) =>
-          resolveCitation(runId, resource.kind, resource.record_id, invoke)
-        }
-        onOpenResource={(resolved, runId) => {
-          if (resolved?.relPath) {
-            handleMarkdownNavigate({
-              runId,
-              relPath: resolved.relPath,
-              anchor: resolved.anchor || "",
-              chunkOffset: resolved.chunkOffset,
-              // The raw chunk length rides the backend resource (not
-              // the record_id, which has only the start offset), so
-              // it's read straight off the merged resource here.
-              chunkLen: resolved.chunk_len,
-            });
-          }
-        }}
-      />
     </main>
-  );
-}
-
-function StagingPane({
-  inputs,
-  inputSizes,
-  newlyAddedInputsRef,
-  inputsHighlightTick,
-  selectedInputs,
-  handleRowClick,
-  deselectAllInputs,
-  askDeleteSelected,
-  pickFiles,
-  pickFolder,
-  mode,
-  canRun,
-  runLabel,
-  onRun,
-  sameModeActive,
-  startError,
-}) {
-  const hasSelection = selectedInputs.size > 0;
-
-  // After files are added, scroll the list so the new rows are in
-  // view (they're appended at the bottom — see stageCandidates) and
-  // flag them with the shared transient-highlight, the same affordance
-  // a scroll-to-anchor jump uses. Layout effect so the scroll lands
-  // before paint (no flash of the pre-scroll list). The
-  // remove → reflow → re-add restarts the CSS animation if the same
-  // row is re-flagged before its previous fade finished.
-  const inputsListRef = useRef(null);
-  useLayoutEffect(() => {
-    const list = inputsListRef.current;
-    const added = newlyAddedInputsRef?.current;
-    if (!list || !added?.length) return;
-    list.scrollTop = list.scrollHeight;
-    const addedSet = new Set(added);
-    for (const row of list.querySelectorAll("[data-input-path]")) {
-      if (!addedSet.has(row.dataset.inputPath)) continue;
-      row.classList.remove("transient-highlight");
-      void row.offsetWidth; // force reflow so re-add restarts the fade
-      row.classList.add("transient-highlight");
-    }
-  }, [inputsHighlightTick, newlyAddedInputsRef]);
-
-  return (
-    <>
-      <div className="pane-header staging-header">
-        <span className="pane-title">
-          Input files{inputs.length > 0 ? ` (${inputs.length})` : ""}
-        </span>
-      </div>
-      <div className="staging-actions">
-        <button type="button" onClick={pickFiles} title="Add file(s)">
-          📄 Add file
-        </button>
-        <button type="button" onClick={pickFolder} title="Add folder (recursive)">
-          📁 Add folder
-        </button>
-      </div>
-      {inputs.length === 0 ? (
-        <div className="empty drop-hint">
-          <p>No files yet.</p>
-          <p>Use <strong>Add file</strong> or <strong>Add folder</strong> above to get started.</p>
-        </div>
-      ) : (
-        <>
-          {inputs.length >= 5 && (
-            <p className="hint inputs-shift-hint">
-              Tip: shift-click to select a range.
-            </p>
-          )}
-          <ul className="inputs-list tree-staging" ref={inputsListRef}>
-            {inputs.map((p, i) => {
-              const size = inputSizes?.[p];
-              return (
-                <li
-                  key={p}
-                  data-input-path={p}
-                  className={`input-row ${selectedInputs.has(p) ? "selected" : ""}`}
-                  onClick={(e) => handleRowClick(i, p, e.shiftKey)}
-                >
-                  <input
-                    type="checkbox"
-                    checked={selectedInputs.has(p)}
-                    onChange={() => {}}
-                    tabIndex={-1}
-                  />
-                  <span className="input-path" title={p}>
-                    {displayBasename(p)}
-                  </span>
-                  {typeof size === "number" && (
-                    <span className="input-size">{formatSizeShort(size)}</span>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </>
-      )}
-      <div className="pane-footer staging-footer">
-        <button
-          type="button"
-          className={`run-btn ${MODE_META[mode].btnClass}`}
-          disabled={!canRun}
-          onClick={onRun}
-        >
-          {runLabel}
-        </button>
-        {hasSelection && (
-          <div className="staging-selection-actions">
-            <button
-              type="button"
-              className="nav-btn"
-              onClick={deselectAllInputs}
-            >
-              Clear
-            </button>
-            <button
-              type="button"
-              className="btn-danger"
-              onClick={askDeleteSelected}
-              title={`Remove ${selectedInputs.size} from list (files stay on disk)`}
-            >
-              Delete ({selectedInputs.size})
-            </button>
-          </div>
-        )}
-        {sameModeActive && (
-          <p className="hint">
-            A {MODE_META[mode].label} run is already active — pause or cancel
-            it, or switch to another mode to run in parallel.
-          </p>
-        )}
-        {startError && <p className="error-text">{startError}</p>}
-      </div>
-    </>
   );
 }
 
@@ -2971,13 +3973,75 @@ function RunHeaderName({ run, alias, onRename }) {
 // reads top-to-bottom in the order calls actually fire.
 const RUN_DETAILS_STAGE_ORDER = [
   "vision",           // image transcription, runs during ingest (#121)
+  "timeprop",         // Stage 2: date-context propagation across splits
   "extract",
   "entities",
   "entities_dedupe",
   "patterns",
   "insights",
   "actions",
+  "embeddings",       // mode-pinned embed model; snapshot row was fixed to
+                      // stop echoing the chat primary (a model it never ran)
 ];
+
+// The consolidated "Extracted data" buckets, in pipeline order, each tied to
+// the stage that produces it (`order` is that global position: facts come from
+// per-file extraction, the rest from set consolidation). Used to scaffold the
+// tree with all buckets on a first run and to drive the per-bucket "still
+// processing" spinner. A file's OWN tree shows only the first two — a file
+// produces facts + entities; patterns/insights/actions are consolidation-only.
+// `relPath` matches the tree node.
+const EXTRACTED_BUCKETS = [
+  { key: "facts", label: "Facts", relPath: "1-facts", order: 0 },
+  { key: "entities", label: "Entities", relPath: "2-entities", order: 1 },
+  { key: "patterns", label: "Patterns", relPath: "3-patterns", order: 2 },
+  { key: "insights", label: "Insights", relPath: "4-insights.md", order: 3 },
+  { key: "actions", label: "Actions", relPath: "5-actions.md", order: 4 },
+];
+const FILE_BUCKETS = EXTRACTED_BUCKETS.slice(0, 2); // facts, entities
+
+// A running job's current stage → the bucket ORDER it's producing. A bucket
+// spins while its order is >= the least-advanced running job's position
+// (still-processing + not-yet-reached); earlier buckets are done. `timeprop`
+// runs before extraction, so it maps to facts (nothing produced yet → all
+// spin); `embeddings` is the finalizing tail after every bucket, so it maps
+// past them (all done → none spin).
+const STAGE_BUCKET_ORDER = {
+  timeprop: 0, extract: 0,
+  entities: 1, entity_grouping: 1, entities_dedupe: 1,
+  patterns: 2, insights: 3, actions: 4,
+  embeddings: 5,
+};
+
+// The set of bucket rel_paths that should show a spinner, given the running
+// ingestion/consolidation jobs relevant to a surface. `stages` is the list of
+// those jobs' current progress stages; the least-advanced position gates it.
+function spinningBucketRelPaths(stages, buckets) {
+  const orders = stages
+    .map((s) => STAGE_BUCKET_ORDER[s])
+    .filter((o) => o !== undefined);
+  if (!orders.length) return EMPTY_SET; // nothing running → no spinners
+  const active = Math.min(...orders);
+  return new Set(buckets.filter((b) => b.order >= active).map((b) => b.relPath));
+}
+
+// Stage rows relevant per job type — mirrors each job's phase set
+// (kernel Job.phase_names()): fast ingest is vision+embeddings, full
+// ingest reuses the fast job's transcription so it never re-runs
+// vision, and consolidation never ingests or extracts. Snapshots stamp
+// all stages (legacy runners included), so the filter lives here;
+// unknown or legacy job types keep the full table.
+const JOB_TYPE_STAGES = {
+  "ingestion-fast": ["vision", "embeddings"],
+  "ingestion-full": [
+    "timeprop", "extract", "entities", "entities_dedupe",
+    "patterns", "insights", "actions", "embeddings",
+  ],
+  "consolidation": [
+    "entities", "entities_dedupe", "patterns",
+    "insights", "actions", "embeddings",
+  ],
+};
 
 // List the stages that had reasoning enabled for a run. Source: the
 // snapshotted `run_config.stage_reasoning` map written at run start.
@@ -2993,6 +4057,45 @@ function reasoningStages(run) {
 function shortSha(sha) {
   if (!sha) return "";
   return String(sha).toLowerCase().slice(0, 8);
+}
+
+// A job task/phase name ("local_model_warmup") → a human label
+// ("Local model warmup") for the stage list.
+function humanizeStage(name) {
+  const s = String(name || "").replace(/_/g, " ").trim();
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : String(name || "");
+}
+
+// Stage list for the NON-LLM jobs (#1064): prewarm (model-warmup +
+// cache-prefill) and attestation. These tasks make no LLM call, so there's
+// no per-call token/prompt detail — instead each carries a static `detail`
+// describing what the stage does. Renders from the job record's `tasks`
+// (name / status / detail) the sidecar/attestation view stamped.
+export function JobStagesSection({ run }) {
+  const tasks = run?.tasks;
+  if (!Array.isArray(tasks) || tasks.length === 0) return null;
+  return (
+    <section className="run-details-section job-stages-section">
+      <h3 className="job-stages-title">Stages</h3>
+      <ul className="job-stages-list">
+        {tasks.map((t) => (
+          <li key={t.name} className="job-stage-row">
+            <div className="job-stage-head">
+              <span className="job-stage-name">{humanizeStage(t.name)}</span>
+              <span
+                className={`status-badge status-${t.status || "pending"} mode-${
+                  run.mode || "unknown"
+                }`}
+              >
+                {t.status || "pending"}
+              </span>
+            </div>
+            {t.detail && <p className="job-stage-detail">{t.detail}</p>}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
 }
 
 // Run summary section — surfaces the snapshotted run_config (per-stage
@@ -3041,6 +4144,8 @@ function RunSummarySection({ run }) {
           </thead>
           <tbody>
             {RUN_DETAILS_STAGE_ORDER.map((s) => {
+              const relevant = JOB_TYPE_STAGES[run?.job_type];
+              if (relevant && !relevant.includes(s)) return null;
               const m = stageModels[s];
               if (!m) return null;
               const r = stageReasoning[s] === true;
@@ -3111,6 +4216,1058 @@ function RunSummarySection({ run }) {
   );
 }
 
+// The default (no-run-selected) view: the vault set browsed as a stage
+// tree — consolidated Facts/Entities/Patterns/Insights/Actions from
+// `set:vault` up top, and an Inputs section listing live membership.
+// Each input expands to that file's OWN records (`file:<key>` source);
+// clicking one opens its document with fact highlights, exactly like an
+// input under a run. Add file/folder live on the Inputs header.
+const VAULT_SOURCE = "set:vault";
+const fileSource = (key) => `file:${key}`;
+// A file's row (and its year/month rows) stays selected while its document
+// is open from the file's in-progress overlay (`new:file:<key>`) too.
+const isFileSourceOf = (runId, source) =>
+  !!runId && !!source && runId.replace(/^new:/, "") === source;
+const EMPTY_SET = new Set();
+const EMPTY_MAP = new Map();
+
+// Render a bucket tree: every REAL node in canonical bucket order (base +
+// its "(new)" overlay twin, so live progress and deltas both show), and a
+// muted "Label (0)" placeholder for each canonical bucket with no node yet —
+// so a fresh vault/file reads as the full scaffold (Facts (0) / Entities (0) /
+// …) rather than blank. `spinning` marks buckets still being produced.
+// Non-canonical nodes (e.g. chat rows) render after the buckets.
+function BucketTree({
+  nodes,
+  buckets,
+  spinning = EMPTY_SET,
+  depth = 1,
+  runId,
+  openDirs,
+  setOpenDirs,
+  selectedFile,
+  setSelectedFile,
+  headingsByPath,
+}) {
+  const canon = new Set(buckets.map((b) => b.relPath));
+  const byRel = {};
+  for (const n of nodes) (byRel[n.rel_path] ||= []).push(n); // base + twin
+  const treeProps = {
+    runId, openDirs, setOpenDirs, selectedFile, setSelectedFile,
+    headingsByPath, spinning, depth,
+  };
+  const out = [];
+  for (const b of buckets) {
+    const bnodes = byRel[b.relPath];
+    if (bnodes) {
+      for (const node of bnodes) {
+        out.push(
+          <TreeNode
+            key={node.state_key || node.rel_path}
+            node={node} {...treeProps}
+          />
+        );
+      }
+    } else {
+      out.push(
+        <li key={b.relPath} className="tree-node">
+          <div
+            className="tree-row vault-empty-records"
+            style={{ paddingLeft: 8 + depth * 14 }}
+          >
+            <span className="tree-bullet">·</span>
+            <span className="tree-name">
+              {b.label} <span className="vault-bucket-count">(0)</span>
+            </span>
+            {spinning.has(b.relPath) && (
+              <span className="tree-spinner" title="Still processing" />
+            )}
+          </div>
+        </li>
+      );
+    }
+  }
+  for (const n of nodes) {
+    if (canon.has(n.rel_path)) continue;
+    out.push(
+      <TreeNode
+        key={n.state_key || n.rel_path}
+        node={n} {...treeProps}
+      />
+    );
+  }
+  return <>{out}</>;
+}
+
+// A tree row's "still running" spinner. When the row knows its running job,
+// a click on the spinner opens that job (App's openJob).
+function TreeSpinner({ title, job, onOpenJob }) {
+  if (!job) return <span className="tree-spinner" title={title} />;
+  return (
+    <button
+      type="button"
+      className="tree-spinner tree-spinner-link"
+      title={`${title} — open this job`}
+      aria-label={`${title} — open this job`}
+      data-testid="tree-job-spinner"
+      data-run-id={job.run_id}
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpenJob(job.run_id);
+      }}
+    />
+  );
+}
+
+// The jobs list's own progress bar, in its compact two-row form, under a
+// tree row whose job is running. A click opens that job.
+function TreeJobProgress({ run, indent, reducedMotion, onOpenJob }) {
+  return (
+    <button
+      type="button"
+      className="tree-job-progress"
+      style={{ paddingLeft: indent }}
+      title="Open this job"
+      data-testid="tree-job-progress"
+      data-run-id={run.run_id}
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpenJob(run.run_id);
+      }}
+    >
+      <RunProgress run={run} reducedMotion={reducedMotion} compact />
+    </button>
+  );
+}
+
+function VaultPane({
+  inputs,
+  selectedFile,
+  setSelectedFile,
+  pickInputs,
+  inputSizes,
+  askDeleteSelected,
+  deselectAllInputs,
+  selectedInputs,
+  handleRowClick,
+  newlyAddedInputsRef,
+  sessionAddedInputsRef,
+  inputsHighlightTick,
+  refreshTick,
+  runningInputBasenames = EMPTY_SET,
+  fastIngestingPaths = EMPTY_SET,
+  runningInputPaths = EMPTY_SET,
+  consolidationRunning = false,
+  vaultSpinning = EMPTY_SET,
+  fileRunningStage = EMPTY_MAP,
+  runningJobByPath = EMPTY_MAP,
+  consolidationJob = null,
+  onOpenJob = () => {},
+  reducedMotion = false,
+  onFirstReadyFile = () => {},
+  // Reports the vault's chat-readiness tier up to App, which forwards it
+  // to the chat panel. VaultPane is the one component that
+  // already holds BOTH halves — per-file `ready` (fast ingest published)
+  // and the consolidated set tree — so deriving it here costs no extra
+  // fetch and can't drift from what the tree is showing.
+  onVaultReadiness = () => {},
+  missingInputs = EMPTY_SET,
+  onReloadFrom = () => {},
+  onReloadInputs = () => {},
+  onRemoveInputs = () => {},
+  onSelectAllInputs = () => {},
+  replacedBy = EMPTY_MAP,
+}) {
+  const [consolidated, setConsolidated] = useState([]);
+  // An input row's right-click menu: { targets, ready, x, y, returnTo }
+  // while open. Like Finder: a checked row's menu acts on every checked
+  // file, an unchecked row's on that row only.
+  // Shift+F10 or the context-menu key opens it from the keyboard (and
+  // VoiceOver's own menu command sends a right-click); Escape closes it and
+  // puts focus back where it was.
+  const [rowMenu, setRowMenu] = useState(null);
+  const rowMenuRef = useRef(null);
+  // Reload, from the menu or 🔄: one missing file has nothing to re-read,
+  // so it asks where the file is now; otherwise missing files are skipped.
+  const reloadPaths = (paths) =>
+    paths.length === 1 && missingInputs.has(paths[0])
+      ? onReloadFrom(paths[0])
+      : onReloadInputs(paths);
+  const openRowMenu = (path, x, y) => {
+    const onSelection = !!selectedInputs?.has(path);
+    setRowMenu({
+      targets: onSelection ? [...selectedInputs] : [path],
+      onSelection,
+      x,
+      y,
+      returnTo: document.activeElement,
+    });
+  };
+  // Run a menu command on the menu's files, then close it. Reload clears
+  // a selection it acted on, as 🔄 does; Remove leaves that to its
+  // confirmation, as 🗑 does.
+  const fromMenu = (act, clear = true) => {
+    const m = rowMenu;
+    setRowMenu(null);
+    act(m.targets);
+    if (clear && m.onSelection) deselectAllInputs();
+  };
+  // Fit the menu inside the window (a bottom row would cut it off), then
+  // focus its item.
+  useLayoutEffect(() => {
+    const m = rowMenuRef.current;
+    if (!rowMenu || !m) return;
+    const r = m.getBoundingClientRect();
+    const fit = (at, size, room) =>
+      Math.max(4, Math.min(at, room - size - 4));
+    m.style.left = `${fit(rowMenu.x, r.width, window.innerWidth)}px`;
+    m.style.top = `${fit(rowMenu.y, r.height, window.innerHeight)}px`;
+    m.querySelector('[role="menuitem"]:not([disabled])')?.focus();
+  }, [rowMenu]);
+  useEffect(() => {
+    if (!rowMenu) return undefined;
+    const close = () => setRowMenu(null);
+    const onDown = (e) => {
+      if (!rowMenuRef.current?.contains(e.target)) close();
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        close();
+        rowMenu.returnTo?.focus?.();
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("blur", close);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("blur", close);
+    };
+  }, [rowMenu]);
+  // Per-source readiness/split enrichment, keyed by source_path. The
+  // ROWS come from the reactive `inputs` registry (so a freshly added
+  // file shows immediately, before ingest); this map just says which
+  // are browsable yet and which split into sections.
+  const [enrich, setEnrich] = useState({});
+  const [headings, setHeadings] = useState({}); // source → { relPath → entries }
+  const [inputsOpen, setInputsOpen] = useState(true);
+  const [extractedOpen, setExtractedOpen] = useState(true);
+  const [openInputs, setOpenInputs] = useState(() => new Set());
+  const [subtrees, setSubtrees] = useState({}); // file_key → { records, docs }
+  // Expand state is per-source: a set: node and a file: node both use
+  // rel_path "1-facts", so one shared Set would cross-open them.
+  const [openBySource, setOpenBySource] = useState({});
+
+  const openPropsFor = useCallback(
+    (source) => ({
+      openDirs: openBySource[source] || EMPTY_SET,
+      setOpenDirs: (updater) =>
+        setOpenBySource((prev) => {
+          const cur = prev[source] || EMPTY_SET;
+          const next = typeof updater === "function" ? updater(cur) : updater;
+          return { ...prev, [source]: next };
+        }),
+    }),
+    [openBySource]
+  );
+
+  // Build the insights/actions entry list (one child per item) for a
+  // source, mirroring RunTreePane's heading fetch.
+  const headingsFrom = (insights, actions) => {
+    const out = {};
+    if (insights) {
+      const cross = insights.cross_domain || [];
+      const crit = insights.critical || [];
+      let n = 0;
+      const entries = [
+        ...cross.map((ins, idx) => ({
+          anchor: `cross-domain-${idx + 1}`,
+          num: ++n,
+          label: ins?.name || "(unnamed insight)",
+        })),
+        ...crit.map((ins, idx) => ({
+          anchor: `critical-${idx + 1}`,
+          num: ++n,
+          label: ins?.name || "(unnamed insight)",
+        })),
+      ];
+      if (entries.length) out[INSIGHTS_FILE] = entries;
+    }
+    if (actions) {
+      const list = actions.actions || [];
+      const entries = list.map((a, idx) => ({
+        anchor: `action-${idx + 1}`,
+        num: idx + 1,
+        label: a?.recommendation || "(unnamed action)",
+      }));
+      if (entries.length) out[ACTIONS_FILE] = entries;
+    }
+    return out;
+  };
+
+  // Load the consolidated set tree + live inputs on mount and whenever
+  // the pipeline advances (refreshTick).
+  const issueVaultRead = useLiveResult(VAULT_SOURCE);
+  useEffect(() => {
+    const live = issueVaultRead();
+    Promise.allSettled([
+      invokeRead("list_source_tree", { source: VAULT_SOURCE }),
+      invokeRead("list_vault_inputs", {}),
+      invokeRead("read_source_insights", { source: VAULT_SOURCE }),
+      invokeRead("read_source_actions", { source: VAULT_SOURCE }),
+    ]).then(([treeRes, inputsRes, insRes, actRes]) => {
+      if (!live()) return;
+      const tree = treeRes.status === "fulfilled" && Array.isArray(treeRes.value)
+        ? treeRes.value
+        : [];
+      // Inputs live in their own section, driven by list_vault_inputs;
+      // drop the set tree's own 0-inputs copy.
+      const cons = tree.filter((n) => n.rel_path !== "0-inputs");
+      setConsolidated(cons);
+      const rows =
+        inputsRes.status === "fulfilled" && Array.isArray(inputsRes.value)
+          ? inputsRes.value
+          : [];
+      const map = {};
+      for (const r of rows) map[r.source_path] = r;
+      setEnrich(map);
+      setHeadings((prev) => ({
+        ...prev,
+        [VAULT_SOURCE]: headingsFrom(
+          insRes.status === "fulfilled" ? insRes.value : null,
+          actRes.status === "fulfilled" ? actRes.value : null
+        ),
+      }));
+      // Auto-open the consolidated sections (Facts/Entities/…), like a
+      // run tree does — but only seed dirs we haven't tracked yet, so a
+      // user-closed section stays closed across refresh ticks.
+      setOpenBySource((prev) => {
+        if (prev[VAULT_SOURCE]) return prev;
+        const { toOpen } = treeDefaultDirs(cons);
+        return { ...prev, [VAULT_SOURCE]: new Set(toOpen) };
+      });
+    });
+  }, [refreshTick, issueVaultRead]);
+
+  // Lazy-load a file's record subtree the first time it's expanded.
+  const loadSubtree = useCallback(
+    (fileKey, force = false) => {
+      if (!force && subtrees[fileKey]) return;
+      const source = fileSource(fileKey);
+      Promise.allSettled([
+        invokeRead("list_source_tree", { source }),
+        invokeRead("read_source_insights", { source }),
+        invokeRead("read_source_actions", { source }),
+        invokeRead("list_vault_input_sections", { fileKey }),
+      ]).then(([treeRes, insRes, actRes, secRes]) => {
+        const tree = treeRes.status === "fulfilled" && Array.isArray(treeRes.value)
+          ? treeRes.value
+          : [];
+        const inputsNode = tree.find((n) => n.rel_path === "0-inputs");
+        const docs = inputsNode ? inputsNode.children : [];
+        const records = tree.filter((n) => n.rel_path !== "0-inputs");
+        const sections =
+          secRes.status === "fulfilled" && Array.isArray(secRes.value)
+            ? secRes.value
+            : [];
+        setSubtrees((prev) => ({ ...prev, [fileKey]: { records, docs, sections } }));
+        setHeadings((prev) => ({
+          ...prev,
+          [source]: headingsFrom(
+            insRes.status === "fulfilled" ? insRes.value : null,
+            actRes.status === "fulfilled" ? actRes.value : null
+          ),
+        }));
+        // Keep a file's record sections COLLAPSED on expand — show the
+        // Facts / Entities / Patterns / Insights / Actions category
+        // headers only, so navigating a file stays minimal (expanding
+        // everything is too much). A citation/wikilink still reveals a
+        // specific record by opening just its ancestors (reveal effect).
+        setOpenBySource((prev) =>
+          prev[source] ? prev : { ...prev, [source]: new Set() }
+        );
+      });
+    },
+    [subtrees]
+  );
+
+  // Reveal a navigated-to record in the vault tree: when selectedFile
+  // addresses a vault source — the consolidated set OR a specific file's
+  // subtree — open every ancestor group on the path to it so a
+  // wikilink/citation hop into a collapsed section (Facts, an entity type
+  // group, …) surfaces the record. Consolidated entities are only the
+  // merged set; a per-file entity (e.g. one that appears in a single
+  // chat/doc) lives in that file's subtree, so we expand the file's input
+  // row + load its subtree first, then — once `subtrees` updates and the
+  // effect re-runs — open the ancestors inside it. The `.selected` leaf
+  // then scrolls itself into view (TreeNode). No-op once already open.
+  //
+  // Reveal fires ONCE PER SELECTION (latched below), not on every
+  // dependency tick: during a running job each refreshTick force-reloads
+  // open subtrees, and an unlatched reveal re-opened the very group the
+  // user had just collapsed (close Facts mid-ingest → it popped back
+  // open). The latch is set only once the reveal ran against loaded
+  // data, so the load-then-re-run bootstrap above still works.
+  const lastRevealedRef = useRef(null);
+  useEffect(() => {
+    if (!selectedFile) return;
+    const src = selectedFile.runId;
+    const selKey = `${src}|${selectedFile.relPath || ""}`;
+    if (lastRevealedRef.current === selKey) return;
+    const mergeOpen = (tree) => {
+      const keys = ancestorKeysForTarget(tree, selectedFile.relPath);
+      // Not in this tree yet (record still being written by the live
+      // job) — do NOT latch; retry on the next subtrees update until
+      // the target actually resolves.
+      if (!keys.length) return;
+      lastRevealedRef.current = selKey; // latch only after a real reveal
+      setOpenBySource((prev) => {
+        const cur = prev[src] || EMPTY_SET;
+        if (keys.every((k) => cur.has(k))) return prev;
+        const next = new Set(cur);
+        keys.forEach((k) => next.add(k));
+        return { ...prev, [src]: next };
+      });
+    };
+    if (src === VAULT_SOURCE) {
+      if (consolidated.length) mergeOpen(consolidated);
+      return;
+    }
+    if (src && src.startsWith("file:")) {
+      // A 0-inputs DOCUMENT target only selects the input row (its blue
+      // `isSel` keys off the source — no expansion needed). Do NOT force
+      // the row open here, or a click-to-collapse immediately re-opens.
+      // Only a RECORD target inside the subtree reveals (expands the row +
+      // its ancestor groups).
+      if (/^0-inputs\//.test(selectedFile.relPath || "")) return;
+      const fileKey = src.slice("file:".length);
+      if (!openInputs.has(fileKey)) {
+        setOpenInputs((prev) => {
+          if (prev.has(fileKey)) return prev;
+          const next = new Set(prev);
+          next.add(fileKey);
+          return next;
+        });
+        loadSubtree(fileKey);
+        return; // re-runs once the subtree loads
+      }
+      const recs = subtrees[fileKey]?.records;
+      if (recs?.length) mergeOpen(recs);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedFile, consolidated, subtrees, openInputs]);
+
+  // Live-refresh open inputs on each job tick. The top-level fetch
+  // (consolidated set:vault + input readiness) already re-runs on
+  // refreshTick; this extends liveness INTO an expanded input so a
+  // file's per-file records (facts, patterns, …) fill in as its
+  // ingestion job writes them — refreshTick bumps for BOTH a file job
+  // and a set/consolidation job (every hosted job re-emits as
+  // pipeline-progress), so an open input tracks whichever is running.
+  // force=true bypasses the subtrees cache; deps stay [refreshTick]
+  // only so a resulting setSubtrees can't re-trigger this effect.
+  useEffect(() => {
+    if (refreshTick === 0) return;
+    openInputs.forEach((fileKey) => loadSubtree(fileKey, true));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshTick]);
+
+  // Open a file's document in the right pane (with highlights). Prefer
+  // the real doc leaf from the loaded subtree; fall back to the merged
+  // `<name>.md` naming when the subtree hasn't loaded yet.
+  const openInputDoc = useCallback(
+    (path, enr) => {
+      if (!enr?.file_key) return;
+      const source = fileSource(enr.file_key);
+      const loaded = subtrees[enr.file_key];
+      const relPath =
+        loaded && loaded.docs && loaded.docs[0]
+          ? loaded.docs[0].rel_path
+          : `0-inputs/${basename(path)}.md`;
+      setSelectedFile({ runId: source, relPath, highlight: false });
+    },
+    [subtrees, setSelectedFile]
+  );
+
+  const toggleInput = useCallback(
+    (fileKey) => {
+      setOpenInputs((prev) => {
+        const next = new Set(prev);
+        if (next.has(fileKey)) next.delete(fileKey);
+        else {
+          next.add(fileKey);
+          loadSubtree(fileKey);
+        }
+        return next;
+      });
+    },
+    [loadSubtree]
+  );
+
+  // Scroll + transient-highlight newly-added input rows, mirroring the
+  // old staging list (rows carry data-input-path; the tick restarts the
+  // fade if the same row is re-flagged before it finishes).
+  const inputsListRef = useRef(null);
+  // Scroll the selected input row into view — parity with a record leaf
+  // (TreeNode) so a chunk/document citation reveals its input file in the
+  // tree. Stable callback ref: React invokes it only when the row it's
+  // attached to mounts or selection moves to a different row.
+  const scrollInputIntoView = useCallback((el) => {
+    if (el) el.scrollIntoView({ block: "nearest" });
+  }, []);
+  const prevHighlightTickRef = useRef(inputsHighlightTick);
+  useLayoutEffect(() => {
+    // Fire ONLY when the tick genuinely advances — i.e. a real add.
+    // Not on mount, and not on a plain `inputs` re-fetch (the live
+    // refreshTick fetch produces new inputs every job tick). The ref
+    // keeps its last add-batch, so keying on mount/inputs re-flashed
+    // the last-loaded rows blue every time you selected the vault.
+    if (inputsHighlightTick === prevHighlightTickRef.current) return;
+    prevHighlightTickRef.current = inputsHighlightTick;
+    const list = inputsListRef.current;
+    const added = newlyAddedInputsRef?.current;
+    if (!list || !added?.length) return;
+    const addedSet = new Set(added);
+    for (const row of list.querySelectorAll("[data-input-path]")) {
+      if (!addedSet.has(row.dataset.inputPath)) continue;
+      row.classList.remove("transient-highlight");
+      void row.offsetWidth;
+      row.classList.add("transient-highlight");
+    }
+    // Consumed: clear so a later mount/re-fetch can't replay this flash.
+    newlyAddedInputsRef.current = [];
+  }, [inputsHighlightTick, newlyAddedInputsRef]);
+
+  const inputList = useMemo(
+    () => (Array.isArray(inputs) ? inputs : []),
+    [inputs],
+  );
+  const totalInputs = inputList.length;
+  const hasSelection = (selectedInputs?.size || 0) > 0;
+
+  // Readiness tiers for the chat panel's first-file beats.
+  // Two honest transitions, both of which already happen invisibly:
+  //   fast  — a file's fast ingest published, so its TEXT is searchable,
+  //           but no facts/entities/patterns exist yet.
+  //   full  — consolidation published the set-wide layer, so the
+  //           extracted records are searchable too.
+  // Whether the consolidated layer is searchable is decided in App from
+  // the promoted set, not here: this tree includes the in-flight overlay.
+  const readyPaths = inputList.filter((p) => enrich[p]?.ready);
+  const readyCount = readyPaths.length;
+  const firstReadyName = readyCount ? displayBasename(readyPaths[0]) : "";
+  useEffect(() => {
+    onVaultReadiness({ readyCount, firstReadyName });
+  }, [readyCount, firstReadyName, onVaultReadiness]);
+
+  // First-file onboarding. Once the vault has its first fast-ingested
+  // (`ready`) file — a fresh ingest, or an already-populated vault at
+  // startup — tell App so it can pop the chat panel open (it's minimized
+  // on an empty vault). Latched: fires once, so a later user-minimize
+  // sticks.
+  const chatNotifiedRef = useRef(false);
+  useEffect(() => {
+    if (chatNotifiedRef.current) return;
+    if (readyCount > 0) {
+      chatNotifiedRef.current = true;
+      onFirstReadyFile();
+    }
+  }, [readyCount, onFirstReadyFile]);
+
+  // Auto-open the first file's content once it becomes ready — the
+  // first-file "here's what we extracted" moment. Gated three ways so it
+  // only fires for the genuine first-file case and never hijacks a
+  // populated vault: (1) the file was ADDED this session (in
+  // sessionAddedInputsRef, which — unlike newlyAddedInputsRef — is NOT
+  // cleared by the highlight effect, so it's still true seconds later when
+  // ingest finishes), (2) it's the SOLE input, (3) the user hasn't
+  // selected anything. Latched to fire at most once.
+  const autoOpenedRef = useRef(false);
+  useEffect(() => {
+    if (autoOpenedRef.current || selectedFile) return;
+    if (inputList.length !== 1) return;
+    const p = inputList[0];
+    const added = sessionAddedInputsRef?.current;
+    if (!added?.has(p)) return;
+    const enr = enrich[p];
+    if (!enr?.ready) return;
+    autoOpenedRef.current = true;
+    if (!enr.split) openInputDoc(p, enr);
+  }, [enrich, inputList, selectedFile, openInputDoc, sessionAddedInputsRef]);
+
+  // Auto-EXPAND a file in the tree while it's being ingested (added/
+  // refreshed), so its extracted buckets (Facts, Entities) surface as they
+  // fill in — no manual click. Latched per file_key; the latch releases once
+  // the file stops ingesting, so a later refresh re-opens it, and a manual
+  // collapse mid-ingest still stands (it re-opens only on the next fresh run).
+  const autoOpenedIngestingRef = useRef(new Set());
+  const ingestingReadyKey = inputList
+    .filter((p) => {
+      const enr = enrich[p];
+      return (
+        runningInputPaths.has(p) && // full-path keyed (no basename collision)
+        enr?.ready &&
+        enr?.file_key
+      );
+    })
+    .map((p) => enrich[p].file_key)
+    .sort()
+    .join("|");
+  useEffect(() => {
+    const ingesting = new Set(
+      ingestingReadyKey ? ingestingReadyKey.split("|") : []);
+    for (const fk of ingesting) {
+      if (autoOpenedIngestingRef.current.has(fk)) continue;
+      autoOpenedIngestingRef.current.add(fk);
+      loadSubtree(fk);
+      setOpenInputs((prev) => (prev.has(fk) ? prev : new Set(prev).add(fk)));
+    }
+    for (const fk of [...autoOpenedIngestingRef.current])
+      if (!ingesting.has(fk)) autoOpenedIngestingRef.current.delete(fk);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ingestingReadyKey]);
+
+  return (
+    <>
+      <div className="pane-header vault-view-header">
+        <span className="vault-title">Vault</span>
+        <span className="vault-sub">everything you've added</span>
+      </div>
+      {
+        <ul className="run-tree vault-tree">
+          {/* ── Inputs ─────────────────────────────────────────── */}
+          <li className="tree-node tree-dir">
+            <div className="tree-row vault-inputs-row" style={{ paddingLeft: 8 }}>
+              <span
+                className="tree-twirl"
+                onClick={() => setInputsOpen((v) => !v)}
+              >
+                {inputsOpen ? "▾" : "▸"}
+              </span>
+              {totalInputs > 0 && (
+                <input
+                  type="checkbox"
+                  className="vault-input-check vault-select-all"
+                  aria-label="Select all"
+                  title="Select all"
+                  checked={(selectedInputs?.size || 0) === totalInputs}
+                  ref={(el) => {
+                    if (el)
+                      el.indeterminate =
+                        hasSelection && selectedInputs.size < totalInputs;
+                  }}
+                  onChange={(e) =>
+                    e.target.checked ? onSelectAllInputs() : deselectAllInputs()
+                  }
+                />
+              )}
+              <span
+                className="tree-name pane-title"
+                onClick={() => setInputsOpen((v) => !v)}
+              >
+                Inputs ({totalInputs})
+              </span>
+              <span className="vault-inputs-actions">
+                {/* Add file / folder only when NOT selecting rows — while
+                    a selection is active the actions collapse to just
+                    the reload + delete (+ clear) for that selection. */}
+                {!hasSelection && (
+                  <>
+                    <button
+                      type="button"
+                      className="vault-add-btn"
+                      onClick={pickInputs}
+                      title="Add files or folders"
+                    >
+                      Add Files or Folders
+                    </button>
+                  </>
+                )}
+                {hasSelection && (
+                  <>
+                    <button
+                      type="button"
+                      className="vault-add-btn"
+                      onClick={() => {
+                        // Reload = re-read the file and start a fresh fast
+                        // job; run_fast_ingest cancels ALL of the file's
+                        // incomplete ingestion jobs first (only 1 active
+                        // Fast/Full per file).
+                        reloadPaths([...selectedInputs]);
+                        deselectAllInputs();
+                      }}
+                      title="Reload"
+                    >
+                      🔄 {selectedInputs.size}
+                    </button>
+                    <button
+                      type="button"
+                      className="vault-del-btn"
+                      onClick={askDeleteSelected}
+                      title="Remove"
+                    >
+                      🗑 {selectedInputs.size}
+                    </button>
+                    <button
+                      type="button"
+                      className="vault-clear-btn"
+                      onClick={deselectAllInputs}
+                      title="Clear selection"
+                    >
+                      ✕
+                    </button>
+                  </>
+                )}
+              </span>
+            </div>
+            {rowMenu &&
+              createPortal(
+                <div
+                  ref={rowMenuRef}
+                  className="vault-row-menu"
+                  role="menu"
+                  style={{ left: rowMenu.x, top: rowMenu.y }}
+                  onKeyDown={(e) => {
+                    // Up/Down move between the enabled items.
+                    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+                    e.preventDefault();
+                    const items = [
+                      ...e.currentTarget.querySelectorAll(
+                        '[role="menuitem"]:not([disabled])',
+                      ),
+                    ];
+                    const i = items.indexOf(document.activeElement);
+                    const step = e.key === "ArrowDown" ? 1 : -1;
+                    items[(i + step + items.length) % items.length]?.focus();
+                  }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="vault-row-menu-item"
+                    onClick={() => fromMenu(reloadPaths)}
+                  >
+                    Reload
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="vault-row-menu-item"
+                    disabled={rowMenu.targets.length !== 1}
+                    onClick={() =>
+                      fromMenu(([p]) => onReloadFrom(p))
+                    }
+                  >
+                    Reload from a different file…
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="vault-row-menu-item"
+                    onClick={() => fromMenu(onRemoveInputs, false)}
+                  >
+                    Remove
+                  </button>
+                </div>,
+                document.body,
+              )}
+            {inputsOpen && (
+              <ul className="tree-children inputs-list" ref={inputsListRef}>
+                {inputList.map((path, idx) => {
+                  const enr = enrich[path];
+                  const ready = !!enr?.ready;
+                  const running = runningInputBasenames.has(
+                    path.split(/[/\\]/).pop(),
+                  );
+                  // Dead input: its source file is gone. Kept in the list,
+                  // marked red ("missing"), with a Relocate action.
+                  const missing = missingInputs.has(path);
+                  // Two distinct file animations:
+                  //  · fast loading (not yet chat-usable): pulse the name's
+                  //    opacity AND spin the spinner.
+                  //  · fast done, full still running: name settles to normal
+                  //    opacity, spinner keeps going.
+                  // A running FAST ingest is the loading window end-to-end
+                  // (the file is usable only once it completes), so it pulses
+                  // whenever it's fast-ingesting — REGARDLESS of `ready`, which
+                  // is vault-wide (`file_key` non-empty) and stays true across
+                  // a re-ingest, so `!ready` alone would hide the pulse while a
+                  // previously-loaded file is actively re-loading. A FULL
+                  // ingest keeps the settle-at-usable behavior via `!ready`:
+                  // `ready` flips true when its fast pass makes the file
+                  // RAG-usable; `running` stays true through the full-ingest
+                  // tail, so the spinner outlives the name pulse.
+                  const fastIngesting = fastIngestingPaths.has(path);
+                  // The running job behind this row's spinner and bar.
+                  const job = runningJobByPath.get(path);
+                  const fastLoading = running && (fastIngesting || !ready);
+                  const fileKey = enr?.file_key || "";
+                  const source = ready ? fileSource(fileKey) : null;
+                  const isExpanded = ready && openInputs.has(fileKey);
+                  const isSel =
+                    isFileSourceOf(selectedFile?.runId, source) &&
+                    /^0-inputs\//.test(selectedFile?.relPath || "");
+                  const checkSel = selectedInputs?.has(path);
+                  const sub = ready ? subtrees[fileKey] : null;
+                  const size = inputSizes?.[path] ?? enr?.size_bytes;
+                  // Shared expand-select / collapse-deselect contract, used
+                  // by BOTH the caret and the name so the caret doesn't
+                  // bypass it (leaving content selected after a collapse, or
+                  // not selecting on expand).
+                  const activateInput = () => {
+                    if (!ready) return;
+                    if (isSel) {
+                      // Already selected → collapse + clear the content pane.
+                      if (isExpanded) toggleInput(fileKey);
+                      setSelectedFile(null);
+                    } else {
+                      // Expand + open its document (a split file has no
+                      // single doc — its year-sections are the expansion).
+                      if (!isExpanded) toggleInput(fileKey);
+                      if (!enr?.split) openInputDoc(path, enr);
+                    }
+                  };
+                  return (
+                    <li
+                      key={path}
+                      ref={isSel ? scrollInputIntoView : null}
+                      className="tree-node tree-file"
+                    >
+                      <div
+                        className={`tree-row vault-input-row input-row ${isSel ? "selected" : ""}${missing ? " source-missing" : ""}`}
+                        style={{ paddingLeft: 8 + 14 }}
+                        data-input-path={path}
+                        title={missing ? `Missing: ${path}` : path}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          openRowMenu(path, e.clientX, e.clientY);
+                        }}
+                        onKeyDown={(e) => {
+                          if (
+                            e.key !== "ContextMenu" &&
+                            !(e.shiftKey && e.key === "F10")
+                          )
+                            return;
+                          e.preventDefault();
+                          const b = e.currentTarget.getBoundingClientRect();
+                          openRowMenu(path, b.left + 24, b.bottom);
+                        }}
+                      >
+                        <span
+                          className="tree-twirl"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            activateInput();
+                          }}
+                        >
+                          {ready ? (isExpanded ? "▾" : "▸") : "·"}
+                        </span>
+                        <input
+                          type="checkbox"
+                          className="vault-input-check"
+                          checked={!!checkSel}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) =>
+                            handleRowClick &&
+                            handleRowClick(idx, path, e.shiftKey)
+                          }
+                        />
+                        <span
+                          className={`tree-name input-path${fastLoading ? " tree-name-loading" : ""}${replacedBy.has(path) ? " input-path-replaced" : ""}`}
+                          onClick={activateInput}
+                        >
+                          {displayBasename(path)}
+                        </span>
+                        {running && (
+                          <TreeSpinner
+                            title="Ingestion running"
+                            job={job}
+                            onOpenJob={onOpenJob}
+                          />
+                        )}
+                        {enr?.split && (
+                          <span className="vault-split-badge">
+                            · {enr.doc_count} sections
+                          </span>
+                        )}
+                        {replacedBy.has(path) && (
+                          <span
+                            className="vault-split-badge vault-replaced-badge"
+                            title={`Reloading from ${displayBasename(replacedBy.get(path))}: removed once it has loaded`}
+                          >
+                            · reloading
+                          </span>
+                        )}
+                        {missing ? (
+                          <span className="vault-missing">
+                            <span className="vault-missing-badge">
+                              · missing
+                            </span>
+                            <button
+                              type="button"
+                              className="vault-missing-btn"
+                              title="Pick where this file is now"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onReloadFrom(path);
+                              }}
+                            >
+                              Reload…
+                            </button>
+                          </span>
+                        ) : (
+                          typeof size === "number" && (
+                            <span className="tree-size input-size">
+                              {formatSizeShort(size)}
+                            </span>
+                          )
+                        )}
+                      </div>
+                      {job && (
+                        <TreeJobProgress
+                          run={job}
+                          indent={8 + 14 + 30}
+                          reducedMotion={reducedMotion}
+                          onOpenJob={onOpenJob}
+                        />
+                      )}
+                      {isExpanded && sub && (
+                        <ul className="tree-children">
+                          {/* Sections: the file's sub-documents. A
+                              journal splits by year, so each section is
+                              one year's document; clicking opens it.
+                              Only surfaced when there's more than one. */}
+                          {Array.isArray(sub.sections) &&
+                            sub.sections.length > 1 &&
+                            sub.sections.map((sec) => {
+                              const secSel =
+                                isFileSourceOf(selectedFile?.runId, source) &&
+                                selectedFile?.relPath === sec.rel_path;
+                              return (
+                                <li
+                                  key={sec.rel_path}
+                                  className={`tree-node tree-file ${secSel ? "selected" : ""}`}
+                                >
+                                  <div
+                                    className="tree-row vault-section-row"
+                                    style={{ paddingLeft: 8 + 28 }}
+                                    onClick={() =>
+                                      setSelectedFile({
+                                        runId: source,
+                                        relPath: sec.rel_path,
+                                        highlight: false,
+                                      })
+                                    }
+                                    title={sec.file_id}
+                                  >
+                                    <span className="tree-bullet">§</span>
+                                    <span className="tree-name">{sec.label}</span>
+                                    <span className="tree-size">
+                                      {sec.entry_count}{" "}
+                                      {sec.entry_count === 1 ? "entry" : "entries"}
+                                    </span>
+                                  </div>
+                                </li>
+                              );
+                            })}
+                          {/* A file produces Facts + Entities; scaffold both
+                              (Facts (0) / Entities (0) when empty), stream real
+                              nodes live, spin the ones still being produced by
+                              this file's ingest. */}
+                          <BucketTree
+                            nodes={sub.records}
+                            buckets={FILE_BUCKETS}
+                            spinning={spinningBucketRelPaths(
+                              [fileRunningStage.get(path)], FILE_BUCKETS)}
+                            depth={2}
+                            runId={source}
+                            selectedFile={selectedFile}
+                            setSelectedFile={setSelectedFile}
+                            headingsByPath={headings[source] || {}}
+                            {...openPropsFor(source)}
+                          />
+                        </ul>
+                      )}
+                    </li>
+                  );
+                })}
+                {totalInputs === 0 && (
+                  <li className="tree-node">
+                    <div className="tree-row" style={{ paddingLeft: 8 + 14 }}>
+                      <span className="tree-bullet">·</span>
+                      <span className="tree-name vault-pending">
+                        No inputs yet — add files or folders to begin
+                      </span>
+                    </div>
+                  </li>
+                )}
+              </ul>
+            )}
+          </li>
+
+          {/* ── Extracted data (consolidated set:vault) — mirrors the
+                 Inputs section: a collapsible header + indented record
+                 trees (Facts / Entities / Patterns / Insights / Actions). */}
+          <li className="tree-node tree-dir">
+            <div
+              className="tree-row vault-inputs-row"
+              style={{ paddingLeft: 8 }}
+            >
+              <span
+                className="tree-twirl"
+                onClick={() => setExtractedOpen((v) => !v)}
+              >
+                {extractedOpen ? "▾" : "▸"}
+              </span>
+              <span
+                className="tree-name pane-title"
+                onClick={() => setExtractedOpen((v) => !v)}
+              >
+                Extracted data
+              </span>
+              {consolidationRunning && (
+                <TreeSpinner
+                  title="Consolidation running"
+                  job={consolidationJob}
+                  onOpenJob={onOpenJob}
+                />
+              )}
+            </div>
+            {consolidationJob && (
+              <TreeJobProgress
+                run={consolidationJob}
+                indent={8 + 14}
+                reducedMotion={reducedMotion}
+                onOpenJob={onOpenJob}
+              />
+            )}
+            {extractedOpen && (
+              <ul className="tree-children">
+                {/* All five buckets scaffolded (Facts (0) … when empty); real
+                    nodes stream live (incl. "(new)" delta twins); the still-
+                    processing buckets spin. */}
+                <BucketTree
+                  nodes={consolidated}
+                  buckets={EXTRACTED_BUCKETS}
+                  spinning={vaultSpinning}
+                  runId={VAULT_SOURCE}
+                  selectedFile={selectedFile}
+                  setSelectedFile={setSelectedFile}
+                  headingsByPath={headings[VAULT_SOURCE] || {}}
+                  {...openPropsFor(VAULT_SOURCE)}
+                />
+              </ul>
+            )}
+          </li>
+        </ul>
+      }
+    </>
+  );
+}
+
 function RunTreePane({
   run,
   tree,
@@ -3121,10 +5278,6 @@ function RunTreePane({
   alias,
   onRename,
   mode,
-  canRun,
-  runLabel,
-  onRun,
-  sameModeActive,
   onOpenDetails,
   refreshTick,
 }) {
@@ -3136,17 +5289,18 @@ function RunTreePane({
   // transient-highlight primitive.
   const runId = run?.run_id;
   const [headingsByPath, setHeadingsByPath] = useState({});
+  const issueHeadingsRead = useLiveResult(runId);
   useEffect(() => {
     if (!runId) {
       setHeadingsByPath({});
       return undefined;
     }
-    let cancelled = false;
+    const live = issueHeadingsRead();
     Promise.allSettled([
-      invoke("read_run_insights", { runId }),
-      invoke("read_run_actions", { runId }),
+      invokeRead("read_run_insights", { runId }),
+      invokeRead("read_run_actions", { runId }),
     ]).then(([insRes, actRes]) => {
-      if (cancelled) return;
+      if (!live()) return;
       const out = {};
       const insights = insRes.status === "fulfilled" ? insRes.value : null;
       const actions = actRes.status === "fulfilled" ? actRes.value : null;
@@ -3183,10 +5337,8 @@ function RunTreePane({
       }
       setHeadingsByPath(out);
     });
-    return () => {
-      cancelled = true;
-    };
-  }, [runId, refreshTick]);
+    return undefined;
+  }, [runId, refreshTick, issueHeadingsRead]);
 
   return (
     <>
@@ -3195,7 +5347,7 @@ function RunTreePane({
         <button
           type="button"
           className="run-details-btn"
-          title="Open run details — per-call stats, retry chains, outcome buckets"
+          title="Open run details — per-task stats, retry chains, outcome buckets"
           aria-label="Open run details"
           onClick={onOpenDetails}
         >
@@ -3211,7 +5363,7 @@ function RunTreePane({
         <ul className="run-tree">
           {tree.map((node) => (
             <TreeNode
-              key={node.rel_path}
+              key={node.state_key || node.rel_path}
               node={node}
               depth={0}
               runId={run.run_id}
@@ -3224,29 +5376,13 @@ function RunTreePane({
           ))}
         </ul>
       )}
-      {/* Primary Run button lives here so the visual slot stays the
-          same as the staging-mode "Run with all N files" — the action
-          changes with context but the location doesn't. */}
-      <div className="pane-footer staging-footer">
-        <button
-          type="button"
-          className={`run-btn ${MODE_META[mode].btnClass}`}
-          disabled={!canRun}
-          onClick={onRun}
-        >
-          {runLabel}
-        </button>
-        {sameModeActive && (
-          <p className="hint">
-            A {MODE_META[mode].label} run is already active — pause or
-            cancel it, or switch to another mode to run in parallel.
-          </p>
-        )}
-      </div>
     </>
   );
 }
 
+/// One row of the browse tree. `stages-new` overlay roots (the in-progress
+/// job's records) arrive from Rust already labeled and paired below the
+/// last successful run's (spec: "Facts, Facts (new), Entities, Entities (new)").
 function TreeNode({
   node,
   depth,
@@ -3256,8 +5392,37 @@ function TreeNode({
   selectedFile,
   setSelectedFile,
   headingsByPath,
+  spinning = EMPTY_SET,
 }) {
-  const isOpen = openDirs.has(node.rel_path);
+  // A bucket ROOT that's still being produced shows a spinner — but only on
+  // the black/base row (never the blue "(new)" twin). Root rel_paths carry no
+  // slash; descendants never match `spinning`.
+  const showSpinner = !node.is_new && spinning.has(node.rel_path);
+  // Resolved-view contract: Rust mints each node's read address
+  // (`source`), its unique expand/collapse key (`state_key`, a base
+  // root and its "(new)" twin share rel_path), and the final display
+  // `name` ("(new)" already folded in). The frontend renders them
+  // verbatim — it no longer knows the stages/stages-new split exists.
+  // `is_new` remains purely as the blue styling hint.
+  const effSource = node.source || runId;
+  const stateKey = node.state_key || node.rel_path;
+  const nameClass = node.is_new ? "tree-name tree-new" : "tree-name";
+  const label = node.name;
+  const isOpen = openDirs.has(stateKey);
+  // Selected leaf scrolls itself into view when it becomes selected — so a
+  // wikilink/citation hop (after ancestorKeysForTarget expands its groups)
+  // brings the record on-screen, making it clear WHERE it lives in the
+  // tree. Hooks run unconditionally, before the dir early-return below.
+  const isSelected =
+    !node.is_dir &&
+    selectedFile?.runId === effSource &&
+    selectedFile?.relPath === node.rel_path;
+  const selRef = useRef(null);
+  useEffect(() => {
+    if (isSelected && selRef.current) {
+      selRef.current.scrollIntoView({ block: "nearest" });
+    }
+  }, [isSelected]);
   if (node.is_dir) {
     return (
       <li className="tree-node tree-dir">
@@ -3267,20 +5432,23 @@ function TreeNode({
           onClick={() => {
             setOpenDirs((prev) => {
               const next = new Set(prev);
-              if (next.has(node.rel_path)) next.delete(node.rel_path);
-              else next.add(node.rel_path);
+              if (next.has(stateKey)) next.delete(stateKey);
+              else next.add(stateKey);
               return next;
             });
           }}
         >
           <span className="tree-twirl">{isOpen ? "▾" : "▸"}</span>
-          <span className="tree-name">{node.name}</span>
+          <span className={nameClass}>{label}</span>
+          {showSpinner && (
+            <span className="tree-spinner" title="Still processing" />
+          )}
         </div>
         {isOpen && node.children.length > 0 && (
           <ul className="tree-children">
             {node.children.map((c) => (
               <TreeNode
-                key={c.rel_path}
+                key={c.state_key || c.rel_path}
                 node={c}
                 depth={depth + 1}
                 runId={runId}
@@ -3289,6 +5457,7 @@ function TreeNode({
                 selectedFile={selectedFile}
                 setSelectedFile={setSelectedFile}
                 headingsByPath={headingsByPath}
+                spinning={spinning}
               />
             ))}
           </ul>
@@ -3296,8 +5465,6 @@ function TreeNode({
       </li>
     );
   }
-  const isSelected =
-    selectedFile?.runId === runId && selectedFile?.relPath === node.rel_path;
   const entries = headingsByPath?.[node.rel_path];
   const hasEntries = Array.isArray(entries) && entries.length > 0;
   // Toggling on the file row matches the dir-click pattern: re-clicking
@@ -3310,42 +5477,54 @@ function TreeNode({
   const toggleOpen = () => {
     setOpenDirs((prev) => {
       const next = new Set(prev);
-      if (next.has(node.rel_path)) next.delete(node.rel_path);
-      else next.add(node.rel_path);
+      if (next.has(stateKey)) next.delete(stateKey);
+      else next.add(stateKey);
       return next;
     });
   };
   return (
-    <li className={`tree-node tree-file ${isSelected ? "selected" : ""}`}>
+    <li
+      ref={selRef}
+      className={`tree-node tree-file ${isSelected ? "selected" : ""}`}
+    >
       <div
         className="tree-row"
         style={{ paddingLeft: 8 + depth * 14 }}
         onClick={() => {
-          if (isExpandable) toggleOpen();
-          // Run-tree file click is browsing, not a hop: suppress the
-          // transient highlight (`highlight: false`) the same way the
-          // tree anchor-entry click does, so opening an entity (or any
-          // file) from the tree doesn't flash — only wikilink /
-          // citation / cross-link hops do. No-op for anchorless
-          // non-entity files (they top-reset without highlighting
-          // regardless); load-bearing only for the entity page.
-          setSelectedFile({ runId, relPath: node.rel_path, highlight: false });
+          // Selection follows the open state: expanding a row selects it
+          // (shows its content), collapsing deselects it (clears the
+          // content pane) — so clicking a selected/open record collapses
+          // AND deselects it, parity with input files. A leaf (no
+          // children) just toggles its own selection.
+          // `highlight: false` — a tree browse is not a hop, so it never
+          // flashes the transient highlight (only wikilink/citation hops do).
+          const select = () =>
+            setSelectedFile({
+              runId: effSource, relPath: node.rel_path, highlight: false,
+            });
+          if (isExpandable) {
+            const willOpen = !isOpen;
+            toggleOpen();
+            if (willOpen) select();
+            else setSelectedFile(null);
+          } else if (isSelected) {
+            setSelectedFile(null);
+          } else {
+            select();
+          }
         }}
       >
         {isExpandable ? (
-          <span
-            className="tree-twirl"
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleOpen();
-            }}
-          >
-            {isOpen ? "▾" : "▸"}
-          </span>
+          // No own handler — let the click bubble to the row so the caret
+          // follows the SAME expand-select / collapse-deselect contract.
+          <span className="tree-twirl">{isOpen ? "▾" : "▸"}</span>
         ) : (
           <span className="tree-bullet">·</span>
         )}
-        <span className="tree-name">{node.name}</span>
+        <span className={nameClass}>{label}</span>
+        {showSpinner && (
+          <span className="tree-spinner" title="Still processing" />
+        )}
         {typeof node.size_bytes === "number" && (
           <span className="tree-size">{formatSizeShort(node.size_bytes)}</span>
         )}
@@ -3371,7 +5550,7 @@ function TreeNode({
                     // flash on every entry click would be noisy.
                     // Wikilinks keep the default smooth + highlight.
                     setSelectedFile({
-                      runId,
+                      runId: effSource,
                       relPath: node.rel_path,
                       anchor: entry.anchor,
                       scrollBehavior: "auto",
@@ -3617,6 +5796,10 @@ function MarkdownPreview({
   error,
   inputsCount,
   runsCount,
+  onAddFile,
+  // Live inference mode — the empty state names where a first file
+  // would actually be processed, rather than a generic privacy claim.
+  mode = "local",
   onNavigate,
   onOpenUrl,
   canBack,
@@ -3639,6 +5822,40 @@ function MarkdownPreview({
   const [searchIdx, setSearchIdx] = useState(0);
   const [searchCapped, setSearchCapped] = useState(false);
   const searchInputRef = useRef(null);
+
+  // A vault SOURCE (set:/file:) has no `selectedRun`, so the run-scoped
+  // `runFacts` prop is empty for it. Fetch the source's own facts here
+  // so the document view's fact highlights work identically to a run.
+  const browseSource = selectedFile?.runId || null;
+  const isVaultSource =
+    !!browseSource &&
+    (browseSource.startsWith("set:") || browseSource.startsWith("file:") ||
+     browseSource.startsWith("new:"));
+  const [vaultFacts, setVaultFacts] = useState([]);
+  const issueVaultFactsRead = useLiveResult(isVaultSource ? browseSource : null);
+  useEffect(() => {
+    if (!isVaultSource) {
+      setVaultFacts([]);
+      return undefined;
+    }
+    const live = issueVaultFactsRead();
+    invokeRead("read_source_facts", { source: browseSource })
+      .then((f) => {
+        if (live()) setVaultFacts(Array.isArray(f) ? f : []);
+      })
+      .catch(() => {
+        if (live()) setVaultFacts([]);
+      });
+    return undefined;
+  }, [browseSource, isVaultSource, refreshTick, issueVaultFactsRead]);
+  // A file: source is one file's records, so every evidence span in it
+  // belongs to the document under view — use the viewed doc as the
+  // sole-input fallback so spans match even when evidence file_path
+  // uses a generic canonical name.
+  const effectiveFacts = isVaultSource ? vaultFacts : runFacts || [];
+  const effectiveSole = isVaultSource
+    ? selectedFile?.relPath?.replace(/^0-inputs\//, "") || null
+    : soleInputFile;
 
   // Scroll-to-anchor + transient highlight, split into two effects:
   //
@@ -4149,11 +6366,27 @@ function MarkdownPreview({
     </div>
   ) : null;
   if (selectedFile && error) {
+    // A document is "0-inputs/<its name>.md". A chat citation whose
+    // document is gone (its file removed or reloaded from another, or a
+    // year an export no longer has) says so plainly: chat can cite what is
+    // loaded now. Anything else stays an error, the name given once.
+    const doc = /^0-inputs\/(?:.*\/)?([^/]+)\.md$/.exec(selectedFile.relPath || "");
+    const missing = doc && /^file not available: /.test(error);
+    const gone = missing && selectedFile.citation;
     return (
       <div className="md-scroll" ref={scrollRef}>
         {navHeader}
         <div className="md-empty">
-          <p className="error-text">Couldn't read file: {error}</p>
+          {gone ? (
+            <p className="md-file-gone">
+              The text this cites, from “{doc[1]}”, is no longer in the
+              vault. Ask again in chat for citations from what is loaded now.
+            </p>
+          ) : (
+            <p className="error-text">
+              Couldn't read file: {missing ? `file not available: ${doc[1]}` : error}
+            </p>
+          )}
         </div>
       </div>
     );
@@ -4181,10 +6414,10 @@ function MarkdownPreview({
         <InputFileView
           relPath={rel}
           content={content}
-          facts={runFacts || []}
+          facts={effectiveFacts}
           onNavigateToFact={onNavigate}
           runId={selectedFile.runId}
-          soleInputFile={soleInputFile}
+          soleInputFile={effectiveSole}
           citedChunkOffset={selectedFile.chunkOffset}
           citedChunkLen={selectedFile.chunkLen}
         />
@@ -4261,19 +6494,61 @@ function MarkdownPreview({
     );
   }
   if (runsCount === 0 && inputsCount === 0) {
+    // First-file expectation-setting. The CTA alone told the
+    // user what to DO but nothing about what works, where their file is
+    // processed, or how long before it's useful — three unknowns a
+    // cold-start user has to discover by trying. Each line answers one,
+    // and each is sourced rather than asserted: the formats + cap come
+    // from validateInputs (the same whitelist that would reject the
+    // drop), the privacy line from the live mode, and the timing line
+    // states the real two-stage shape (fast = searchable in seconds,
+    // full = extraction afterwards) instead of a single vague wait.
     return (
-      <div className="md-empty">
-        <h3>Ready when you are.</h3>
+      <div className="md-empty" data-testid="vault-empty-state">
+        <h3>Your vault is empty.</h3>
         <p>
-          Add files in the <strong>middle pane</strong>, then run the pipeline.
-          Outputs will appear here.
+          Drag files or folders here (or use the button below) to add them —
+          they're ingested automatically and their extracted data appears here.
         </p>
+        <ul className="vault-empty-expectations">
+          <li data-testid="vault-empty-formats">
+            <strong>What works:</strong>{" "}
+            {ACCEPTED_FAMILIES.join(", ")} — up to {MAX_FILE_SIZE_TEXT} each.
+          </li>
+          <li data-testid="vault-empty-privacy">
+            <strong>Where it's processed:</strong>{" "}
+            {mode === "tee"
+              ? "in Private Cloud — the file's text and images are sent over an encrypted connection to an attested secure enclave (Tinfoil) to be processed. Your vault is stored on this Mac."
+              : "on this Mac, in Local mode — nothing leaves your machine."}
+          </li>
+          <li data-testid="vault-empty-timing">
+            <strong>How long:</strong> a short file is searchable in chat within
+            seconds. Extracting facts, entities and patterns keeps running after
+            that, and the vault fills in as it goes.
+          </li>
+        </ul>
+        <button
+          type="button"
+          className="vault-empty-add-btn"
+          onClick={onAddFile}
+        >
+          Add Files or Folders
+        </button>
       </div>
     );
   }
   return (
     <div className="md-empty">
-      <p>Select a run on the left to browse its output.</p>
+      <p>Navigate the vault items on the left</p>
+      <p>or</p>
+      <p>drag files or folders here to add them to the vault</p>
+      <button
+        type="button"
+        className="vault-empty-add-btn"
+        onClick={onAddFile}
+      >
+        Add Files or Folders
+      </button>
     </div>
   );
 }
@@ -4363,37 +6638,134 @@ function AttestationModal({ attestation, checking, onRecheck, onClose }) {
 /**
  * Single source of truth for the run-row chip's percentage.
  *
- * Issue #209 — DO NOT inline this formula at the call site, and DO NOT
- * source pct from anywhere other than displayDone/total. The chip
- * renders one string ("X% completed (Y / Z calls)") and the X must
- * always equal round(Y/Z*100). When this helper is the only place pct
- * is computed, the chip and the bar can't drift apart.
- *
- * Pre-#209 there was a `bar_position` field emitted by the python
- * tracker (= `tracker.completed_calls / est_calls`) that drove the
- * bar's pct independently of the chip's count. It diverged from
- * rust's leaf count on retry-storm runs and produced "50% completed
- * (22 / 42 calls)". The cleanup removed `bar_position` from the
- * payload entirely; this helper has only one input source and no
- * fallback path that could accidentally re-introduce drift.
+ * DO NOT inline this formula at the call site, and DO NOT source pct
+ * from anywhere other than the tick's `done / total`. The bar fill
+ * and the chip text both render this one value, so they can't drift
+ * apart (when the bar read python's `bar_position` while the chip read
+ * rust's leaf count, it shipped "50% completed (22 / 42 calls)").
  *
  * Inputs:
- *   status      run.status — "completed" forces 100.
- *   stage       run.progress.stage — "done" also forces 100 (the
- *               runner emits this on natural completion before the
- *               status flips).
- *   displayDone the clamped leaf count from rust derivation.
- *   total       the python tracker's est_calls sum (denominator).
+ *   status    run.status — "completed" forces 100.
+ *   stage     run.progress.stage — "done" also forces 100 (the runner
+ *             emits this on natural completion before the status flips).
+ *   fraction  the tick's done / total, or null before the first tick.
  *
  * Output: integer in [0, 100]. Capped at 99 mid-run so the bar can't
- * read 100% before the runner declares done. Returns 0 when total === 0
- * (pre-tick window before the first progress_tick lands).
+ * read 100% before the runner declares done. Returns 0 when fraction
+ * is null (pre-tick window before the first progress_tick lands).
  */
-export function progressChipPct({ status, stage, displayDone, total }) {
+export function progressChipPct({ status, stage, fraction }) {
   if (status === "completed" || stage === "done") return 100;
-  if (total <= 0) return 0;
-  if (displayDone >= total) return 99;
-  return Math.min(99, Math.round((displayDone / total) * 100));
+  if (fraction == null) return 0;
+  return Math.min(99, Math.round(fraction * 100));
+}
+
+// The live progress of one running or paused job: stage, bar, task counts,
+// elapsed and ETA. The jobs list's row renders it whole. The vault tree
+// renders the same component `compact` (the bar, then elapsed + ETA) under a
+// loading file and under Extracted data while consolidation runs, so the two
+// surfaces share one bar, one percent and one set of formatters. It reads the
+// 1Hz clock itself, so a tick re-renders the bars and nothing around them.
+export function RunProgress({ run, reducedMotion, compact = false }) {
+  // Live-ticking elapsed comes from the shared 1Hz clock, subscribed
+  // only while this bar genuinely needs it — a running run without a
+  // backend duration_ms yet (the pre-cycle_start window; see
+  // liveElapsedMs). Any other bar reads a frozen snapshot, so it neither
+  // re-renders each second nor keeps the interval alive.
+  // The clock also runs while a time remaining is counting down, and stops
+  // once it has run out: the label then holds until the next tick.
+  const nowMs = useNowMs(
+    run.status === "running" &&
+      (!Number.isFinite(run.duration_ms) || liveEtaSeconds(run, Date.now()) > 0),
+  );
+  const done = run.progress?.completed || 0;
+  const finished = run.status === "completed" || run.progress?.stage === "done";
+  // `done` and `total` come from one tracker snapshot, which keeps
+  // done < total while any stage is in flight. Older runs (numerator
+  // from the leaf count) can still show done >= total; an unfinished
+  // run then reads one call short of done — the estimate grows to
+  // hold the work rather than the count being clipped to it.
+  const rawTotal = run.progress?.total || 0;
+  const total =
+    rawTotal > 0 && !finished ? Math.max(rawTotal, done + 1) : rawTotal;
+  const retries = run.progress?.retries || 0;
+  const elapsedLabel = fmtElapsed(liveElapsedMs(run, nowMs));
+  // ───────────────────────────────────────────────────────────────────
+  // INVARIANTS — DO NOT BREAK
+  // ───────────────────────────────────────────────────────────────────
+  // The chip renders `${pct}% completed (${done} / ${total} estimated
+  // tasks[, +${retries} retries])` and the bar fill is `${pct}%`.
+  //
+  //   1. ONE pct: `progressChipPct` is the single source for both the
+  //      bar width and the chip text. Don't inline a divide, don't read
+  //      pct from another field (`bar_position` stays out).
+  //   2. Honest counts: the chip's `done / total` are the tick's own
+  //      numbers (one tracker snapshot), never clipped to each other.
+  //   3. Never done early: while running pct < 100 and done < total.
+  //   4. pct === round(done / total * 100) of the same tick's counts.
+  //      When the estimate's total grows, the bar steps back with it.
+  //
+  // App.test.jsx parses the rendered chip and checks all four.
+  // ───────────────────────────────────────────────────────────────────
+  const fraction = total > 0 && !finished ? done / total : null;
+  const pct = progressChipPct({
+    status: run.status,
+    stage: run.progress?.stage,
+    fraction,
+  });
+  const stageLabel =
+    STAGE_LABELS[run.progress?.stage] || run.progress?.stage || "";
+  const etaSeconds = liveEtaSeconds(run, nowMs || Date.now());
+  const etaLabel =
+    run.status === "running" && etaSeconds !== null && etaSeconds <= 0
+      ? ETA_PAST_LABEL
+      : formatEta(etaSeconds);
+
+  return (
+    <div className="run-progress">
+      {/* Issue #161 layout: stage on its own line, progress bar,
+          then two stacked detail lines (counts on top, elapsed +
+          ETA below). The previous one-line "stage · pct · elapsed
+          · ETA" jammed too much into a narrow sidebar. */}
+      {!compact && <div className="progress-stage">{stageLabel}</div>}
+      <div className="progress-track">
+        <div
+          className={`progress-fill progress-fill-${run.status} mode-${
+            run.mode || "local"
+          }${run.status === "running" && !reducedMotion ? " is-running" : ""}`}
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      <div className="progress-detail">
+        {!compact && (
+          <span
+            className="progress-counts"
+            title={
+              retries > 0
+                ? `${retries} retry call${retries === 1 ? "" : "s"} ` +
+                  `not counted toward leaves (load backoff, halve ` +
+                  `cascade intermediates, sample iterations, ` +
+                  `reasoning-off retries). The X / Y count is productive ` +
+                  `leaves on both sides.`
+                : undefined
+            }
+          >
+            {pct}% completed
+            {total > 0 ? ` (${done} / ${total} estimated tasks` : ""}
+            {total > 0 && retries > 0 ? `, +${retries} retries` : ""}
+            {total > 0 ? ")" : ""}
+          </span>
+        )}
+        {(elapsedLabel || etaLabel) && (
+          <span className="progress-elapsed">
+            {elapsedLabel ? `Elapsed ${elapsedLabel}` : ""}
+            {elapsedLabel && etaLabel ? " " : ""}
+            {etaLabel ? `(${etaLabel})` : ""}
+          </span>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function RunRow({
@@ -4403,7 +6775,6 @@ function RunRow({
   current,
   isPausing,
   isResuming,
-  nowMs,
   reducedMotion,
   onSelect,
   onPause,
@@ -4411,53 +6782,16 @@ function RunRow({
   onCancel,
   onDelete,
 }) {
-  const total = run.progress?.total || 0;
-  const done = run.progress?.completed || 0;
-  // Defensive clamp: rust-derived `done` counts LEAF end events
-  // (issue #209). There's a transient window between a parent's `end`
-  // landing and its child retry's `begin` landing where the parent
-  // briefly looks like a leaf — `done` could outpace `total` until the
-  // child's begin demotes the parent. Clamp on the display side so the
-  // chip never reads `100 / 42`. The leaf-count math is the real fix;
-  // this is belt-and-suspenders.
-  const displayDone = total > 0 ? Math.min(done, total) : done;
+  // Live-ticking elapsed comes from the shared 1Hz clock, subscribed
+  // only while this row genuinely needs it — a running run without a
+  // backend duration_ms yet (the pre-cycle_start window; see
+  // liveElapsedMs). Any other row reads a frozen snapshot, so it neither
+  // re-renders each second nor keeps the interval alive.
+  const nowMs = useNowMs(
+    run.status === "running" && !Number.isFinite(run.duration_ms),
+  );
   const retries = run.progress?.retries || 0;
-  const etaSeconds = run.progress?.eta_seconds;
   const elapsedLabel = fmtElapsed(liveElapsedMs(run, nowMs));
-  // ───────────────────────────────────────────────────────────────────
-  // INVARIANT — DO NOT BREAK (issue #209)
-  // ───────────────────────────────────────────────────────────────────
-  // The chip text below renders ONE string: `${pct}% completed
-  // (${displayDone} / ${total} calls[, +${retries} retries])`. The
-  // user reads this as a single fact stated two ways. The `pct` and
-  // the `(displayDone / total)` MUST be the same fraction. If they
-  // can differ, the UI lies (we shipped "50% completed (22 / 42 calls)"
-  // for months — pre-#209 the bar pulled from python's `bar_position`
-  // and the chip text from rust's leaf count, two independent
-  // numerators feeding one string).
-  //
-  // Hard rule when changing this block:
-  //   pct === Math.round(displayDone / total * 100)
-  //   (modulo the [0, 99] clamp + the explicit 100 for done state)
-  //
-  // `progressChipPct` is the SINGLE source of the bar's percentage —
-  // call it from both the bar-fill width and the chip text. Don't
-  // inline a divide here, don't pull pct from any other field, don't
-  // add a fallback that reads a separate "convenient" pre-computed
-  // value (the cleanup removed `bar_position` from the payload to
-  // make this impossible). The DOM-parsing test in App.test.jsx
-  // (`chip pct always equals round(done/total*100)`) will fail
-  // loudly if the bar and chip diverge.
-  // ───────────────────────────────────────────────────────────────────
-  const pct = progressChipPct({
-    status: run.status,
-    stage: run.progress?.stage,
-    displayDone,
-    total,
-  });
-  const stageLabel =
-    STAGE_LABELS[run.progress?.stage] || run.progress?.stage || "";
-  const etaLabel = formatEta(etaSeconds);
   const statusLabel = STATUS_LABELS[run.status] || run.status || "";
 
   return (
@@ -4468,7 +6802,7 @@ function RunRow({
       } ${selected ? "selected" : ""} ${current ? "current" : ""}`}
       onClick={(e) => onSelect(e)}
     >
-      {/* Two-line entry (director layout, shared with the chat picker):
+      {/* Two-line entry (human layout, shared with the chat picker):
           line 1 = creation date (left) + the immutable #<4-letter id>
           pinned top-right, ALWAYS shown; line 2 = the renameable name /
           alias, secondary. The perma-id is primary and survives rename
@@ -4490,10 +6824,16 @@ function RunRow({
           className="run-title"
           title={(run.inputs || []).join("\n")}
         >
-          {alias || runTitle(run)}
+          {alias || run.title || runTitle(run)}
         </span>
       </div>
       <div className="run-meta">
+        {/* Per-row job-type badge (#1064): the left panel lists every job
+            kind, so each row says what it is — Pipeline / Chat / Attestation
+            / Local Cache Warmup. */}
+        <span className={`job-type-badge job-kind-${run.job_kind || "pipeline"}`}>
+          {run.job_label || "Pipeline"}
+        </span>
         <span
           className={`status-badge status-${
             isPausing ? "pausing" : isResuming ? "resuming" : run.status || "unknown"
@@ -4502,9 +6842,9 @@ function RunRow({
           {isPausing ? "Pausing…" : isResuming ? "Resuming…" : statusLabel}
         </span>
         {/* The "running" time sits next to the status badge. It reuses
-            the SAME live-elapsed value rendered under the progress bar
-            (elapsedLabel, computed once above from
-            liveElapsedMs(run, nowMs)) — one clock, not two. Running ==
+            the SAME live-elapsed value RunProgress renders under the bar
+            (fmtElapsed(liveElapsedMs(run, nowMs)) on the one shared
+            clock) — one clock, not two. Running ==
             elapsed by construction, ticking on the same 1Hz wallclock,
             hour-rolled "Hh Mm Ss" (issue #586). Finished runs fall back
             to duration_ms through liveElapsedMs; null → "—". */}
@@ -4555,47 +6895,7 @@ function RunRow({
         </div>
       )}
       {(run.status === "running" || run.status === "paused") && (
-        <div className="run-progress">
-          {/* Issue #161 layout: stage on its own line, progress bar,
-              then two stacked detail lines (counts on top, elapsed +
-              ETA below). The previous one-line "stage · pct · elapsed
-              · ETA" jammed too much into a narrow sidebar. */}
-          <div className="progress-stage">{stageLabel}</div>
-          <div className="progress-track">
-            <div
-              className={`progress-fill progress-fill-${run.status} mode-${
-                run.mode || "local"
-              }${run.status === "running" && !reducedMotion ? " is-running" : ""}`}
-              style={{ width: `${pct}%` }}
-            />
-          </div>
-          <div className="progress-detail">
-            <span
-              className="progress-counts"
-              title={
-                retries > 0
-                  ? `${retries} retry call${retries === 1 ? "" : "s"} ` +
-                    `not counted toward leaves (load backoff, halve ` +
-                    `cascade intermediates, sample iterations, ` +
-                    `reasoning-off retries). The X / Y count is productive ` +
-                    `leaves on both sides.`
-                  : undefined
-              }
-            >
-              {pct}% completed
-              {total > 0 ? ` (${displayDone} / ${total} estimated calls` : ""}
-              {total > 0 && retries > 0 ? `, +${retries} retries` : ""}
-              {total > 0 ? ")" : ""}
-            </span>
-            {(elapsedLabel || etaLabel) && (
-              <span className="progress-elapsed">
-                {elapsedLabel ? `Elapsed ${elapsedLabel}` : ""}
-                {elapsedLabel && etaLabel ? " " : ""}
-                {etaLabel ? `(${etaLabel})` : ""}
-              </span>
-            )}
-          </div>
-        </div>
+        <RunProgress run={run} reducedMotion={reducedMotion} />
       )}
       {run.error && (
         <div
@@ -4604,9 +6904,25 @@ function RunRow({
               ? "run-note"
               : "run-error"
           }
-          title={run.error}
+          title={String(run.error).split("\n")[0].slice(0, 200)}
         >
           {String(run.error).split("\n")[0]}
+        </div>
+      )}
+      {run.job_kind === "attestation" && !run.error && (
+        <div
+          className={run.status === "failed" ? "run-error" : "run-note"}
+          title={
+            run.status === "completed"
+              ? "TEE enclave attestation verified — every backend the config routes to was proven."
+              : undefined
+          }
+        >
+          {run.status === "completed"
+            ? "✓ Attestation verified"
+            : run.status === "failed"
+              ? "✗ Attestation failed"
+              : `Attestation ${run.status}`}
         </div>
       )}
       {(run.warnings?.cap_hits > 0
@@ -4616,12 +6932,15 @@ function RunRow({
         || run.warnings?.timeouts > 0
         || run.warnings?.parse_errors > 0
         || run.warnings?.sampled > 0
-        || run.warnings?.failed > 0) && (() => {
+        || run.warnings?.failed > 0
+        || run.warnings?.not_embedded > 0) && (() => {
         // Counts only the ⚠-firing leaves: actual failures +
         // input_overflow + sampled (sizing retry that dropped
         // inputs). `success_empty` and `success_reasoning_off`
         // are caveat-yellow but DATA-COMPLETE — they don't fire
         // the ⚠ icon and don't count toward the run badge.
+        // `not_embedded` counts records, not calls: content the run
+        // could not put in the search index.
         const cap = run.warnings.cap_hits || 0;
         const empty = run.warnings.empty_responses || 0;
         const intr = run.warnings.interrupted || 0;
@@ -4630,8 +6949,9 @@ function RunRow({
         const perr = run.warnings.parse_errors || 0;
         const samp = run.warnings.sampled || 0;
         const failed = run.warnings.failed || 0;
+        const notEmbedded = run.warnings.not_embedded || 0;
         const total = (
-          cap + empty + intr + over + tout + perr + samp + failed
+          cap + empty + intr + over + tout + perr + samp + failed + notEmbedded
         );
         const parts = [];
         if (cap) parts.push(`${cap} hit output cap`);
@@ -4642,15 +6962,16 @@ function RunRow({
         if (perr) parts.push(`${perr} parse error${perr === 1 ? "" : "s"}`);
         if (samp) parts.push(`${samp} succeeded with reduced inputs`);
         if (failed) parts.push(`${failed} failed`);
+        if (notEmbedded) parts.push(`${notEmbedded} not added to search`);
         return (
           <div
             className="run-warning"
             title={
-              `${total} LLM call(s) flagged. Open the run (click ⋯) ` +
-              `for per-call detail.`
+              `${parts.join(", ")}. Open the run (click ⋯) ` +
+              `for per-task detail.`
             }
           >
-            ⚠ {total} call{total === 1 ? "" : "s"} flagged —
+            ⚠ {total} task{total === 1 ? "" : "s"} flagged —
             {" "}results may be incomplete
           </div>
         );
@@ -4685,7 +7006,15 @@ function RunRow({
   );
 }
 
-function ConfirmDialog({ title, message, confirmLabel, onConfirm, onCancel }) {
+function ConfirmDialog({
+  title,
+  message,
+  confirmLabel,
+  cancelLabel = "No, keep it",
+  focusCancel = false,
+  onConfirm,
+  onCancel,
+}) {
   // Escape closes the dialog — matches the Wizard / Attestation modals.
   useEffect(() => {
     const onKey = (e) => {
@@ -4703,8 +7032,13 @@ function ConfirmDialog({ title, message, confirmLabel, onConfirm, onCancel }) {
         <h2>{title}</h2>
         <p>{message}</p>
         <div className="modal-actions">
-          <button type="button" className="btn-secondary" onClick={onCancel}>
-            No, keep it
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={onCancel}
+            autoFocus={focusCancel}
+          >
+            {cancelLabel}
           </button>
           <button
             type="button"
@@ -4725,7 +7059,7 @@ function ConfirmDialog({ title, message, confirmLabel, onConfirm, onCancel }) {
 // the rightmost stop (Raw Inputs) crosses the trust boundary and is
 // gated behind an explicit acknowledgement.
 function PrivacyLevelModal({
-  counts, runCount, privacyLevel, setPrivacyLevel,
+  counts, privacyLevel, setPrivacyLevel,
   exportDir, onPickDir, onExport, onCancel,
 }) {
   const [rawAck, setRawAck] = useState(false);
@@ -4755,7 +7089,6 @@ function PrivacyLevelModal({
         <p className="modal-lead">
           Filter your personal data before sharing with other apps,
           people, or AI agents.
-          {runCount > 1 ? ` Applies to all ${runCount} selected runs.` : ""}
         </p>
 
         <div className="privacy-bar">
@@ -5022,6 +7355,56 @@ function fmtNum(n) {
   return Number(n).toLocaleString();
 }
 
+// A count from our chars/3 estimator reads "~N" (zero included); the
+// provider's own count reads plain; a count nobody recorded reads "—".
+function fmtTokens(n, estimated) {
+  if (n === null || n === undefined) return "—";
+  return estimated ? `~${fmtNum(n)}` : fmtNum(n);
+}
+
+const ESTIMATE_TITLE =
+  "~ = estimated from text length (chars/3); plain = the provider's count";
+
+// The per-call prompt / payload / reasoning cells. `success` stays null
+// until the call's end event lands, so every count on such a row is still
+// an estimate. After the end, a prompt is an estimate only when the
+// provider never reported one. The payload / reasoning split is exact only
+// when the provider reported it ("api"). An "estimated" split is chars/3 of
+// the visible text with reasoning = completion minus that, clamped at 0;
+// older "streamed" logs counted reasoning text by chars/3 too. With usage
+// but no split recorded (no visible text), the split is unknown.
+export function callTokenCells(c) {
+  const running = c.success === null;
+  const prompt = fmtTokens(
+    c.prompt_tokens, running || c.prompt_tokens_estimated === true,
+  );
+  const src = c.reasoning_tokens_source;
+  if (running || src === "estimated" || src === "streamed") {
+    return {
+      prompt,
+      payload: fmtTokens(c.content_tokens, true),
+      reasoning: fmtTokens(c.reasoning_tokens, true),
+    };
+  }
+  if (src === "api") {
+    return {
+      prompt,
+      payload: fmtTokens(c.content_tokens, false),
+      reasoning: fmtTokens(c.reasoning_tokens, false),
+    };
+  }
+  if (c.completion_tokens) {
+    return { prompt, payload: "—", reasoning: "—" };
+  }
+  // No provider usage: a positive payload is chars/3 of the returned text;
+  // a zero can't tell no text from a couple of characters.
+  return {
+    prompt,
+    payload: c.content_tokens ? fmtTokens(c.content_tokens, true) : "—",
+    reasoning: "—",
+  };
+}
+
 // Module-level cache: pin per-call duration_ms for aborted calls
 // (#617). Backend's per-call materializer + overlay_live_token_state
 // re-stamps duration_ms = now - started_at_iso for in-flight
@@ -5072,7 +7455,13 @@ export function _resetFrozenAbortedCacheForTests() {
 // Dense rows: one row per call, retry chains collapse to the FIRST
 // attempt and expand on click. Per-stage summary shows outcome buckets
 // + cached vs non-cached + drop counts.
-export function RunDetailsModal({ runId, run, nowMs, onClose }) {
+export function RunDetailsModal({ runId, run, alias = "", onClose }) {
+  // See RunRow: subscribe to the shared 1Hz clock only while the run
+  // needs a live-ticking elapsed, so the modal doesn't re-render (or
+  // hold the interval open) once a backend duration_ms exists.
+  const nowMs = useNowMs(
+    run?.status === "running" && !Number.isFinite(run?.duration_ms),
+  );
   const [stats, setStats] = useState(null);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -5145,7 +7534,7 @@ export function RunDetailsModal({ runId, run, nowMs, onClose }) {
     let cancelled = false;
     if (!silent) setLoading(true);
     setError(null);
-    invoke("read_run_llm_stats", { runId })
+    invokeRead("read_run_llm_stats", { runId })
       .then((r) => {
         if (cancelled) return;
         const frozen = freezeAbortedCallDurations(r, runId);
@@ -5330,8 +7719,10 @@ export function RunDetailsModal({ runId, run, nowMs, onClose }) {
   const statusTag = run?.status === "running"
     ? "[RUNNING] · Elapsed: "
     : "";
+  // Which job this is, named as its jobs-list row names it, so the window
+  // reads on its own when opened from the vault tree with the list closed.
   const headerLabel = run
-    ? `${run.short_id ? `#${run.short_id}` : run.run_id} — ${statusTag}${run.status === "running" ? "" : (run.status || "?") + " · "}${elapsedHeader || "—"}`
+    ? `${alias || run.title || runTitle(run)} — ${run.short_id ? `#${run.short_id}` : run.run_id} — ${statusTag}${run.status === "running" ? "" : (run.status || "?") + " · "}${elapsedHeader || "—"}`
     : runId;
 
   // Issue #105 v3 follow-up #2: render LEAVES, not chain roots.
@@ -5500,11 +7891,23 @@ export function RunDetailsModal({ runId, run, nowMs, onClose }) {
             Failed to load stats: {error}
           </p>
         )}
-        {!loading && !error && !stats && (
+        {!loading && !error && !stats && !run?.tasks?.length && (
           <p className="field-hint">
-            No LLM calls have landed yet for this run — per-call detail
+            No LLM tasks have landed yet for this run — per-task detail
             will appear as the pipeline progresses.
           </p>
+        )}
+        {/* #1064: non-LLM jobs (prewarm, attestation) have no LLM-call
+            stats — surface their stages + descriptions from the record. */}
+        {run?.tasks?.length > 0 && <JobStagesSection run={run} />}
+        {/* #1185: an attestation job persists its full panel-shaped result
+            in `debug`; render the SAME AttestationPanel the attestation
+            button shows, for this historical run. No `onRecheck` — a stored
+            record is read-only, not a live re-verify. */}
+        {run?.job_kind === "attestation" && run?.debug && (
+          <section className="run-details-section">
+            <AttestationPanel status={run.debug} checking={false} />
+          </section>
         )}
         {/* Run summary header (#165): always-visible at the top of
             the modal, above the cache hit-rate line. Renders even
@@ -5590,26 +7993,26 @@ export function RunDetailsModal({ runId, run, nowMs, onClose }) {
             </section>
             <section className="run-details-section">
               <h3>
-                Per-call ({calls.length} call{calls.length === 1 ? "" : "s"}
+                Per-task ({calls.length} task{calls.length === 1 ? "" : "s"}
                 {leafOrder.length !== calls.length
                   ? `, ${leafOrder.length} chain${leafOrder.length === 1 ? "" : "s"}`
                   : ""})
               </h3>
               {calls.length === 0 ? (
-                <p className="field-hint">No calls recorded yet.</p>
+                <p className="field-hint">No tasks recorded yet.</p>
               ) : (
                 <div className="run-details-calls">
                   <table>
                     <thead>
                       <tr>
-                        <th>call</th>
+                        <th>task</th>
                         <th>stage</th>
                         <th>name</th>
                         <th>model</th>
                         <th>outcome</th>
-                        <th className="numeric">prompt</th>
-                        <th className="numeric" title="completion content tokens (= completion − reasoning)">payload</th>
-                        <th className="numeric" title="reasoning tokens (api / streamed / estimated). payload + reasoning = completion by construction">reasoning</th>
+                        <th className="numeric" title={ESTIMATE_TITLE}>prompt</th>
+                        <th className="numeric" title={`completion content tokens. ${ESTIMATE_TITLE}`}>payload</th>
+                        <th className="numeric" title={`reasoning tokens. ${ESTIMATE_TITLE}`}>reasoning</th>
                         <th className="numeric" title="time between request-start and first-token-received (ms / s)">wait time</th>
                         <th className="numeric">dur</th>
                         <th>cache hit</th>
@@ -5641,6 +8044,9 @@ export function RunDetailsModal({ runId, run, nowMs, onClose }) {
                           .filter((c) => c.success === false).length;
                         const embTokenSum = embCalls
                           .reduce((a, c) => a + (c.prompt_tokens || 0), 0);
+                        const embTokenSumEstimated = embCalls.some(
+                          (c) => c.success === null || c.prompt_tokens_estimated === true,
+                        );
                         let embHeaderDone = false;
                         const embHeaderRow = () => (
                           <tr
@@ -5649,8 +8055,8 @@ export function RunDetailsModal({ runId, run, nowMs, onClose }) {
                             className="run-details-call-row chain-leaf embeddings-parent-row"
                             onClick={() => toggleChain(EMB_KEY)}
                             title={embExpanded
-                              ? "Click to collapse embedding calls"
-                              : `Click to expand ${embCalls.length} embedding calls`}
+                              ? "Click to collapse embedding tasks"
+                              : `Click to expand ${embCalls.length} embedding tasks`}
                           >
                             <td>{embExpanded ? "▾ " : "▸ "}
                               {`embeddings (${embCalls.length})`}</td>
@@ -5664,7 +8070,7 @@ export function RunDetailsModal({ runId, run, nowMs, onClose }) {
                               <span className="outcome-cell-content">
                                 <span className="embeddings-parent-stats">
                                   {embPassed} passed / {embFailed} failed
-                                  {" · "}{fmtNum(embTokenSum)} tok
+                                  {" · "}{fmtTokens(embTokenSum, embTokenSumEstimated)} tok
                                 </span>
                               </span>
                             </td>
@@ -5741,6 +8147,7 @@ export function RunDetailsModal({ runId, run, nowMs, onClose }) {
                           const outcomeKey = skipOverride.has(c.call_id)
                             ? "skipped"
                             : c.outcome;
+                          const tok = callTokenCells(c);
                           const isLeafRow = idx === 0;
                           const detailsOpen = expandedDetails.has(c.call_id);
                           // Two independent cache facts on each row,
@@ -5876,12 +8283,12 @@ export function RunDetailsModal({ runId, run, nowMs, onClose }) {
                                       type="button"
                                       className="run-details-skip-btn"
                                       title={
-                                        "Skip this call. Terminal — the call "
+                                        "Skip this task. Terminal — the task "
                                         + "is given up on (no retry). The "
                                         + "stage proceeds with whatever the "
-                                        + "missing call would have produced."
+                                        + "missing task would have produced."
                                       }
-                                      aria-label="Skip this call"
+                                      aria-label="Skip this task"
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         setSkipOverride((prev) => {
@@ -5909,9 +8316,9 @@ export function RunDetailsModal({ runId, run, nowMs, onClose }) {
                                   ) : null}
                                 </span>
                               </td>
-                              <td className="numeric">{fmtNum(c.prompt_tokens)}</td>
-                              <td className="numeric">{fmtNum(c.content_tokens)}</td>
-                              <td className="numeric">{fmtNum(c.reasoning_tokens)}</td>
+                              <td className="numeric">{tok.prompt}</td>
+                              <td className="numeric">{tok.payload}</td>
+                              <td className="numeric">{tok.reasoning}</td>
                               {/* Wait = request-start → first-token. '—'
                                   for rows with no clean wire-call wait
                                   signal: cache hits never touched the wire;
@@ -6051,7 +8458,7 @@ export function RunDetailsModal({ runId, run, nowMs, onClose }) {
                                   className="run-details-detail-toggle"
                                   aria-expanded={detailsOpen}
                                   aria-label={detailsOpen ? "Collapse details" : "Expand details"}
-                                  title={detailsOpen ? "Hide call details" : "Show call details"}
+                                  title={detailsOpen ? "Hide task details" : "Show task details"}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     toggleDetails(c.call_id);
@@ -6178,6 +8585,19 @@ function CallDetailPanel({ call, chainTry, chainLength }) {
           </div>
         ))}
       </dl>
+      {/* #1185: a chat tool-dispatch row (web_search / retrieval) carries
+          its content-free diagnostics here — result counts, junk/degenerate/
+          tied drops, per-lookup shape, and a web failure REASON (missing_key
+          vs request_failed) so a fail-soft empty is legible. Numerics only,
+          no vault content. */}
+      {ex.chat_diag ? (
+        <div className="run-details-detail-diag">
+          <h4>tool diagnostics</h4>
+          <pre className="run-details-detail-diag-body">
+            {JSON.stringify(ex.chat_diag, null, 2)}
+          </pre>
+        </div>
+      ) : null}
       {err ? (
         <div className="run-details-detail-error">
           <h4>error</h4>
@@ -6188,14 +8608,18 @@ function CallDetailPanel({ call, chainTry, chainLength }) {
             preClassName="run-details-detail-error-tb"
           />
         </div>
-      ) : (c.success === false && c.llm_status) ? (
-        // A no-exception kernel failure: the `from_status` path finalizes
+      ) : (c.success === false && c.llm_status
+            && c.llm_status !== "ABORTED" && c.llm_status !== "SKIPPED") ? (
+        // A no-exception kernel FAILURE: the `from_status` path finalizes
         // success=false WITHOUT raising, so `error` is null and there's no
         // traceback (injected or real LOAD / OTHER / TIMEOUT_WITH_TOKENS /
         // PARSE_ERROR). The kernel still categorized the outcome in
         // `llm_status`, so surface it in the same red block rather than
         // rendering an empty panel — the row's outcome column carries the
         // load/sizing label, this names the kernel status behind it (#963).
+        // ABORTED / SKIPPED are excluded: a cooperative pause/skip is not a
+        // failure (its outcome pill already renders neutral-grey), so it must
+        // never paint this red block.
         <div className="run-details-detail-error">
           <h4>error</h4>
           <div><code>{c.llm_status}</code></div>
@@ -6441,12 +8865,25 @@ export function IgnoredFilesModal({ data, onClose }) {
   // batch still reads "N files ignored" — unchanged from before
   // duplicates were surfaced here.
   const fileWord = (k) => `${k} file${k === 1 ? "" : "s"}`;
+  const folderWord = (k) => `${k} folder${k === 1 ? "" : "s"}`;
+  const linkWord = (k) => `${k} link${k === 1 ? "" : "s"}`;
   const dupeCount = items.filter((r) => r.reason === "already imported").length;
-  const ignoredCount = items.length - dupeCount;
+  // A folder walk reports a skipped folder as one row, and a link as a
+  // link (kind), whatever it points to.
+  const ignoredFolders = items.filter((r) => r.kind === "folder").length;
+  const ignoredLinks = items.filter((r) => r.kind === "link").length;
+  const ignoredFiles = items.length - dupeCount - ignoredFolders - ignoredLinks;
+  const ignoredText = [
+    ignoredFolders && folderWord(ignoredFolders),
+    ignoredFiles && fileWord(ignoredFiles),
+    ignoredLinks && linkWord(ignoredLinks),
+  ]
+    .filter(Boolean)
+    .join(", ");
   const title = [
     folder && imported && `${fileWord(imported)} imported`,
     dupeCount && `${fileWord(dupeCount)} already imported`,
-    ignoredCount && `${fileWord(ignoredCount)} ignored`,
+    ignoredText && `${ignoredText} ignored`,
   ]
     .filter(Boolean)
     .join(", ");
@@ -6469,7 +8906,7 @@ export function IgnoredFilesModal({ data, onClose }) {
           </button>
         </div>
         <p className="modal-lead">
-          These files weren&apos;t added to the staging list. Hover a row
+          These weren&apos;t added to the staging list. Hover a row
           to see the full path.
         </p>
         <div className="ignored-files-body">
@@ -6479,8 +8916,11 @@ export function IgnoredFilesModal({ data, onClose }) {
                 {reason} <span className="ignored-files-count">({items.length})</span>
               </h3>
               <ul>
-                {items.map(({ path }) => (
-                  <li key={path} title={path}>{basename(path) || path}</li>
+                {items.map(({ path, kind }) => (
+                  <li key={path} title={path}>
+                    {basename(path) || path}
+                    {kind === "folder" ? "/" : ""}
+                  </li>
                 ))}
               </ul>
             </section>

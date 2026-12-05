@@ -39,12 +39,12 @@ from pathlib import Path
 import pytest
 
 
-from engine import llm
+from engine import llm_log
 from engine import runner
+from engine.run_stats import _materialize_calls_from_jsonl
 from engine.runner import (
     _bootstrap_completed_from_jsonl,
     _bootstrap_per_stage_from_jsonl,
-    _materialize_calls_from_jsonl,
 )
 
 
@@ -63,27 +63,27 @@ class TestBootstrapCallIdCounter:
 
     @pytest.fixture(autouse=True)
     def _reset(self):
-        llm.reset_stat_records()
-        llm.set_calls_jsonl_path(None)
+        llm_log.reset_stat_records()
+        llm_log.set_calls_jsonl_path(None)
         yield
-        llm.set_calls_jsonl_path(None)
-        llm.reset_stat_records()
+        llm_log.set_calls_jsonl_path(None)
+        llm_log.reset_stat_records()
 
     def test_no_path_returns_zero(self):
         # Default state — no jsonl path set, counter untouched.
-        assert llm.bootstrap_call_id_counter_from_jsonl() == 0
+        assert llm_log.bootstrap_call_id_counter_from_jsonl() == 0
 
     def test_missing_file_returns_zero(self, tmp_path):
         p = tmp_path / "llm-calls.jsonl"
-        llm.set_calls_jsonl_path(p)
+        llm_log.set_calls_jsonl_path(p)
         assert not p.exists()
-        assert llm.bootstrap_call_id_counter_from_jsonl() == 0
+        assert llm_log.bootstrap_call_id_counter_from_jsonl() == 0
 
     def test_empty_file_returns_zero(self, tmp_path):
         p = tmp_path / "llm-calls.jsonl"
         p.write_text("")
-        llm.set_calls_jsonl_path(p)
-        assert llm.bootstrap_call_id_counter_from_jsonl() == 0
+        llm_log.set_calls_jsonl_path(p)
+        assert llm_log.bootstrap_call_id_counter_from_jsonl() == 0
 
     def test_advances_counter_past_max_begin(self, tmp_path):
         p = tmp_path / "llm-calls.jsonl"
@@ -101,11 +101,11 @@ class TestBootstrapCallIdCounter:
              "model": "gpt-oss-120b",
              "started_at_iso": "2026-04-29T17:09:01.000Z"},
         ])
-        llm.set_calls_jsonl_path(p)
-        new_floor = llm.bootstrap_call_id_counter_from_jsonl()
+        llm_log.set_calls_jsonl_path(p)
+        new_floor = llm_log.bootstrap_call_id_counter_from_jsonl()
         assert new_floor == 42
         # Next begin lands at 0043.
-        cid = llm.begin_stat_record("extract", "z", "gpt-oss-120b")
+        cid = llm_log.begin_stat_record("extract", "z", "gpt-oss-120b")
         assert cid == "0043"
 
     def test_skips_malformed_and_unknown(self, tmp_path):
@@ -118,10 +118,10 @@ class TestBootstrapCallIdCounter:
             '{"event": "end", "call_id": "0001"}\n'
             '\n'
         )
-        llm.set_calls_jsonl_path(p)
+        llm_log.set_calls_jsonl_path(p)
         # Unknown events ignored; "end" doesn't bump the counter
         # (only begins do — every call has exactly one begin).
-        assert llm.bootstrap_call_id_counter_from_jsonl() == 1
+        assert llm_log.bootstrap_call_id_counter_from_jsonl() == 1
 
     def test_does_not_lower_an_already_higher_counter(self, tmp_path):
         # Defensive: if some other code path already pushed the counter
@@ -132,13 +132,13 @@ class TestBootstrapCallIdCounter:
             {"event": "begin", "call_id": "0005",
              "started_at_iso": "2026-04-29T17:09:00.000Z"},
         ])
-        llm.set_calls_jsonl_path(p)
+        llm_log.set_calls_jsonl_path(p)
         # Pretend in-process state advanced the counter past disk.
-        llm._call_id_counter[0] = 50
-        floor = llm.bootstrap_call_id_counter_from_jsonl()
+        llm_log._GLOBAL_STATE.call_id_counter[0] = 50
+        floor = llm_log.bootstrap_call_id_counter_from_jsonl()
         # Returned value is what was on disk; counter stays at 50.
         assert floor == 5
-        assert llm._call_id_counter[0] == 50
+        assert llm_log._GLOBAL_STATE.call_id_counter[0] == 50
 
 
 # ── Bootstrap _completed counter ──────────────────────────────────────────────
@@ -440,25 +440,22 @@ class TestResumeNormalizesEnv:
     subprocess paths off the resume's run."""
 
     def test_resume_overwrites_run_name_env(self, tmp_path, monkeypatch):
-        # Set up a fake on-disk run dir (legacy nested layout — covers
-        # the back-compat path where resume picks up a pre-flatten run).
-        session_dir = (tmp_path / "logs"
-                       / "2026-04-29T00-00-00Z-experiment-resumetest")
-        eval_dir = session_dir / "eval-2026-04-29T00-00-00Z"
-        run_dir = eval_dir / "fixture-resume"
+        # A fake on-disk run dir in its job type's folder.
+        run_dir = tmp_path / "jobs" / "full-pipeline" / "fixture-resume"
         run_dir.mkdir(parents=True)
-
-        monkeypatch.setattr(runner, "_LOGS_ROOT", tmp_path / "logs")
-        monkeypatch.setattr(runner, "_RUN_ROOT", tmp_path / "logs")
-        monkeypatch.setattr(runner, "_OUTPUT_ROOT", tmp_path / "logs")
+        monkeypatch.setenv("BASEVAULT_JOBS_ROOT", str(tmp_path / "jobs"))
 
         # Prior shell value — DIFFERENT from the resume target.
         monkeypatch.setenv("BASEVAULT_RUN_NAME", "stale-run")
 
-        runner._resolve_paths(resume_run_dir=run_dir)
+        rs = runner.RunState()
+        rs.resolve_paths(resume_run_dir=run_dir)
 
-        assert runner._run_name == "fixture-resume"
-        assert runner._run_dir == run_dir
+        assert rs.run_name == "fixture-resume"
+        assert rs.run_dir == run_dir
+        # The env write is the load-bearing contract: subprocesses
+        # (judge, sweep harness) re-read BASEVAULT_RUN_NAME and must
+        # see the resolved-from-disk value, not the stale export.
         assert os.environ["BASEVAULT_RUN_NAME"] == "fixture-resume"
 
 
@@ -504,7 +501,7 @@ class TestResumeRollupCoherence:
 
 
 class TestActionsResumeGuard:
-    """Issue #510 regression. Adding 06-embeddings as a final stage
+    """Issue #510 regression. Adding 08-embeddings as a final stage
     made `resume_from == "embeddings"` reachable for the first time.
     The actions stage called `generate_actions()` unconditionally (no
     run-guard, no load-on-resume branch its siblings all have), so a
@@ -512,7 +509,7 @@ class TestActionsResumeGuard:
     absent — re-paid the full actions LLM cost on every resume.
 
     Repro: run the pipeline to completion, delete the embeddings
-    marker (simulating a job that finished before 06-embeddings
+    marker (simulating a job that finished before 08-embeddings
     shipped), then resume. Pre-fix: `generate_actions` fires again
     (sentinel trips). Post-fix: actions loads from its marker and the
     pipeline proceeds straight into embeddings."""
@@ -598,25 +595,25 @@ class TestResumeReembedsChunks:
         or no documents at all) still resolve to 'done'."""
         run_dir = tmp_path / "run"
         stages = run_dir / "stages"
-        for stage in ("00-ingestion", "01-extraction", "02-entities",
-                      "03-patterns", "04-insights", "05-actions",
-                      "06-embeddings"):
+        for stage in ("00-ingestion", "03-extraction", "04-entities",
+                      "05-patterns", "06-insights", "07-actions",
+                      "08-embeddings"):
             (stages / stage).mkdir(parents=True)
         # Phase markers up to and including embeddings — bare existence
         # alone would say 'done'.
-        (stages / "01-extraction" / "phase_3_marker.json").write_text("{}")
-        (stages / "02-entities" / "phase_3_marker.json").write_text("{}")
-        (stages / "03-patterns" / "phase_1_marker.json").write_text("{}")
-        (stages / "04-insights" / "phase_1_marker.json").write_text("{}")
-        (stages / "05-actions" / "phase_1_marker.json").write_text("{}")
-        (stages / "06-embeddings" / "phase_1_marker.json").write_text(
+        (stages / "03-extraction" / "phase_3_marker.json").write_text("{}")
+        (stages / "04-entities" / "phase_3_marker.json").write_text("{}")
+        (stages / "05-patterns" / "phase_1_marker.json").write_text("{}")
+        (stages / "06-insights" / "phase_1_marker.json").write_text("{}")
+        (stages / "07-actions" / "phase_1_marker.json").write_text("{}")
+        (stages / "08-embeddings" / "phase_1_marker.json").write_text(
             json.dumps({"counts": {"chunk": 0, "fact": 98}}))
         # Ingestion persisted a document → chunks are expected.
         docs_dir = stages / "00-ingestion" / "documents"
         docs_dir.mkdir()
         (docs_dir / "fixture.md").write_text("body", encoding="utf-8")
 
-        store = stages / "06-embeddings" / "vectors.db"
+        store = stages / "08-embeddings" / "vectors.db"
 
         # Poisoned: 192-style store with zero chunk records.
         self._make_records_db(store, ["fact", "fact", "entity"])
@@ -650,3 +647,76 @@ class TestResumeReembedsChunks:
         finally:
             conn.close()
 
+
+
+# ── Resume denominator: finished stages register actuals, not estimates ──────
+
+
+def test_resume_per_stage_totals_pins_finished_stages_to_actuals():
+    from engine.phases.extraction import _resume_per_stage_totals
+
+    estimates = {"extract": 3, "entities": 5, "entities_dedupe": 1,
+                 "patterns": 13, "insights": 1, "actions": 1,
+                 "embeddings": 1}
+    actuals = {"extract": 3, "entities": 2, "patterns": 1, "insights": 1}
+
+    out = _resume_per_stage_totals(estimates, actuals, "insights")
+
+    # Finished stages (before the resume point) = facts from the jsonl;
+    # a finished stage with no calls at all (dedupe skipped) counts 0,
+    # not its phantom estimate.
+    assert out["extract"] == 3
+    assert out["entities"] == 2
+    assert out["entities_dedupe"] == 0
+    assert out["patterns"] == 1          # NOT the estimate of 13
+    # Pending stages (resume point onward) keep their estimates — the
+    # interrupted stage re-runs, so its actual-so-far doesn't apply.
+    assert out["insights"] == 1
+    assert out["actions"] == 1
+    assert out["embeddings"] == 1
+    # Field regression: 6/10 must not become 6/22 on pause/resume.
+    assert sum(out.values()) == 9
+
+
+def test_resume_per_stage_totals_unknown_resume_point_keeps_estimates():
+    from engine.phases.extraction import _resume_per_stage_totals
+    est = {"extract": 3, "patterns": 13}
+    assert _resume_per_stage_totals(est, {"extract": 1}, "start") == est
+
+
+def test_actual_calls_per_stage_successful_deduped_units_only(tmp_path):
+    # Reviewer semantics: actuals = SUCCESSFUL, cache-key-deduped work
+    # units (the _bootstrap_per_stage_from_jsonl rule) — NOT raw begins.
+    # Begin-only aborted calls aren't work; a later cycle's cache
+    # replays (same cache_key, success again) dedupe to one unit, so a
+    # multi-resume can't re-inflate the finished-stage denominator.
+    import json
+    from engine.phases.extraction import _actual_calls_per_stage
+
+    lines = [
+        # Cycle 1: two successful extract calls + one aborted (no end
+        # success) insights call.
+        {"event": "begin", "stage": "extract", "call_id": "1", "model": "m"},
+        {"event": "end", "call_id": "1", "success": True,
+         "duration_ms": 5, "cache_key": "k1"},
+        {"event": "begin", "stage": "extract", "call_id": "2", "model": "m"},
+        {"event": "end", "call_id": "2", "success": True,
+         "duration_ms": 5, "cache_key": "k2"},
+        {"event": "begin", "stage": "insights", "call_id": "3", "model": "m"},
+        {"event": "end", "call_id": "3", "success": False,
+         "duration_ms": 5, "cache_key": "k3"},
+        # Cycle 2 (resume): cache REPLAYS of the same extract calls —
+        # same cache_keys, successful again. Must dedupe to 2, not 4.
+        {"event": "begin", "stage": "extract", "call_id": "4", "model": "m"},
+        {"event": "end", "call_id": "4", "success": True,
+         "duration_ms": 1, "cache_key": "k1"},
+        {"event": "begin", "stage": "extract", "call_id": "5", "model": "m"},
+        {"event": "end", "call_id": "5", "success": True,
+         "duration_ms": 1, "cache_key": "k2"},
+    ]
+    (tmp_path / "llm-calls.jsonl").write_text(
+        "".join(json.dumps(o) + "\n" for o in lines), encoding="utf-8")
+    actuals = _actual_calls_per_stage(tmp_path)
+    assert actuals.get("extract") == 2      # deduped across cycles
+    assert "insights" not in actuals        # aborted call ≠ work
+    assert _actual_calls_per_stage(tmp_path / "missing") == {}

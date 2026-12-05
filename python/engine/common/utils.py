@@ -6,6 +6,8 @@ defensive + side-effect-free; anything stateful goes elsewhere."""
 from __future__ import annotations
 
 import datetime
+import os
+import re
 import secrets
 
 from engine.common.status import StageToken
@@ -17,22 +19,49 @@ from engine.common.status import StageToken
 _SHORT_ID_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 
 
+def short_id() -> str:
+    """A fresh 4-char perma-id suffix (the tail of an
+    ``<iso-z>-<short_id>`` name). ~9.4M combinations (31⁴)."""
+    return "".join(secrets.choice(_SHORT_ID_ALPHABET) for _ in range(4))
+
+
+def iso_z_at(epoch_secs: int) -> str:
+    """The ``YYYY-mm-ddTHH-MM-SSZ`` perma-id timestamp for a UTC epoch
+    second — the per-second prefix conversation/run ids are keyed on.
+    Callers needing a collision-free prefix advance the second until it
+    is unused (mirrors the shell's ``create_convo``)."""
+    return datetime.datetime.fromtimestamp(
+        epoch_secs, datetime.timezone.utc
+    ).strftime("%Y-%m-%dT%H-%M-%SZ")
+
+
+def iso_z_full() -> str:
+    """ISO-8601 UTC with colons intact (for timestamp fields inside JSON)."""
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run_agent() -> str:
+    """`"app"` (Tauri shell sets it explicitly) or `"experiment"` (default —
+    scripts, smoke, sweeps, tests, ad-hoc CLI). Stamped into each run's
+    config; `list_runs` on the Tauri side filters agent=="app" so dev runs
+    (sharing the same `jobs/` tree) don't show up in the user's runs list.
+    """
+    val = os.environ.get("BASEVAULT_AGENT", "").strip()
+    return val if val in ("app", "experiment") else "experiment"
+
+
 def new_id() -> tuple[str, str]:
     """Mint a fresh ``<iso-z>-<short_id>`` perma-id.
 
     Returns ``(short_id, full_id)`` where ``short_id`` is the 4-char
     suffix and ``full_id`` is ``<YYYY-mm-ddTHH-MM-SSZ>-<short_id>``,
     matching the shape used for run dirs, conversation dirs, and
-    session dirs. ~9.4M combinations (31⁴) per second; collision
-    risk negligible at user volumes.
+    session dirs. Second-resolution: callers that need a unique ISO
+    prefix (not just a unique full name) must guard it themselves.
     """
-    short_id = "".join(
-        secrets.choice(_SHORT_ID_ALPHABET) for _ in range(4)
-    )
-    ts = datetime.datetime.now(datetime.timezone.utc).strftime(
-        "%Y-%m-%dT%H-%M-%SZ"
-    )
-    return short_id, f"{ts}-{short_id}"
+    sid = short_id()
+    secs = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    return sid, f"{iso_z_at(secs)}-{sid}"
 
 
 def is_short_id(s: object) -> bool:
@@ -134,3 +163,34 @@ def stage_order_rank(stage: StageToken) -> int:
         return STAGE_ORDER.index(stage)
     except ValueError:
         return len(STAGE_ORDER)
+
+
+# ── Response parsing utilities ────────────────────────────────────────────
+def strip_fences(raw: str) -> str:
+    """Strip Markdown code fences from an LLM JSON response.
+
+    Three observed response shapes are handled:
+    * Bare JSON, no fence: returned whitespace-stripped, unchanged.
+    * Single fenced block (``` ```json\\n{...}\\n``` ```): contents
+      returned. Leading whitespace before the opening fence is fine.
+    * Multiple fenced blocks (model emitted a first draft, then
+      second-guessed itself with text like "Wait — I need to redo
+      this properly", then emitted a corrected block): return the
+      LAST block. Observed on kimi-k2-6 reasoning-off as the cap-hit
+      Step-3 fallback (entities_dedupe call 0020, run mexn). The
+      previous all-strip-and-join behavior collapsed every fence
+      marker, then `json.loads` saw two JSON objects concatenated
+      via interstitial prose and raised "Extra data". Picking the
+      last block preserves the model's intent.
+
+    Truncated responses (opening fence with no closing fence — cap-hit
+    cut the call mid-stream) fall back to stray-marker stripping so
+    `json.loads` still fails downstream and the cap-hit cascade fires
+    as expected.
+    """
+    if not raw:
+        return ""
+    blocks = re.findall(r"```(?:json)?\s*\n?(.*?)```", raw, re.DOTALL)
+    if blocks:
+        return blocks[-1].strip()
+    return re.sub(r"```(?:json)?|```", "", raw).strip()

@@ -31,6 +31,37 @@ export const SYSTEM_FILE_NAMES = new Set([
 
 export const MAX_FILE_SIZE = 40 * 1024 * 1024; // 40 MB
 
+// ── Human-readable vocabulary for the empty state ─────────────────────
+// A cold-start user is told what to do ("add a file") but not what
+// WORKS. Rather than hand-write a prose list that silently drifts from
+// the whitelist above, every supported extension declares its family
+// here; the copy renders the families, and the coverage tests in
+// validateInputs.test.js fail if a new extension arrives without one
+// (or if a listed family stops matching any extension). Same lockstep
+// contract the header comment already sets for the three constants.
+const EXT_FAMILY = {
+  ".txt": "Text", ".md": "Markdown", ".markdown": "Markdown",
+  ".json": "JSON", ".jsonl": "JSON",
+  ".pdf": "PDF", ".docx": "Word", ".doc": "Word", ".zip": "Zip archives",
+  ".jpg": "Images", ".jpeg": "Images", ".png": "Images", ".heic": "Images",
+  ".heif": "Images", ".bmp": "Images", ".tiff": "Images", ".webp": "Images",
+  ".gif": "Images",
+};
+
+// Display order is deliberate (commonest first), not the whitelist's.
+export const ACCEPTED_FAMILIES = [
+  "Text", "Markdown", "PDF", "Word", "Images", "JSON", "Zip archives",
+];
+
+// Exported so the test can assert coverage without reaching into a
+// module-private map.
+export function familyOfExt(ext) {
+  return EXT_FAMILY[ext] || null;
+}
+
+// "40 MB" — derived, so bumping MAX_FILE_SIZE moves the copy with it.
+export const MAX_FILE_SIZE_TEXT = `${Math.round(MAX_FILE_SIZE / 1024 / 1024)} MB`;
+
 function basename(p) {
   if (!p) return "";
   const segs = p.split("/");
@@ -60,7 +91,7 @@ function classify(path, sizeBytes) {
 
   if (typeof sizeBytes === "number" && sizeBytes > MAX_FILE_SIZE) {
     const mb = (sizeBytes / 1024 / 1024).toFixed(1);
-    return `too large (${mb} MB > 40 MB limit)`;
+    return `too large (${mb} MB > ${MAX_FILE_SIZE_TEXT} limit)`;
   }
 
   const ext = extOf(name);
@@ -86,9 +117,10 @@ function classify(path, sizeBytes) {
   return null;
 }
 
-// Validate a list of {path, size} pairs. `size` is bytes (from
+// Validate a list of {path, size, exists} items. `size` is bytes (from
 // stat_paths); pass undefined to skip the size check (the path will
-// still be classified by extension/system rules).
+// still be classified by extension/system rules). `exists: false` (stat
+// found no readable regular file: missing, or a directory) rejects.
 //
 // Returns { accepted: string[], rejected: { path, reason }[] }.
 // `accepted` preserves input order; `rejected` does too.
@@ -97,7 +129,8 @@ export function validateInputs(pathsWithSizes) {
   const rejected = [];
   for (const item of pathsWithSizes || []) {
     if (!item || !item.path) continue;
-    const reason = classify(item.path, item.size);
+    const reason =
+      item.exists === false ? "not a readable file" : classify(item.path, item.size);
     if (reason === null) accepted.push(item.path);
     else rejected.push({ path: item.path, reason });
   }

@@ -20,9 +20,11 @@ import os
 import time
 from typing import override
 
-from kernel.abstractions import InferenceProvider, LlmCall, LlmResponse, LlmStatus
+from kernel.abstractions import Attestation, InferenceProvider, LlmCall, LlmResponse, LlmStatus
 from kernel.enums import PhaseName
 from kernel.execution_env import BoundExecutionEnv
+
+from engine.common.repeat_guard import stop_status
 
 _OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
 
@@ -132,7 +134,7 @@ class OllamaProvider(InferenceProvider):
                 prompt_tokens = getattr(resp, "prompt_eval_count", 0) or 0
                 duration = time.monotonic() - t0
                 return LlmResponse(
-                    None, payload, None, prompt_tokens, 0, 0, ttft, duration
+                    None, payload, None, prompt_tokens, 0, 0, 0, ttft, duration
                 )
             pieces = []
             for chunk in client.chat(
@@ -159,15 +161,25 @@ class OllamaProvider(InferenceProvider):
                 )
                 if getattr(chunk, "done_reason", None) == "length":
                     status = LlmStatus.CAP_HIT
-            payload = "".join(pieces)
+                cm = getattr(execution_env, "cancellation_manager", None)
+                if cm is not None and cm.is_skipped(call):
+                    status = stop_status(call) or LlmStatus.SKIPPED
+                    break
+            # A repeat-guard stop keeps no payload (see `stop_status`).
+            payload = None if stop_status(call) else "".join(pieces)
         except Exception as e:
             exception = e
 
         duration = time.monotonic() - t0
         return LlmResponse(
-            status, payload, exception, prompt_tokens, completion_tokens, 0, ttft, duration
+            status, payload, exception, prompt_tokens, completion_tokens, 0, 0, ttft, duration
         )
 
     @override
     def inject_errors(self, phase: PhaseName, errors: list[LlmStatus]) -> None:
         self._injected_errors[phase] += errors
+
+    @override
+    def attestations(self, models: set[str]) -> list[Attestation]:
+        # Local backend — no enclave, no attestation surface.
+        return []

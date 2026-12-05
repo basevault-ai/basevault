@@ -13,21 +13,12 @@ appear, in the documented order, with the spec-cited count.
 """
 from __future__ import annotations
 
-from engine.actions import Action
-from engine.content_extractor import (
-    Entity,
-    EntityRef,
-    EvidenceSpan,
-    ExtractedItem,
-)
-from engine.entities import (
-    EntitiesOutput,
-    EntityRecord,
-    RelationEdge,
-)
-from engine.ingestor import Document, SourceType
-from engine.insights import Insight, InsightOutput
-from engine.patterns import Pattern
+from engine.schema import Action
+from engine.schema import Entity, EntityRef, EvidenceSpan, ExtractedItem
+from engine.schema import EntitiesOutput, EntityRecord, RelationEdge
+from engine.schema import Document, SourceType
+from engine.schema import Insight, InsightOutput
+from engine.schema import Pattern
 from engine.rag_enricher import (
     TOP_ACTIONS_ENTITY,
     TOP_FACTS_BY_CONFIDENCE_ENTITY,
@@ -76,6 +67,13 @@ def test_spec_constants_match_spec_text():
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
+
+
+# The TEE card budget: nomic's 8192-token window at the conservative
+# 3 chars/token estimate.
+_CARD_BUDGET = 8192 * 3
+# A tight budget that forces a card to shed detail.
+_SMALL_BUDGET = 6000
 
 
 def _doc(content: str, file_id: str = "f1", date: str = "2025-01-15") -> Document:
@@ -836,7 +834,7 @@ def test_document_text_carries_filename_date_and_chunk_count():
         date="2026-05-01",
     )
     view = _doc_graph(doc)
-    txt = build_document_text(doc, view)
+    txt = build_document_text(doc, view, _CARD_BUDGET)
     assert "Type: source file" in txt
     assert "File: alice-trip.txt" in txt
     assert "2026-05-01" in txt
@@ -852,7 +850,7 @@ def test_document_display_names_file_for_inventory_queries():
         date="2026-05-01",
     )
     view = _doc_graph(doc)
-    display = build_document_display(doc, view)
+    display = build_document_display(doc, view, _CARD_BUDGET)
     assert display.startswith("File: alice-trip.txt")
     assert "2026-05-01" in display
     assert "chunk" in display
@@ -860,17 +858,107 @@ def test_document_display_names_file_for_inventory_queries():
     assert "/tmp/" not in display
 
 
+def _many_sections_doc(n_regions: int = 30, per_region: int = 50):
+    """A long file: few top-level regions, many short subsections each."""
+    body = "".join(
+        f"\n# Region {r}\n\nIntro.\n" + "".join(
+            f"\n## Waypoint {r}.{w}: the cairn beside the marsh path\n\nA bench.\n"
+            for w in range(per_region))
+        for r in range(n_regions)
+    )
+    return _doc(body, file_id="guide.md")
+
+
+def _summarized(n: int):
+    """A file of ``n`` extraction splits, one summary each, whose facts'
+    topics sort opposite to file order."""
+    doc = _doc("# Trip\n\n" + "Walked on.\n" * 400, file_id="trip.md")
+    facts: dict = {}
+    for i in range(n):
+        topic = f"t{n - 1 - i:03d}"
+        facts.setdefault(topic, []).append(_fact(
+            f"walk {i}", topics=[topic],
+            evidence=[_ev(f"walk {i}", file_path="trip.md",
+                          file_offset=i * 200, source_ref=f"split_{i:03d}")]))
+    view = build_graph_view(
+        docs=[doc], facts_by_topic=facts, entities_output=None,
+        patterns_by_topic=None, insight_output=None, action_list=None,
+        extract_calls=[{"split_id": f"split_{i:03d}",
+                        "split_summaries": [{"summary": f"Part {i} summary."}]}
+                       for i in range(n)],
+    )
+    return doc, view
+
+
+def _parts(card: str) -> list[int]:
+    return [int(ln.split("Part ")[1].split()[0])
+            for ln in card.splitlines() if "summary." in ln]
+
+
+def _cards(doc, view, budget):
+    return (build_document_text(doc, view, budget),
+            build_document_display(doc, view, budget))
+
+
+def test_document_card_keeps_everything_that_fits():
+    """Nothing is dropped while the card fits its budget: every section
+    and every summary, in file order."""
+    doc, view = _summarized(20)
+    for card in _cards(doc, view, _CARD_BUDGET):
+        assert _parts(card) == list(range(20))
+        assert "more" not in card
+
+
+def test_document_card_over_budget_drops_deep_headings_first():
+    """A file with 1,530 headings sheds its deepest level first and fits
+    the budget, keeping the top-level outline first to last."""
+    doc = _many_sections_doc()
+    view = _doc_graph(doc)
+    budget = _SMALL_BUDGET
+    for card in _cards(doc, view, budget):
+        assert len(card) <= budget
+        assert "Region 0" in card and "Region 29" in card
+        assert "Waypoint" not in card
+        assert "… and 1500 more" in card
+
+
+def test_document_card_over_budget_samples_summaries_in_file_order():
+    """Over budget, summaries are sampled evenly across the file in FILE
+    order (not topic order), keeping the first and last."""
+    doc, view = _summarized(400)
+    budget = _SMALL_BUDGET
+    for card in _cards(doc, view, budget):
+        shown = _parts(card)
+        assert len(card) <= budget
+        assert 1 < len(shown) < 400
+        assert shown[0] == 0 and shown[-1] == 399
+        assert shown == sorted(shown)
+
+
+def test_document_card_title_is_capped_only_over_budget():
+    """An imported title is kept whole while the card fits, and capped
+    (file identity kept) when it alone would blow the budget."""
+    doc = _doc("# Trip\n\nWalked.", file_id="trip.md")
+    view = _doc_graph(doc)
+    doc.title = "long imported title " * 20
+    for card in _cards(doc, view, _CARD_BUDGET):
+        assert doc.title.strip() in card
+    doc.title = "very long imported title " * 1200
+    for card in _cards(doc, view, _SMALL_BUDGET):
+        assert len(card) <= _SMALL_BUDGET
+        assert "File: trip.md" in card
+
+
 def test_embeddings_plan_emits_one_document_record_per_file():
     """build_embeddings_plan mints a `document` record keyed on file_id,
     and build_edges wires chunk↔document both ways so has_neighbor walks
     between a file and its chunks."""
-    from engine.embeddings import build_embeddings_plan
+    from engine.phases.embeddings import build_embeddings_plan
 
     doc = _doc("# Trip\n\nAlice went to Lisbon.", file_id="alice-trip.txt")
     plan = build_embeddings_plan(
         docs=[doc], facts_by_topic=None, entities_output=None,
-        patterns_by_topic=None, insight_output=None, action_list=None,
-    )
+        patterns_by_topic=None, insight_output=None, action_list=None, card_chars=8192 * 3)
     docs = [r for r in plan.records if r.kind == "document"]
     assert len(docs) == 1
     assert docs[0].record_id == "alice-trip.txt"
@@ -892,7 +980,7 @@ def test_fact_records_carry_source_file_id():
     evidence quotes, so the `source` filter reaches facts directly
     (entry_type ["fact"], source [name]) instead of forcing a long
     document→chunk→fact walk."""
-    from engine.embeddings import build_embeddings_plan
+    from engine.phases.embeddings import build_embeddings_plan
 
     doc = _doc("# Health\n\nI ran 5k.", file_id="health-journal.txt")
     fact = _fact(
@@ -902,8 +990,7 @@ def test_fact_records_carry_source_file_id():
     plan = build_embeddings_plan(
         docs=[doc], facts_by_topic={"health": [fact]},
         entities_output=None, patterns_by_topic=None,
-        insight_output=None, action_list=None,
-    )
+        insight_output=None, action_list=None, card_chars=8192 * 3)
     facts = [r for r in plan.records if r.kind == "fact"]
     assert facts and all(r.file_id == "health-journal.txt" for r in facts)
 
@@ -1238,7 +1325,7 @@ def _edges_set(view):
 
 
 def test_build_edges_emits_anti_fan_out_entity_action_asymmetry():
-    """Director rule: `entity → action` exists; `action → entity` does
+    """Human rule: `entity → action` exists; `action → entity` does
     NOT. The renderer's action-side entity histogram is for embed
     semantics; the edge index must not let `has_neighbor:[action_id],
     entry_type:[entity]` fan out from one action to every entity that
@@ -1442,7 +1529,7 @@ def test_count_dead_end_anchors_surfaces_orphan_entity():
 # (`runner._facts_by_topic[topic].append(it)` — same ExtractedItem
 # object, distinct (topic, idx) keys). The dedup pass collapses that
 # fanout to one canonical fact record at the embedding layer; the tests
-# below pin the four director-invariants: canonical record-id space,
+# below pin the four human-invariants: canonical record-id space,
 # pattern union across aliases, no self-neighbor on sibling edges, and
 # the entity-drift warning that surfaces upstream inconsistency.
 
@@ -1693,7 +1780,7 @@ def test_dedup_no_self_neighbor_on_sibling_edges():
     would emit sibling edges between alias-copies of the SAME underlying
     fact (a self-edge after the canonical projection). The canonical
     sibling list collapses aliases so prev/next always resolve to a
-    genuinely different underlying fact (director invariant 4)."""
+    genuinely different underlying fact (human invariant 4)."""
     doc = _doc("F1 here. F2 here.", file_id="f1")
     f_one = _fact(
         "first fact", topics=["health", "work"],
@@ -1741,7 +1828,7 @@ def test_dedup_no_self_neighbor_on_sibling_edges():
 
 
 def test_dedup_entity_alias_drift_flagged_when_mention_sets_differ():
-    """Director invariant 1: an entity's mention set must be identical
+    """Human invariant 1: an entity's mention set must be identical
     across all aliases of a canonical fact (mention is a property of
     the fact, not the category). When the entities stage's
     `evidence_fact_refs` lists only some aliases — a regression that
@@ -1755,7 +1842,7 @@ def test_dedup_entity_alias_drift_flagged_when_mention_sets_differ():
                       file_offset=0, source_ref="splitX")],
     )
     # Alice references the health alias only; Bob references both.
-    # Director claim is that the entity stage should produce the same
+    # Human claim is that the entity stage should produce the same
     # mention set across aliases — Alice's missing (work, 0) is drift.
     ent_alice = _entity(
         "alice", "Alice",
@@ -1807,7 +1894,7 @@ def test_dedup_entity_alias_drift_quiet_on_clean_view():
 
 
 def test_dedup_chunk_fact_edge_uses_canonical_id():
-    """Director invariant 4 on the chunk-containment hop: a chunk
+    """Human invariant 4 on the chunk-containment hop: a chunk
     containing a cross-category fact emits ONE chunk → fact edge to
     the canonical id, not one per alias."""
     doc = _doc("Body of f1 inside.", file_id="f1")

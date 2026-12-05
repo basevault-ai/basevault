@@ -27,6 +27,10 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
   ask: vi.fn(async () => false),
 }));
 
+vi.mock("../confirmDialog", () => ({
+  askConfirm: vi.fn(async () => false),
+}));
+
 vi.mock("@tauri-apps/plugin-opener", () => ({
   openUrl: vi.fn(async () => {}),
   openPath: vi.fn(async () => {}),
@@ -88,4 +92,13 @@ if (typeof globalThis.CSS.escape !== "function") {
 
 afterEach(() => {
   vi.clearAllMocks();
+});
+
+// Single-flight reads keep a module-level in-flight table; a test that
+// leaves a read pending must not make the next test's read wait behind it.
+// Imported lazily: a static import here would bind singleFlight's `invoke`
+// to this file's mock before a test file's own vi.mock of the same module.
+afterEach(async () => {
+  const { _resetSingleFlightForTests } = await import("../singleFlight");
+  _resetSingleFlightForTests();
 });

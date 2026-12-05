@@ -1122,59 +1122,27 @@ export function exportRun({
 }
 
 /**
- * Vault-root README — listing of runs newest first. Caller hands us a
- * sorted list of run names (lexically reverse-chrono — `<iso-z>-<suffix>`)
- * plus the count, and we return the README contents.
- *
- * Mirrors `vault_exporter.write_vault_readme` minus the disk traversal:
- * the caller scans the vault root and passes the run names in.
+ * Render one source's Obsidian subtree — fetch its stage payloads over the
+ * `read_source_*` Tauri commands and hand them to `exportRun`. `runName`
+ * prefixes every wikilink so the subtree's internal links resolve at that
+ * path within the Obsidian vault root.
  */
-export function renderVaultReadme(runNames, hasInsightsByRun = {}) {
-  const lines = ["# BaseVault runs\n"];
-  lines.push(`Total runs: ${runNames.length}\n`);
-  lines.push("## Most recent\n");
-  const top = runNames.slice(0, 20);
-  for (const name of top) {
-    const target = hasInsightsByRun[name] ? `${name}/4-insights` : name;
-    lines.push(`- [[${target}|${name}]]`);
-  }
-  if (runNames.length > 20) {
-    lines.push(`\n*(+${runNames.length - 20} older runs)*`);
-  }
-  return lines.join("\n") + "\n";
-}
-
-/**
- * Materialize `<vault_root>/<runId>/` for a completed run by fetching
- * each stage's payload over the existing `read_run_*` Tauri commands,
- * calling `exportRun`, and writing the manifest via `write_run_vault`.
- *
- * Replaces the legacy `regen_vault` Tauri command which spawned Python
- * (~1-2s startup per export). Pure JS now: typically <100ms total.
- *
- * Throws on any I/O failure with the offending stage in the message
- * so the UI can surface it.
- */
-export async function regenVault({ runId, invoke, privacyLevel = "raw" }) {
-  if (!runId) throw new Error("regenVault: runId required");
-  if (!invoke) throw new Error("regenVault: invoke required");
-
+async function renderSource({ invoke, source, runName, privacyLevel }) {
   const [factsByTopic, entitiesPayload, patternsByTopic, insightsPayload, actionsPayload, inputs] =
     await Promise.all([
-      invoke("read_run_facts_all", { runId }).catch(() => ({})),
-      invoke("read_run_entities", { runId }).catch(() => null),
-      invoke("read_run_patterns_all", { runId }).catch(() => ({})),
-      invoke("read_run_insights", { runId }).catch(() => null),
-      invoke("read_run_actions", { runId }).catch(() => ({ actions: [] })),
-      invoke("read_run_preprocessed_inputs", { runId }).catch(() => ({})),
+      invoke("read_source_facts_all", { source }).catch(() => ({})),
+      invoke("read_source_entities", { source }).catch(() => null),
+      invoke("read_source_patterns_all", { source }).catch(() => ({})),
+      invoke("read_source_insights", { source }).catch(() => null),
+      invoke("read_source_actions", { source }).catch(() => ({ actions: [] })),
+      invoke("read_source_preprocessed_inputs", { source }).catch(() => ({})),
     ]);
 
   const actionsList = (actionsPayload && Array.isArray(actionsPayload.actions))
     ? actionsPayload.actions
     : [];
 
-  // Stats payload mirrors what the Python `regen_vault_only` writes
-  // into `index.md`'s frontmatter — derived counts only, no LLM output.
+  // Derived counts only (no LLM output) — populate index.md's frontmatter.
   const stats = {
     facts: Object.values(factsByTopic || {}).reduce((n, list) => n + (list || []).length, 0),
     entities: (entitiesPayload?.entities || []).length,
@@ -1184,27 +1152,74 @@ export async function regenVault({ runId, invoke, privacyLevel = "raw" }) {
     actions: actionsList.length,
   };
 
-  const files = exportRun({
+  return exportRun({
     factsByTopic: factsByTopic || {},
     entitiesPayload: entitiesPayload || null,
     patternsByTopic: patternsByTopic || {},
     insightsPayload: insightsPayload || null,
     actionsList,
     stats,
-    // Prefix every wikilink with the run id so links stay unambiguous
-    // when the user has multiple runs in the same Obsidian vault —
-    // bare `[[5-actions|Actions]]` would resolve to whichever run
-    // Obsidian indexed first. With the prefix:
-    //   `[[2026-05-02T12-10-32Z-mtq2/5-actions|Actions]]`.
-    runName: runId,
+    runName,
     inputs,
     privacyLevel,
   });
+}
 
-  // write_run_vault wipes the per-level subdirs + single-file pages
-  // before rewriting, so a lower cut (fewer manifest keys) leaves no
-  // stale 0-inputs/ etc. from an earlier fuller export of this run.
-  await invoke("write_run_vault", { runId, files });
+/**
+ * Render the whole-vault Obsidian manifest as one coherent snapshot tree.
+ *
+ * The consolidated view (`source` — the promoted `set:vault`, or a single
+ * file's own state below the consolidation gate) lands at the tree root.
+ * Each per-file source in `perFileSources` (each a `{ key }` — the vault
+ * file dir name, e.g. `file-README.md` / `file-README.md (2)`) is rendered
+ * UNDER `0-inputs/<key-without-file->/`, mirroring the in-app tree where a
+ * vault input expands to that file's own facts/entities/patterns. The dir
+ * is keyed off `file_key` (unique on disk, so two same-basename inputs get
+ * distinct subtrees) rather than the display basename.
+ *
+ * `runName` is the export's leaf directory (`<iso-z>-vault`); every wikilink
+ * is prefixed with it (per-file links with `<leaf>/0-inputs/<name>`) so all
+ * links resolve within the Obsidian vault root the snapshots share. The
+ * caller writes the manifest into `<dest>/<leaf>/` via `export_vault`.
+ * Pure (no fs / Tauri side effects beyond reads).
+ */
+export async function renderVaultFiles({
+  invoke, runName = "", privacyLevel = "raw",
+  source = "set:vault", perFileSources = [],
+} = {}) {
+  if (!invoke) throw new Error("renderVaultFiles: invoke required");
+
+  const out = await renderSource({ invoke, source, runName, privacyLevel });
+
+  // The consolidated view already emits each raw input doc as a FILE at
+  // `0-inputs/<file_id>.md`. A per-file subtree is a DIR under the same
+  // parent; for a markdown input the two paths are identical strings
+  // (`0-inputs/README.md`) and can't coexist. Suffix the colliding dir so
+  // the raw doc and the per-file records never clash.
+  const rawInputNames = new Set(
+    Object.keys(out)
+      .filter((k) => /^0-inputs\/[^/]+$/.test(k))
+      .map((k) => k.slice("0-inputs/".length)),
+  );
+
+  for (const { key } of perFileSources) {
+    // `file_key` is unique on disk (the vault dedups same-basename inputs as
+    // `file-README.md`, `file-README.md (2)`), so its `file-`-stripped form
+    // gives a stable, collision-free, user-facing subtree name.
+    const base = key.replace(/^file-/, "");
+    const dirName = rawInputNames.has(base) ? `${base} (records)` : base;
+    const sub = `0-inputs/${dirName}`;
+    const files = await renderSource({
+      invoke,
+      source: `file:${key}`,
+      runName: runName ? `${runName}/${sub}` : sub,
+      privacyLevel,
+    });
+    for (const [rel, content] of Object.entries(files)) {
+      out[`${sub}/${rel}`] = content;
+    }
+  }
+  return out;
 }
 
 // Internal helpers exported for tests + the in-app RunViews helpers.

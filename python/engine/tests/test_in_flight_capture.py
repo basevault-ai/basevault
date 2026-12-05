@@ -21,7 +21,7 @@ import json
 from pathlib import Path
 
 
-from engine.runner import _materialize_calls_from_jsonl
+from engine.run_stats import _materialize_calls_from_jsonl
 
 
 def _write_events(p: Path, events: list[dict]) -> None:

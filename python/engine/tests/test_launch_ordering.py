@@ -53,13 +53,16 @@ def trace_input_exists():
         pytest.skip(f"fixture missing: {_FIXTURE_INPUT}")
 
 
-def _spawn_runner(*, mode: str, tmp_path: Path) -> subprocess.Popen:
-    """Spawn runner.py against the in-tree fixture under an isolated
-    state root. API keys are wiped so non-LOCAL modes short-circuit at
-    the preflight key check after the early emit. Caller is
-    responsible for terminating + waiting on the returned Popen."""
+def _runner_env(tmp_path: Path) -> dict:
+    """The runner's environment: isolated store roots, and an empty HOME,
+    so nothing the runner finds through HOME is the developer's — not
+    their config.json, and above all not a downloaded local model, which
+    a local-mode run would otherwise load from this fast-tier test."""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
     env = os.environ.copy()
-    env["BASEVAULT_LOGS_ROOT"] = str(tmp_path / "logs")
+    env["HOME"] = str(home)
+    env["BASEVAULT_JOBS_ROOT"] = str(tmp_path / "jobs")
     env["BASEVAULT_VAULT_ROOT"] = str(tmp_path / "vault")
     env["BASEVAULT_RUN_NAME"] = "2026-01-01T00-00-00Z-trce"
     env["BASEVAULT_AGENT"] = "experiment"
@@ -69,6 +72,15 @@ def _spawn_runner(*, mode: str, tmp_path: Path) -> subprocess.Popen:
         "BASEVAULT_SESSION", "BASEVAULT_EVAL_ID",
     ):
         env.pop(k, None)
+    return env
+
+
+def _spawn_runner(*, mode: str, tmp_path: Path) -> subprocess.Popen:
+    """Spawn runner.py against the in-tree fixture under `_runner_env`.
+    API keys are wiped so non-LOCAL modes short-circuit at the preflight
+    key check after the early emit. Caller is responsible for terminating
+    + waiting on the returned Popen."""
+    env = _runner_env(tmp_path)
     return subprocess.Popen(
         [sys.executable, "-m", "engine.runner",
          "--paths", str(_FIXTURE_INPUT),
@@ -81,6 +93,26 @@ def _spawn_runner(*, mode: str, tmp_path: Path) -> subprocess.Popen:
         text=True,
         bufsize=1,
     )
+
+
+def test_the_runner_finds_no_model_and_no_config_of_the_developer(tmp_path):
+    # What the spawned runner resolves through HOME, asked of the same
+    # interpreter and environment the launch tests use.
+    probe = (
+        "from engine.models import mlx_model_dir\n"
+        "import pathlib\n"
+        "print(mlx_model_dir('any-model'))\n"
+        "print(pathlib.Path.home() / '.basevault' / 'config.json')\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", probe], cwd=str(_PYTHON_ROOT),
+        env=_runner_env(tmp_path), capture_output=True, text=True, timeout=60,
+    )
+    assert out.returncode == 0, out.stderr
+    models, cfg = (Path(line) for line in out.stdout.split())
+    home = tmp_path / "home"
+    assert models.is_relative_to(home) and not models.parent.exists()
+    assert cfg.is_relative_to(home) and not cfg.exists()
 
 
 def _read_first_stage_event(proc: subprocess.Popen, deadline_s: float):
@@ -113,35 +145,50 @@ class TestFirstEmitFiresEarly:
     def test_test_mode_first_event_within_500ms(
         self, tmp_path, trace_input_exists
     ):
-        proc = _spawn_runner(mode="test", tmp_path=tmp_path)
-        try:
-            t_spawn = time.monotonic()
-            event, _elapsed = _read_first_stage_event(proc, deadline_s=10.0)
-            elapsed_since_spawn_ms = (time.monotonic() - t_spawn) * 1000
+        # The 500ms budget measures real subprocess wall-clock latency
+        # (interpreter start + import + first emit), which is at the
+        # mercy of host CPU scheduling — under a loaded machine a single
+        # spawn can lag for reasons that have nothing to do with the
+        # regression this test guards against (the first _emit() firing
+        # only after the heavy import block, pre-fix ~385ms+). Best-of-3
+        # keeps the tight, meaningful budget while not failing on one
+        # unlucky scheduling hiccup; a structural regression is slow on
+        # every attempt and still fails.
+        attempts_ms = []
+        last_event = None
+        for _ in range(3):
+            proc = _spawn_runner(mode="test", tmp_path=tmp_path)
+            try:
+                t_spawn = time.monotonic()
+                event, _elapsed = _read_first_stage_event(proc, deadline_s=10.0)
+                elapsed_since_spawn_ms = (time.monotonic() - t_spawn) * 1000
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
             assert event is not None, (
                 "no stage-bearing stdout event seen within 10s — runner "
                 "hung or failed before the preflight emit"
             )
-            # Allow generous headroom for slow CI without losing the
-            # signal — pre-fix this was ~385ms+ and the test would fail.
-            assert elapsed_since_spawn_ms < 500, (
-                f"first stage event arrived {elapsed_since_spawn_ms:.0f}ms "
-                "after spawn; budget is 500ms (the 'frozen button' "
-                "perception threshold). Pre-fix this lagged because the "
-                "first _emit() fired only after the heavy import block."
-            )
-            assert event["stage"] == "preflight", (
-                f"expected first stage='preflight', got "
-                f"stage={event.get('stage')!r}. The runner emits preflight "
-                "immediately after config.json hits disk so the row appears."
-            )
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            last_event = event
+            attempts_ms.append(elapsed_since_spawn_ms)
+            if elapsed_since_spawn_ms < 500:
+                break
+        assert min(attempts_ms) < 500, (
+            f"first stage event took {attempts_ms}ms across "
+            f"{len(attempts_ms)} attempts, budget is 500ms (the 'frozen "
+            "button' perception threshold) on the best attempt. Pre-fix "
+            "this lagged because the first _emit() fired only after the "
+            "heavy import block."
+        )
+        assert last_event["stage"] == "preflight", (
+            f"expected first stage='preflight', got "
+            f"stage={last_event.get('stage')!r}. The runner emits preflight "
+            "immediately after config.json hits disk so the row appears."
+        )
 
 
 class TestModeLocalAlsoEmitsPreflight:

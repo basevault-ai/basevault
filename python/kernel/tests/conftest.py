@@ -2,5 +2,5 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# Reuse the ONE canonical key prod uses — no second copy, no new secret.
-load_dotenv(Path.home() / "Library" / "Application Support" / "BaseVault" / ".env")
+# Load the dev env API keys.
+load_dotenv(Path(__file__).resolve().parents[3] / ".env")

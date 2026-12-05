@@ -6,13 +6,13 @@ Three independent strict-contract changes:
       string instead of silently falling through to ``Mode.LOCAL``.
       Catches typo + config drift bugs at the CLI boundary.
 
-  (2) ``_resolve_stage_override``'s cross-provider fallback raises
-      ``RuntimeError`` when more than one provider registers the same
-      ``model_id``. Strict-contract on the registry — a second
-      registration is a registration bug, not a routing one.
+  (2) Extension model registration: a ``stage_models`` entry naming a
+      registered extension model resolves through
+      ``_resolve_stage_override``, and re-registration is idempotent.
 
-  (3) The same strict-contract assert in ``complete()``'s
-      ``_force_model_id`` cross-provider fallback path.
+  (3) Shadow guard: an extension spec may never register a production
+      TEE model id — the registry is model_id-keyed, so allowing it
+      would silently swap a production model's spec.
 
 (Bundle-exclusion assert from item 1 of #860 lives in the release
 pipeline, not pytest — see ``scripts/manual-release.sh`` § 2b and the
@@ -25,11 +25,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from engine import config
 
 
 _PIPELINE = Path(__file__).resolve().parent.parent
 
-from engine import llm  # noqa: E402
 
 
 # ── (1) runner crashes on unknown --mode ────────────────────────────────────
@@ -62,109 +62,76 @@ def test_runner_raises_valueerror_on_unknown_mode(tmp_path):
     )
 
 
-# ── (2) + (3) cross-provider strict-contract ────────────────────────────────
+# ── (2) + (3) extension-registry strict-contract ────────────────────────────
+#
+# The extension registry is keyed by model_id alone, so a duplicate
+# registration is structurally impossible (last write wins,
+# idempotent). The strict-contract is the SHADOW GUARD: an extension
+# spec may never register a production TEE model id, so out-of-tree
+# registrations can't silently re-route a production model's spec.
 
 
 @pytest.fixture
-def isolated_registry(monkeypatch):
-    """Snapshot + restore ``llm._MODEL_SPECS`` so tests that mutate it
-    don't leak across the suite. Other isolation (MODE_SPEC,
-    _PROVIDER_DISPATCHERS) is unaffected — only the model registry
-    matters for these contract checks."""
-    original = dict(llm._MODEL_SPECS)
+def isolated_extension_registry():
+    """Snapshot + restore the extension model registry so tests that
+    mutate it don't leak across the suite."""
+    from engine import models as model_specs
+    original = dict(model_specs._EXTENSION_MODEL_SPECS)
     yield
-    llm._MODEL_SPECS.clear()
-    llm._MODEL_SPECS.update(original)
+    model_specs._EXTENSION_MODEL_SPECS.clear()
+    model_specs._EXTENSION_MODEL_SPECS.update(original)
 
 
-def test_resolve_stage_override_raises_on_ambiguous_cross_provider(
-    monkeypatch, isolated_registry,
+def _make_kernel_spec(model_id: str):
+    from engine.ollama_provider import OllamaProvider
+    from engine.models import PipelineModelSpec
+    return PipelineModelSpec(OllamaProvider(), model_id, 128_000,
+                             max_parallelism=1)
+
+
+def test_stage_override_resolves_extension_model(
+    monkeypatch, isolated_extension_registry,
 ):
-    """Stage-override's cross-provider fallback fires when the
-    ``stage_models`` map points at a model whose ``Provider.TINFOIL``
-    registration is absent. With ONE non-base-provider spec registered
-    under that id, the fallback resolves cleanly; with TWO it raises
-    ``RuntimeError`` naming both providers."""
-    # Setup: stage_models points at a model the TEE base provider
-    # doesn't own. The unique-extension case must resolve.
-    monkeypatch.setattr(
-        llm, "_STAGE_MODEL_MAP",
-        {"extract": {"model": "shared-model-id", "reasoning": False}},
-    )
-    spec_a = llm.ModelSpec(
-        provider="provider_a", model_id="shared-model-id",
-        context_window=128_000,
-    )
-    llm.register_modelspec(spec_a)
+    """A ``stage_models`` entry naming a registered extension model
+    resolves through ``_resolve_stage_override`` — how extension-mode
+    per-stage routing reaches non-production specs."""
+    from engine.models import Mode
+    from engine import models as model_specs
 
-    resolved, override = llm._resolve_stage_override(llm.Mode.TEE, "extract")
+    spec_a = _make_kernel_spec("extension/model-id")
+    model_specs.register_model_spec(spec_a)
+    monkeypatch.setattr(config, "_read_app_config",
+        lambda: {"stage_models": {
+            "extract": {"model": "gpt-oss-120b", "reasoning": False},
+            "patterns": {"model": "extension/model-id", "reasoning": False},
+        }},
+    )
+    monkeypatch.delenv("BASEVAULT_STAGE_MODELS_OVERRIDE", raising=False)
+
+    from engine.budgets import _resolve_stage_override
+    resolved, override = _resolve_stage_override(Mode.TEE, "patterns")
     assert resolved is spec_a
-    assert override == "shared-model-id"
+    assert override == "extension/model-id"
 
-    # Add a SECOND provider with the same model_id. The strict-contract
-    # assert fires.
-    spec_b = llm.ModelSpec(
-        provider="provider_b", model_id="shared-model-id",
-        context_window=128_000,
-    )
-    llm.register_modelspec(spec_b)
-
-    with pytest.raises(RuntimeError, match="Ambiguous cross-provider spec"):
-        llm._resolve_stage_override(llm.Mode.TEE, "extract")
+    # Idempotent re-registration replaces, never duplicates.
+    spec_b = _make_kernel_spec("extension/model-id")
+    model_specs.register_model_spec(spec_b)
+    resolved2, _ = _resolve_stage_override(Mode.TEE, "patterns")
+    assert resolved2 is spec_b
 
 
-def test_force_model_id_raises_on_ambiguous_cross_provider(
-    monkeypatch, isolated_registry,
+def test_extension_registration_cannot_shadow_production_model(
+    isolated_extension_registry,
 ):
-    """``complete()``'s ``_force_model_id`` cross-provider fallback
-    enforces the same strict-contract. We don't need to drive
-    ``complete()`` end-to-end — the cross-provider lookup is
-    self-contained list-comprehension + length check identical in
-    shape to ``_resolve_stage_override``'s. Reflect the same scenario:
-    register two specs with the same model_id under different
-    providers, then exercise the lookup."""
-    spec_a = llm.ModelSpec(
-        provider="provider_a", model_id="shared-model-id",
-        context_window=128_000,
-    )
-    spec_b = llm.ModelSpec(
-        provider="provider_b", model_id="shared-model-id",
-        context_window=128_000,
-    )
-    llm.register_modelspec(spec_a)
-    llm.register_modelspec(spec_b)
+    """Registering an extension spec under a production TEE model id
+    raises — the registry is model_id-keyed, so allowing it would let
+    eval code silently swap a production model's spec."""
+    from engine import models as model_specs
 
-    # Both registrations live; the unique-base-provider lookup
-    # produces a KeyError that the cross-provider fallback would
-    # normally catch — and with two matches, it raises RuntimeError.
-    matches = [
-        s for (p, m), s in llm._MODEL_SPECS.items()
-        if m == "shared-model-id"
-    ]
-    assert len(matches) == 2
-
-    # Drive the same code path complete() uses: _force_model_id with a
-    # model id not owned by the base provider, expecting
-    # RuntimeError.
-    with pytest.raises(RuntimeError, match="Ambiguous cross-provider spec"):
-        # Trigger _force_model_id resolution: spec_for_model_id under
-        # the base provider fails, fallback finds two matches, raises.
-        try:
-            llm._spec_for_model_id(llm.Provider.TINFOIL, "shared-model-id")
-        except KeyError:
-            # Replicate the fallback inline (same shape as the patched
-            # path in complete()) to assert the contract.
-            mm = [
-                s for (p, m), s in llm._MODEL_SPECS.items()
-                if m == "shared-model-id"
-            ]
-            if len(mm) > 1:
-                providers = sorted({llm._provider_str(s.provider) for s in mm})
-                raise RuntimeError(
-                    f"Ambiguous cross-provider spec for model_id "
-                    f"{'shared-model-id'!r} (_force_model_id): "
-                    f"registered under {providers}."
-                )
+    with pytest.raises(ValueError, match="production TEE model"):
+        model_specs.register_model_spec(_make_kernel_spec("glm-5-3"))
+    # And the production spec still resolves untouched.
+    assert model_specs.spec_for_model("glm-5-3").context_window() == 384_000
 
 
 # ── Documentation of the bundle-exclusion assert ────────────────────────────

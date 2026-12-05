@@ -23,7 +23,7 @@ import json
 from pathlib import Path
 
 
-from engine.runner import materialize_run_stats
+from engine.run_stats import materialize_run_stats
 
 
 def _write_jsonl(p: Path, events: list[dict]) -> None:
@@ -149,6 +149,34 @@ def test_input_overflows_zero_without_call_warnings(tmp_path):
     assert payload["warnings"]["empty_responses"] == 0
 
 
+def test_not_embedded_reflects_the_latest_embeddings_pass(tmp_path):
+    """`warnings.not_embedded` is the index's state after the latest
+    completed embeddings pass (the run-row badge's number), across
+    resumed cycles: recovery clears it, a repeated miss is one record, a
+    resume that skips embeddings keeps the previous result."""
+    jsonl = tmp_path / "llm-calls.jsonl"
+    miss = {"event": "embeddings_result", "stage": "embeddings",
+            "not_embedded": [{"kind": "document", "record_id": "guide.md"}]}
+    clean = {"event": "embeddings_result", "stage": "embeddings",
+             "not_embedded": []}
+    start = {"event": "cycle_start"}
+
+    def not_embedded(events):
+        _write_jsonl(jsonl, events)
+        return materialize_run_stats(jsonl)["warnings"]["not_embedded"]
+
+    assert not_embedded([start, miss]) == 1
+    assert not_embedded([start, miss, start, clean]) == 0
+    assert not_embedded([start, miss, start, miss]) == 1
+    assert not_embedded([start, miss, start]) == 1
+    assert not_embedded([start, {"event": "embeddings_result",
+                                 "not_embedded": 3}]) == 0
+
+    # The same single pass still counts cycles.
+    _write_jsonl(jsonl, [start, miss, start])
+    assert materialize_run_stats(jsonl)["cycles_count"] == 2
+
+
 def test_call_warnings_kwarg_filters_by_leaf_call_id(tmp_path):
     """When the end-of-run writer threads `call_warnings`, only those
     stamped with a leaf call_id contribute to `input_overflows`. A
@@ -199,6 +227,27 @@ def test_legacy_llm_stats_json_is_NOT_read_here(tmp_path):
     assert payload["totals"]["calls"] == 0
 
 
+def test_cached_prompt_tokens_summed_and_passed_through(tmp_path):
+    """Server-side prefix-cache tokens (Tinfoil glm-5-2) roll up into the
+    per-run total and survive onto each materialized call."""
+    jsonl = tmp_path / "llm-calls.jsonl"
+    _write_jsonl(jsonl, [
+        {"event": "begin", "call_id": "0001", "stage": "chat", "model": "glm-5-2",
+         "started_at_iso": "2026-05-08T00:00:00.000Z"},
+        {"event": "end", "call_id": "0001", "duration_ms": 100, "success": True,
+         "error": None, "prompt_tokens": 4000, "completion_tokens": 100,
+         "cached_prompt_tokens": 3000, "finish_reason": "stop"},
+        {"event": "begin", "call_id": "0002", "stage": "chat", "model": "glm-5-2",
+         "started_at_iso": "2026-05-08T00:00:01.000Z"},
+        {"event": "end", "call_id": "0002", "duration_ms": 100, "success": True,
+         "error": None, "prompt_tokens": 4000, "completion_tokens": 100,
+         "cached_prompt_tokens": 3000, "finish_reason": "stop"},
+    ])
+    payload = materialize_run_stats(jsonl)
+    assert payload["totals"]["cached_prompt_tokens"] == 6000
+    assert payload["calls"][0]["cached_prompt_tokens"] == 3000
+
+
 def test_rollup_calls_carry_outcome_field(tmp_path):
     """Every materialized call carries an `outcome` (issue #104).
     Same code path running and finished — the live banner sees the
@@ -215,3 +264,101 @@ def test_rollup_calls_carry_outcome_field(tmp_path):
     ])
     payload = materialize_run_stats(jsonl)
     assert payload["calls"][0]["outcome"] == "success"
+
+
+def test_reading_a_finished_run_does_not_need_the_runner_store_roots(tmp_path):
+    """The eval report step materializes stats for a finished run from a
+    non-app process with no BASEVAULT_*_ROOT set. That must not import
+    engine.runner, whose import resolves the store roots and fails loud
+    (ProdStoreLeak) there. Fresh interpreter: the pytest process itself is
+    self-homed by conftest, which would hide the failure."""
+    import os
+    import subprocess
+    import sys
+
+    jsonl = tmp_path / "llm-calls.jsonl"
+    _write_jsonl(jsonl, [
+        {"event": "begin", "call_id": "0001", "stage": "extract", "model": "gpt-oss-120b",
+         "started_at_iso": "2026-05-08T00:00:00.000Z"},
+        {"event": "end", "call_id": "0001", "duration_ms": 100, "success": True,
+         "error": None, "prompt_tokens": 10, "completion_tokens": 5, "finish_reason": "stop"},
+    ])
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"run_id": "2026-05-08T00-00-00Z-abcd", "mode": "tee"}))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BASEVAULT_")}
+    python_root = Path(__file__).resolve().parents[2]
+    env["PYTHONPATH"] = str(python_root)
+    code = (
+        "import sys, json\n"
+        "from engine.run_stats import materialize_run_stats\n"
+        f"p = materialize_run_stats({str(jsonl)!r}, {str(cfg)!r})\n"
+        "assert 'engine.runner' not in sys.modules, 'imported engine.runner'\n"
+        "print(json.dumps({'calls': p['totals']['calls'], 'short_id': p.get('short_id'),"
+        " 'agent': p.get('agent')}))\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
+                         text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    got = json.loads(out.stdout.strip().splitlines()[-1])
+    assert got["calls"] == 1
+
+
+def test_per_stage_model_splits_a_mixed_stage_and_reports_decode_rate(tmp_path):
+    """A stage whose calls run on two models (entities carries its dedupe
+    calls) gets one `per_stage_model` row per model, so timings never
+    average across models. Decode rate is completion tokens over the span
+    from the first emitted token (reasoning or content) to the last."""
+    jsonl = tmp_path / "llm-calls.jsonl"
+    _write_jsonl(jsonl, [
+        {"event": "begin", "call_id": "0001", "stage": "entities", "category": "batch-1",
+         "model": "model-a", "started_at_iso": "2026-05-08T00:00:00.000Z"},
+        {"event": "end", "call_id": "0001", "duration_ms": 3000, "success": True,
+         "completion_tokens": 400, "ttfr_ms": 500, "ttft_ms": 1000, "last_token_ms": 2500},
+        {"event": "begin", "call_id": "0002", "stage": "entities", "category": "dedupe",
+         "model": "model-b", "attempt": 2, "started_at_iso": "2026-05-08T00:00:01.000Z"},
+        {"event": "end", "call_id": "0002", "duration_ms": 1000, "success": True,
+         "completion_tokens": 100, "ttft_ms": 200, "last_token_ms": 700},
+    ])
+    payload = materialize_run_stats(jsonl)
+
+    assert payload["per_stage"]["entities"]["calls_total"] == 2
+    rows = payload["per_stage_model"]
+    a, b = rows["entities · model-a"], rows["entities · model-b"]
+    assert (a["calls_total"], b["calls_total"]) == (1, 1)
+    assert a["decode_tok_s"]["median"] == 200   # 400 tok over 2.0 s from first reasoning token
+    assert b["decode_tok_s"]["median"] == 200   # 100 tok over 0.5 s
+    assert (a["calls_retried"], b["calls_retried"]) == (0, 1)
+
+
+def test_decode_rate_counts_only_content_tokens_when_reasoning_is_untimed(tmp_path):
+    """Without a reasoning timestamp the reasoning ran before ttft, so
+    counting it inside the ttft→last window would overstate the rate."""
+    jsonl = tmp_path / "llm-calls.jsonl"
+    _write_jsonl(jsonl, [
+        {"event": "begin", "call_id": "0001", "stage": "extract", "category": "split_00",
+         "model": "m", "started_at_iso": "2026-05-08T00:00:00.000Z"},
+        {"event": "end", "call_id": "0001", "duration_ms": 30000, "success": True,
+         "completion_tokens": 3000, "reasoning_tokens": 1000, "content_tokens": 2000,
+         "ttft_ms": 20000, "last_token_ms": 30000},
+    ])
+    st = materialize_run_stats(jsonl)["per_stage"]["extract"]
+    assert st["decode_tok_s"]["median"] == 200   # 2000 content tok over 10 s
+
+
+def test_first_token_is_the_per_call_minimum_before_the_distribution(tmp_path):
+    """Calls that stream reasoning first and calls that don't must not be
+    mixed through min(p50 ttft, p50 ttfr): the per-call first token is
+    taken first, then its median."""
+    jsonl = tmp_path / "llm-calls.jsonl"
+    events = []
+    for i, (ttft, ttfr) in enumerate([(1000, 20), (1000, 20), (30, None)], 1):
+        cid = f"{i:04d}"
+        events += [
+            {"event": "begin", "call_id": cid, "stage": "extract", "category": f"s{i}",
+             "model": "m", "started_at_iso": "2026-05-08T00:00:00.000Z"},
+            {"event": "end", "call_id": cid, "duration_ms": 2000, "success": True,
+             "completion_tokens": 10, "ttft_ms": ttft, "ttfr_ms": ttfr, "last_token_ms": 1500},
+        ]
+    _write_jsonl(jsonl, events)
+    st = materialize_run_stats(jsonl)["per_stage"]["extract"]
+    assert st["first_token_ms"]["median"] == 20

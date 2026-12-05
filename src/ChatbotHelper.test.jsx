@@ -3,6 +3,7 @@ import { render, cleanup, fireEvent, screen, waitFor, act } from "@testing-libra
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import ChatbotHelper, {
   renumberCitations,
   renderAnswerWithRefs,
@@ -11,11 +12,24 @@ import ChatbotHelper, {
   labelForRun,
   convoLastDate,
   msgTime,
+  chatSnippet,
+  chatTurnId,
+  inexactQuoteNote,
 } from "./ChatbotHelper";
 import { prettyDate, prettyDateTime } from "./dateFormat";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+
+// Chat is now a permanent panel — open on mount. Older tests opened it
+// by clicking the corner pill first; that's now a no-op unless the panel
+// was explicitly collapsed. Tolerant: click the pill only when present.
+function openChatPanel() {
+  const pill = screen.queryByTestId("chatbot-helper-pill");
+  if (pill) fireEvent.click(pill);
+}
 
 // Render the panel and capture the `chatbot-event` handler the component
 // subscribes to. Tests drive the component by calling the captured
@@ -29,7 +43,11 @@ async function renderAndGetHandler(props = {}) {
   });
   vi.mocked(invoke).mockImplementation(convoMock());
   const utils = render(<ChatbotHelper {...props} />);
-  fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+  // Chat is now a permanent panel — it's open on mount, so the event
+  // subscription is live without opening the pill first. Older behavior
+  // started collapsed; click the pill only if it's still showing.
+  const pill = screen.queryByTestId("chatbot-helper-pill");
+  if (pill) fireEvent.click(pill);
   await waitFor(() => expect(handler).toBeTruthy());
   return { handler, ...utils };
 }
@@ -85,6 +103,10 @@ describe("ChatbotHelper — async-listener cleanup race (doubled-output bug)", (
   it("tears down a subscription whose listen() resolves after unmount", async () => {
     let resolveListen;
     const unlistenSpy = vi.fn();
+    // The panel is open on mount now, so the open-effect calls
+    // refreshRuns() → invoke("chatbot_list_runs"); mock invoke so that
+    // promise chain doesn't throw (this test is about listener teardown).
+    vi.mocked(invoke).mockResolvedValue(undefined);
     vi.mocked(listen).mockImplementation(
       () =>
         new Promise((res) => {
@@ -107,7 +129,7 @@ describe("ChatbotHelper — async-listener cleanup race (doubled-output bug)", (
     });
     vi.mocked(invoke).mockResolvedValue(undefined);
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     await waitFor(() => expect(handler).toBeTruthy());
     const user = userEvent.setup();
     await user.type(screen.getByTestId("chatbot-helper-input"), "q");
@@ -118,16 +140,27 @@ describe("ChatbotHelper — async-listener cleanup race (doubled-output bug)", (
 });
 
 describe("ChatbotHelper — collapsed/expanded toggle", () => {
-  it("renders only the pill before open", () => {
+  it("starts minimized (pill); openSignal pops the panel open", () => {
     vi.mocked(listen).mockResolvedValue(() => {});
-    render(<ChatbotHelper />);
+    // Empty-vault first-run: chat is minimized to the corner pill.
+    const { rerender } = render(<ChatbotHelper openSignal={0} />);
     expect(screen.getByTestId("chatbot-helper-pill")).toBeTruthy();
     expect(screen.queryByTestId("chatbot-helper-panel")).toBeNull();
+    // App bumps openSignal once the first file is fast-ingested → open.
+    rerender(<ChatbotHelper openSignal={1} />);
+    expect(screen.getByTestId("chatbot-helper-panel")).toBeTruthy();
+    expect(screen.queryByTestId("chatbot-helper-pill")).toBeNull();
   });
 
-  it("clicking the pill expands the panel", () => {
+  it("collapsing to the pill, then clicking it re-expands the panel", () => {
     vi.mocked(listen).mockResolvedValue(() => {});
     render(<ChatbotHelper />);
+    // Starts minimized — open it first.
+    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    expect(screen.getByTestId("chatbot-helper-panel")).toBeTruthy();
+    // Collapse → pill, then re-open.
+    fireEvent.click(screen.getByTestId("chatbot-helper-close"));
+    expect(screen.queryByTestId("chatbot-helper-panel")).toBeNull();
     fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
     expect(screen.getByTestId("chatbot-helper-panel")).toBeTruthy();
   });
@@ -135,7 +168,7 @@ describe("ChatbotHelper — collapsed/expanded toggle", () => {
   it("clicking close collapses back to the pill", () => {
     vi.mocked(listen).mockResolvedValue(() => {});
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     fireEvent.click(screen.getByTestId("chatbot-helper-close"));
     expect(screen.queryByTestId("chatbot-helper-panel")).toBeNull();
     expect(screen.getByTestId("chatbot-helper-pill")).toBeTruthy();
@@ -144,7 +177,7 @@ describe("ChatbotHelper — collapsed/expanded toggle", () => {
   it("the minimize control reads as collapse, not close (_ + label)", () => {
     vi.mocked(listen).mockResolvedValue(() => {});
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     const btn = screen.getByTestId("chatbot-helper-close");
     expect(btn.textContent).toBe("_");
     expect(btn.getAttribute("aria-label")).toBe("Collapse chat");
@@ -153,7 +186,7 @@ describe("ChatbotHelper — collapsed/expanded toggle", () => {
   it("clicking the header bar (non-interactive area) collapses", () => {
     vi.mocked(listen).mockResolvedValue(() => {});
     const { container } = render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     // The title is a plain, non-interactive part of the black bar —
     // clicking it must collapse, same as the _ button.
     fireEvent.click(container.querySelector(".chatbot-helper-title"));
@@ -164,12 +197,12 @@ describe("ChatbotHelper — collapsed/expanded toggle", () => {
   it("a click on an interactive control in the bar does not collapse", () => {
     vi.mocked(listen).mockResolvedValue(() => {});
     const { container } = render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     // Drive the header's click handler directly with a synthetic
     // target inside an interactive element: the hit-target guard must
     // bail out so the bar-click does NOT collapse. (The _ button's own
     // handler still collapses on a real click — covered above; this
-    // isolates the guard so a future in-bar control — #533 / director
+    // isolates the guard so a future in-bar control — #533 / human
     // additions — can't accidentally minimize the panel.)
     const header = container.querySelector(".chatbot-helper-header");
     const probe = document.createElement("button");
@@ -186,6 +219,7 @@ describe("ChatbotHelper — send flow", () => {
     await user.type(screen.getByTestId("chatbot-helper-input"), "what did I do?");
     await user.click(screen.getByTestId("chatbot-helper-send"));
     expect(invoke).toHaveBeenCalledWith("chatbot", {
+      convoTurnId: expect.any(Number),
       query: "what did I do?",
       history: [],
     });
@@ -240,8 +274,10 @@ describe("ChatbotHelper — send flow", () => {
   it("renames the surface to Chat About Your Data", async () => {
     vi.mocked(listen).mockResolvedValue(() => {});
     render(<ChatbotHelper />);
+    // Starts minimized — the collapsed pill carries the label...
     expect(screen.getByTestId("chatbot-helper-pill").textContent)
       .toBe("Chat About Your Data");
+    // ...and the open panel title shows the same label.
     fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
     expect(screen.getByText("Chat About Your Data")).toBeTruthy();
   });
@@ -293,7 +329,7 @@ describe("ChatbotHelper — send flow", () => {
       cmd === "chatbot_list_runs" ? rows : undefined,
     );
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     await waitFor(() => expect(handler).toBeTruthy());
 
     // The shared dropdown's collapsed toggle shows the backend-marked
@@ -343,6 +379,44 @@ describe("ChatbotHelper — send flow", () => {
     );
   });
 
+  it("choosing the source the chat is on by default makes it a hand pick; a hand pick is not re-sent", async () => {
+    let handler = null;
+    vi.mocked(listen).mockImplementation(async (evt, fn) => {
+      if (evt === "chatbot-event") handler = fn;
+      return () => {};
+    });
+    const rows = [
+      { run_id: "set:vault", label: "Vault - everything", created_at: "2026-05-16T03:14:54Z", store_path: "/v", bound: false },
+      { run_id: "file:file-a.md", label: "a.md", created_at: "2026-05-16T01:14:42Z", store_path: "/a", bound: true },
+    ];
+    vi.mocked(invoke).mockImplementation(async (cmd) =>
+      cmd === "chatbot_list_runs" ? rows : undefined,
+    );
+    render(<ChatbotHelper />);
+    openChatPanel();
+    await waitFor(() => expect(handler).toBeTruthy());
+    const pickA = async () => {
+      fireEvent.click(await screen.findByTestId("chatbot-helper-runtoggle"));
+      fireEvent.click(await screen.findByTestId("chatbot-helper-runrow-name-file:file-a.md"));
+    };
+    const picks = () =>
+      vi.mocked(invoke).mock.calls.filter((c) => c[0] === "chatbot_select_run");
+
+    // On the file by default (after its ingest): choosing it is a pick.
+    act(() => {
+      handler({ payload: { event: "chatbot_bound", run: "file:file-a.md", selection: "default" } });
+    });
+    await pickA();
+    expect(picks()).toEqual([["chatbot_select_run", { runId: "file:file-a.md" }]]);
+
+    // Already a hand pick: choosing it again changes nothing.
+    act(() => {
+      handler({ payload: { event: "chatbot_bound", run: "file:file-a.md", selection: "user" } });
+    });
+    await pickA();
+    expect(picks()).toHaveLength(1);
+  });
+
   it("shows the run's name (rename, else 4-letter id) alongside the label (#531)", async () => {
     vi.mocked(listen).mockImplementation(async () => () => {});
     const rows = [
@@ -372,7 +446,7 @@ describe("ChatbotHelper — send flow", () => {
           ? "cp9y"
           : "";
     render(<ChatbotHelper resolveRunName={resolveRunName} />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
 
     const toggle = await screen.findByTestId("chatbot-helper-runtoggle");
     // Collapsed toggle: 4-letter id appended to the bound run's subject
@@ -451,6 +525,7 @@ describe("ChatbotHelper — send flow", () => {
     expect(input.value).toBe("line1\nline2");
     await user.keyboard("{Enter}");
     expect(invoke).toHaveBeenCalledWith("chatbot", {
+      convoTurnId: expect.any(Number),
       query: "line1\nline2",
       history: [],
     });
@@ -515,6 +590,7 @@ describe("ChatbotHelper — multi-turn transcript", () => {
     ]);
     // The completed prior turn is fed back as conversation history.
     expect(lastInvokeArgs("chatbot")).toEqual({
+      convoTurnId: expect.any(Number),
       query: "follow up",
       history: [
         { role: "user", content: "first question" },
@@ -524,7 +600,7 @@ describe("ChatbotHelper — multi-turn transcript", () => {
   });
 
   it("keeps a cancelled turn's user message in history (the name-recall bug)", async () => {
-    // Director's root-caused defect: "my name is alex" → response
+    // Human's root-caused defect: "my name is alex" → response
     // Stopped → "what's my name" must still send "my name is alex" to
     // the model. History must include EVERY user message since the
     // last successful answer, not just completed user→assistant pairs.
@@ -538,6 +614,7 @@ describe("ChatbotHelper — multi-turn transcript", () => {
     await user.type(input, "what's my name");
     await user.click(screen.getByTestId("chatbot-helper-send"));
     expect(lastInvokeArgs("chatbot")).toEqual({
+      convoTurnId: expect.any(Number),
       query: "what's my name",
       history: [{ role: "user", content: "my name is alex" }],
     });
@@ -554,6 +631,7 @@ describe("ChatbotHelper — multi-turn transcript", () => {
     await user.type(input, "continue");
     await user.click(screen.getByTestId("chatbot-helper-send"));
     expect(lastInvokeArgs("chatbot")).toEqual({
+      convoTurnId: expect.any(Number),
       query: "continue",
       history: [
         { role: "user", content: "tell me a long story" },
@@ -583,8 +661,36 @@ describe("ChatbotHelper — multi-turn transcript", () => {
     // The refused turn's user message survives (existing contract for
     // partial / errored turns); its assistant slot is dropped.
     expect(lastInvokeArgs("chatbot")).toEqual({
+      convoTurnId: expect.any(Number),
       query: "again",
       history: [{ role: "user", content: "first question" }],
+    });
+  });
+
+  it("sends each answer's citations with the source that answered it", async () => {
+    // The host looks the ids up in the store it is bound to now, and
+    // seeds them only when that is the answer's own source and each
+    // record still has the cited fingerprint.
+    const user = userEvent.setup();
+    const { handler } = await renderAndGetHandler();
+    const input = screen.getByTestId("chatbot-helper-input");
+    await user.type(input, "who asked me?");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    act(() => { handler({ payload: { event: "chatbot_chunk", delta: "Marta did [1]." } }); });
+    act(() => {
+      handler({ payload: {
+        event: "chatbot_done",
+        resources: [{ index: 1, kind: "fact", record_id: "garden:0", preview: "p", fingerprint: "fp0" }],
+        run: "file:file-a.md",
+        selection: "default",
+      } });
+    });
+    await user.type(input, "tell me more about [1]");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    expect(lastInvokeArgs("chatbot").history[1]).toMatchObject({
+      role: "assistant",
+      cited_refs: [{ kind: "fact", record_id: "garden:0", fingerprint: "fp0" }],
+      cited_run: "file:file-a.md",
     });
   });
 
@@ -603,6 +709,7 @@ describe("ChatbotHelper — multi-turn transcript", () => {
     await user.type(input, "more");
     await user.click(screen.getByTestId("chatbot-helper-send"));
     expect(lastInvokeArgs("chatbot")).toEqual({
+      convoTurnId: expect.any(Number),
       query: "more",
       history: [
         { role: "user", content: "tell me about work" },
@@ -671,6 +778,166 @@ describe("ChatbotHelper — multi-turn transcript", () => {
       }),
       "run-xyz",
     );
+  });
+
+  it("web citations: distinct search label, no store resolution, click opens the browser", async () => {
+    const user = userEvent.setup();
+    const onOpenResource = vi.fn();
+    const resolveResource = vi.fn(async () => ({ relPath: "x", label: "y" }));
+    const { handler } = await renderAndGetHandler({
+      onOpenResource, resolveResource,
+    });
+    await user.type(screen.getByTestId("chatbot-helper-input"), "capital of france?");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    // A web hop labels the live status as a WEB search — the user-visible
+    // signal that this query text is leaving the machine.
+    act(() => {
+      handler({ payload: {
+        event: "chatbot_retrieving", query: "capital of france",
+        tool: "web_search",
+      } });
+    });
+    expect(screen.getByTestId("chatbot-helper-retrieving").textContent)
+      .toContain("Searching the web for “capital of france”");
+    act(() => { handler({ payload: { event: "chatbot_chunk", delta: "Paris [1]" } }); });
+    const webRes = {
+      index: 1, kind: "web", record_id: "https://x.example/paris",
+      url: "https://x.example/paris", title: "Paris page",
+      preview: "(web) Paris page — Paris is the capital.",
+    };
+    act(() => {
+      handler({ payload: { event: "chatbot_done", resources: [webRes] } });
+    });
+    // All-web reply: heading says the web, not "your data".
+    expect(screen.getByTestId("chatbot-helper-resources").textContent)
+      .toContain("Sources from the web");
+    // Web rows resolve locally (title · host) — the store resolver is
+    // never asked about a URL it can't know.
+    expect(resolveResource).not.toHaveBeenCalled();
+    // NBSP-wrapped middot in the rendered label (ResourceItem's
+    // wrap-safe separator) — assert the parts, not the separator.
+    await waitFor(() => {
+      const label = screen.getByTestId("chatbot-helper-resource-1").textContent;
+      expect(label).toContain("Paris page");
+      expect(label).toContain("x.example");
+    });
+    // Clicking opens the page in the system browser, not the vault.
+    await user.click(screen.getByTestId("chatbot-helper-resource-open-1"));
+    expect(openUrl).toHaveBeenCalledWith("https://x.example/paris");
+    expect(onOpenResource).not.toHaveBeenCalled();
+  });
+
+  it("a chat citation labels by convo + message snippet and clicking opens that conversation", async () => {
+    const user = userEvent.setup();
+    const onOpenResource = vi.fn();
+    const resolveResource = vi.fn(async () => ({ relPath: "x", label: "y" }));
+    const { handler } = await renderAndGetHandler({
+      onOpenResource, resolveResource,
+    });
+    await user.type(screen.getByTestId("chatbot-helper-input"), "what did we say about Alice?");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    act(() => { handler({ payload: { event: "chatbot_chunk", delta: "You said [1]" } }); });
+    const chatRes = {
+      index: 1, kind: "chat", record_id: "chat:2026-07-20T01-36-34Z@2",
+      cid: "2026-07-20T01-36-34Z", title: "cli-chat-3", turn_index: 2,
+      preview: "User: who is Alice\nAssistant: your cousin",
+    };
+    act(() => {
+      handler({ payload: { event: "chatbot_done", resources: [chatRes] } });
+    });
+    // Chat rows resolve locally — the store resolver is never asked (chat
+    // isn't a run-tree record).
+    expect(resolveResource).not.toHaveBeenCalled();
+    // Label carries the message snippet (the user's question), so two
+    // citations to different messages of the same convo aren't identical.
+    await waitFor(() => {
+      const label = screen.getByTestId("chatbot-helper-resource-1").textContent;
+      expect(label).toContain("cli-chat-3");
+      expect(label).toContain("who is Alice");
+    });
+    // Clicking cites back to the source conversation — switches to it
+    // (loads its turns), doesn't route to the vault file tree.
+    await user.click(screen.getByTestId("chatbot-helper-resource-open-1"));
+    expect(lastInvokeArgs("chatbot_load_conversation"))
+      .toEqual({ id: "2026-07-20T01-36-34Z" });
+    expect(onOpenResource).not.toHaveBeenCalled();
+  });
+
+  it("chat citation navigation supports Back/Forward across conversations", async () => {
+    const user = userEvent.setup();
+    const { handler } = await renderAndGetHandler();
+    // Wait for mount-init to bind the active conversation (so the first
+    // navigation can seed the current location for Back).
+    await waitFor(() =>
+      expect(lastInvokeArgs("chatbot_load_conversation")).toEqual({ id: CONVO.id }));
+    // No history yet → both disabled (same as the content pane on load).
+    expect(screen.getByTestId("chatbot-helper-nav-back").disabled).toBe(true);
+    expect(screen.getByTestId("chatbot-helper-nav-forward").disabled).toBe(true);
+
+    await user.type(screen.getByTestId("chatbot-helper-input"), "recall?");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    act(() => { handler({ payload: { event: "chatbot_chunk", delta: "see [1]" } }); });
+    const chatRes = {
+      index: 1, kind: "chat", record_id: "chat:2026-07-20T01-36-34Z@2",
+      cid: "2026-07-20T01-36-34Z", title: "cli-chat-3", turn_index: 2,
+      preview: "User: q\nAssistant: a",
+    };
+    act(() => {
+      handler({ payload: { event: "chatbot_done", resources: [chatRes] } });
+    });
+
+    // Click the citation → navigate to the cited conversation. Back turns
+    // on, Forward stays off (we're at the tip).
+    await user.click(screen.getByTestId("chatbot-helper-resource-open-1"));
+    expect(lastInvokeArgs("chatbot_load_conversation"))
+      .toEqual({ id: "2026-07-20T01-36-34Z" });
+    await waitFor(() =>
+      expect(screen.getByTestId("chatbot-helper-nav-back").disabled).toBe(false));
+    expect(screen.getByTestId("chatbot-helper-nav-forward").disabled).toBe(true);
+
+    // Back → returns to the conversation we came from.
+    await user.click(screen.getByTestId("chatbot-helper-nav-back"));
+    expect(lastInvokeArgs("chatbot_load_conversation")).toEqual({ id: CONVO.id });
+    await waitFor(() =>
+      expect(screen.getByTestId("chatbot-helper-nav-forward").disabled).toBe(false));
+
+    // Forward → returns to the cited conversation.
+    await user.click(screen.getByTestId("chatbot-helper-nav-forward"));
+    expect(lastInvokeArgs("chatbot_load_conversation"))
+      .toEqual({ id: "2026-07-20T01-36-34Z" });
+  });
+
+  it("empty states name the tool that came up empty (web vs vault vs both)", async () => {
+    const user = userEvent.setup();
+    const { handler } = await renderAndGetHandler();
+    // Web-only turn that found nothing: the empty state is a WEB miss.
+    await user.type(screen.getByTestId("chatbot-helper-input"), "obscure thing?");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    act(() => {
+      handler({ payload: {
+        event: "chatbot_retrieving", query: "obscure", tool: "web_search",
+      } });
+    });
+    act(() => { handler({ payload: { event: "chatbot_chunk", delta: "Nothing found." } }); });
+    act(() => { handler({ payload: { event: "chatbot_done", resources: [] } }); });
+    expect(screen.getByTestId("chatbot-helper-resources-empty").textContent)
+      .toBe("The web search returned no results.");
+    // Mixed turn (vault + web): wording covers both.
+    await user.type(screen.getByTestId("chatbot-helper-input"), "again?");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    act(() => {
+      handler({ payload: { event: "chatbot_retrieving", query: "v", tool: "search" } });
+    });
+    act(() => {
+      handler({ payload: {
+        event: "chatbot_retrieving", query: "w", tool: "web_search",
+      } });
+    });
+    act(() => { handler({ payload: { event: "chatbot_chunk", delta: "Still nothing." } }); });
+    act(() => { handler({ payload: { event: "chatbot_done", resources: [] } }); });
+    const empties = screen.getAllByTestId("chatbot-helper-resources-empty");
+    expect(empties[empties.length - 1].textContent)
+      .toBe("No matching resources in your data or from the web.");
   });
 
   it("pins the answering run on the turn; a later rebind does NOT re-target old refs (#558)", async () => {
@@ -785,7 +1052,7 @@ describe("ChatbotHelper — multi-turn transcript", () => {
     expect(screen.queryByTestId("chatbot-helper-new")).toBeNull();
     // And the turn stays in the transcript (closing/reopening keeps it).
     fireEvent.click(screen.getByTestId("chatbot-helper-close"));
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     expect(screen.getByTestId("chatbot-helper-q").textContent).toBe("q1");
     expect(screen.getByTestId("chatbot-helper-a").textContent).toContain("a1");
   });
@@ -931,6 +1198,70 @@ describe("renderAnswerWithRefs — clickable in-body [N] (reuse, not parallel)",
   });
 });
 
+describe("renderAnswerWithRefs — inexact-quote mark", () => {
+  const passage = "Sleep and movement are the first to go";
+
+  it("marks only the occurrence the engine flagged, keeping the text", () => {
+    const r1 = {
+      index: 1, kind: "chunk", record_id: "c:1",
+      inexact_quotes: [{ at: 1, source: passage }],
+    };
+    render(
+      <div data-testid="out">
+        {renderAnswerWithRefs(
+          '"sleep and movement are the first to go" [1]. Then '
+            + '"movement and sleep are the last to go" [1].',
+          [r1], vi.fn(), "May 1",
+        )}
+      </div>,
+    );
+    const [exact, inexact] = screen.getAllByTestId("chatbot-helper-cite-1");
+    expect(exact.className).not.toContain("--inexact");
+    expect(exact.getAttribute("title")).toBe("Open source · May 1");
+    expect(inexact.className).toContain("chatbot-helper-cite--inexact");
+    expect(inexact.getAttribute("title")).toContain("Inexact quote");
+    expect(inexact.getAttribute("title")).toContain(passage);
+    expect(inexact.getAttribute("title")).toContain("Open source · May 1");
+    // The mark is CSS-only: the visible/copied text is unchanged.
+    expect(inexact.textContent).toBe("[1]");
+  });
+
+  it("follows the renumbered index (the flag rides on the resource)", () => {
+    const { answer, resources } = renumberCitations(
+      '"words not in the source here" [7]',
+      [{ index: 7, kind: "chunk", record_id: "c:7",
+         inexact_quotes: [{ at: 0, source: "" }] }],
+    );
+    render(
+      <div>{renderAnswerWithRefs(answer, resources, vi.fn())}</div>,
+    );
+    expect(screen.getByTestId("chatbot-helper-cite-1").className)
+      .toContain("chatbot-helper-cite--inexact");
+  });
+
+  it("a turn saved without the field shows no mark", () => {
+    render(
+      <div>
+        {renderAnswerWithRefs(
+          '"any quote at all here" [1]',
+          [{ index: 1, kind: "chunk", record_id: "c:1" }], vi.fn(),
+        )}
+      </div>,
+    );
+    expect(screen.getByTestId("chatbot-helper-cite-1").className)
+      .not.toContain("--inexact");
+  });
+
+  it("the note says the quote is inexact and shows the passage", () => {
+    const withSource = inexactQuoteNote({ at: 0, source: passage });
+    expect(withSource).toContain("Inexact quote");
+    expect(withSource).toContain(`“${passage}”`);
+    expect(inexactQuoteNote({ at: 0, source: "" })).toBe(
+      "Inexact quote: not word for word in the retrieved text.",
+    );
+  });
+});
+
 describe("runRefDate / prettyDate — date-only on references", () => {
   it("prettyDate is month-day, no time, current year dropped", () => {
     const yr = new Date().getFullYear();
@@ -962,6 +1293,69 @@ describe("runRefDate / prettyDate — date-only on references", () => {
     );
     expect(txt).toContain("src · May 1");
     expect(txt).toContain("[1] fact · w · May 1");
+  });
+
+  it("buildReplyCopyText mirrors web provenance: web heading, no run source, no vault date on web rows", () => {
+    const web = {
+      index: 1, kind: "web", record_id: "https://x.example/p",
+      url: "https://x.example/p", title: "Page",
+    };
+    const vault = {
+      index: 2, kind: "fact", record_id: "w:1", label: "fact · w",
+    };
+    // All-web: web heading, run source line omitted, no date on the row.
+    const allWeb = buildReplyCopyText("Body [1]", [web], "src", "May 1");
+    expect(allWeb).toContain("Sources from the web");
+    expect(allWeb).not.toContain("Resources from your data");
+    expect(allWeb).not.toContain("src");
+    expect(allWeb).toContain("[1] Page · x.example");
+    expect(allWeb).not.toContain("May 1");
+    // Mixed: neutral heading; date stays on vault rows only.
+    const mixed = buildReplyCopyText("Body [1][2]", [web, vault], "src", "May 1");
+    expect(mixed).toContain("Sources\n");
+    expect(mixed).toContain("src · May 1");
+    expect(mixed).toContain("[1] Page · x.example");
+    expect(mixed).not.toContain("x.example · May 1");
+    expect(mixed).toContain("[2] fact · w · May 1");
+  });
+
+  it("buildReplyCopyText labels a chat citation as '<title> · <message snippet>'", () => {
+    // A chat citation cites back to ONE message: the label is the convo's
+    // title + a snippet of that message, so two messages of the same convo
+    // aren't identical rows (#1181). The run date is not appended.
+    const chat = {
+      index: 1, kind: "chat", record_id: "chat:2026-07-20T01-36-34Z@2",
+      cid: "2026-07-20T01-36-34Z", title: "cli-chat-3",
+      preview: "User: who is Alice\nAssistant: your cousin",
+    };
+    const txt = buildReplyCopyText("Body [1]", [chat], "src", "May 1");
+    expect(txt).toContain("[1] cli-chat-3 · who is Alice");
+    expect(txt).not.toContain("who is Alice · May 1");
+  });
+});
+
+describe("ChatbotHelper — chat citation helpers", () => {
+  it("chatSnippet shows the LAST user question, collapses + truncates", () => {
+    expect(chatSnippet("User: who is Alice\nAssistant: your cousin"))
+      .toBe("who is Alice");
+    expect(chatSnippet("no role prefix here")).toBe("no role prefix here");
+    // A consolidated turn carries several questions; show the last (the
+    // one that was actually answered), not the earlier unanswered ones.
+    expect(chatSnippet("User: first try\nUser: what I actually asked\nAssistant: x"))
+      .toBe("what I actually asked");
+    expect(chatSnippet("User: who won the cup\nUser: who won the cup\nAssistant: x"))
+      .toBe("who won the cup");
+    expect(chatSnippet("")).toBe("");
+    const long = `User: ${"x".repeat(100)}`;
+    expect(chatSnippet(long).endsWith("…")).toBe(true);
+    expect(chatSnippet(long).length).toBeLessThanOrEqual(64);
+  });
+
+  it("chatTurnId reads turn_index, else parses @<turn> (ignoring #<chunk>)", () => {
+    expect(chatTurnId({ turn_index: 5 })).toBe(5);
+    expect(chatTurnId({ record_id: "chat:2026-07-20T01-36-34Z@3" })).toBe(3);
+    expect(chatTurnId({ record_id: "chat:2026-07-20T01-36-34Z@3#1" })).toBe(3);
+    expect(chatTurnId({ record_id: "nope" })).toBe(null);
   });
 });
 
@@ -1051,7 +1445,7 @@ describe("ChatbotHelper — transcript persistence across window destroy", () =>
       ),
     );
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     await waitFor(() =>
       expect(screen.getByTestId("chatbot-helper-q").textContent).toBe(
         "my name is alex",
@@ -1103,7 +1497,7 @@ describe("ChatbotHelper — transcript persistence across window destroy", () =>
         resolveResource={resolveResource}
       />,
     );
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     // Re-resolved against the turn's OWN pinned run — no chatbot_bound
     // was ever emitted, no query sent.
     await waitFor(() =>
@@ -1158,7 +1552,7 @@ describe("ChatbotHelper — transcript persistence across window destroy", () =>
         resolveResource={resolveResource}
       />,
     );
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     await waitFor(() =>
       expect(resolveResource).toHaveBeenCalledWith(
         expect.objectContaining({ record_id: "a:1" }), "run-A"));
@@ -1208,6 +1602,7 @@ describe("ChatbotHelper — transcript persistence across window destroy", () =>
     // turns → empty history), the stale partial discarded.
     await waitFor(() =>
       expect(lastInvokeArgs("chatbot")).toEqual({
+        convoTurnId: expect.any(Number),
         query: "tell me a story",
         history: [],
       }),
@@ -1371,6 +1766,26 @@ describe("ChatbotHelper — transcript persistence across window destroy", () =>
     expect(persisted[0]).toMatchObject({ q: "q1", a: "a1", status: "done" });
   });
 
+  it("records on each turn whether its source was picked by hand", async () => {
+    const user = userEvent.setup();
+    const { handler } = await renderAndGetHandler();
+    const input = screen.getByTestId("chatbot-helper-input");
+    await user.type(input, "q1");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    await act(async () => {
+      handler({ payload: { event: "chatbot_done", resources: null, run: "file:file-a.md", selection: "default" } });
+    });
+    await user.type(input, "q2");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    await act(async () => {
+      handler({ payload: { event: "chatbot_done", resources: null, run: "file:file-a.md", selection: "user" } });
+    });
+    expect(lastSavedState().turns.map((t) => [t.runId, t.runPicked])).toEqual([
+      ["file:file-a.md", false],
+      ["file:file-a.md", true],
+    ]);
+  });
+
   it("persists the pending user message immediately on send, before the answer (req 1)", async () => {
     const user = userEvent.setup();
     await renderAndGetHandler();
@@ -1418,6 +1833,7 @@ describe("ChatbotHelper — transcript persistence across window destroy", () =>
     // turn as history, NOT frozen with its stale "partial sec".
     await waitFor(() =>
       expect(lastInvokeArgs("chatbot")).toEqual({
+        convoTurnId: expect.any(Number),
         query: "second q",
         history: [
           { role: "user", content: "first q" },
@@ -1478,7 +1894,7 @@ describe("ChatbotHelper — transcript persistence across window destroy", () =>
     vi.mocked(invoke).mockImplementation(convoMock());
     render(<ChatbotHelper />);
     await act(async () => {});
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     await waitFor(() => expect(lastSavedState()).toBeTruthy());
     expect(lastSavedState().open).toBe(true);
   });
@@ -1493,7 +1909,7 @@ describe("ChatbotHelper — transcript persistence across window destroy", () =>
       }),
     );
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     // Give the rejected load + any effects a tick to flush.
     await act(async () => {});
     expect(
@@ -1638,7 +2054,7 @@ describe("ChatbotHelper — per-message copy button (wiring)", () => {
       ),
     );
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     await screen.findByText("second question");
 
     // No copy button on the user's own messages — only on replies.
@@ -1684,7 +2100,7 @@ describe("ChatbotHelper — per-message copy button (wiring)", () => {
       ),
     );
     render(<ChatbotHelper resolveRunName={resolveRunName} />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     await screen.findByTestId("chatbot-helper-copy-a");
     fireEvent.click(screen.getByTestId("chatbot-helper-copy-a"));
     // Sparse [7]/[3] renumber to [1]/[2] in first-appearance order;
@@ -1718,7 +2134,7 @@ describe("ChatbotHelper — per-message copy button (wiring)", () => {
       ),
     );
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     await screen.findByTestId("chatbot-helper-copy-a");
     fireEvent.click(screen.getByTestId("chatbot-helper-copy-a"));
     expect(writeText).toHaveBeenLastCalledWith("Just chatting, no lookup.");
@@ -1742,7 +2158,7 @@ describe("ChatbotHelper — per-message copy button (wiring)", () => {
       ),
     );
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     const copyBtn = await screen.findByTestId("chatbot-helper-copy-a");
     const resources = screen.getByTestId("chatbot-helper-resources");
     // DOM order within the turn: resources block precedes the copy.
@@ -1792,7 +2208,7 @@ describe("ChatbotHelper — resources block labeled with the turn's own source (
       ),
     );
     render(<ChatbotHelper resolveRunName={resolveRunName} />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     await screen.findByText("about B");
 
     const labels = await waitFor(() => {
@@ -1830,7 +2246,7 @@ describe("ChatbotHelper — resources block labeled with the turn's own source (
       ),
     );
     render(<ChatbotHelper resolveRunName={() => ""} />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     await screen.findByTestId("chatbot-helper-resources");
     expect(screen.queryByTestId("chatbot-helper-refs-source")).toBeNull();
   });
@@ -1876,7 +2292,7 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
     vi.mocked(listen).mockResolvedValue(() => {});
     vi.mocked(invoke).mockImplementation(multiConvoInvoke({}));
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     const toggle = await screen.findByTestId(
       "chatbot-helper-threadtoggle",
     );
@@ -1894,11 +2310,13 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
       runbar.compareDocumentPosition(threadbar) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-    // The menu lists "+ New conversation" at the TOP, then both rows
-    // each with a red-X delete control.
+    // The menu lists the conversations newest-first, each row with a
+    // red-X delete control.
     fireEvent.click(toggle);
     const menu = await screen.findByTestId("chatbot-helper-threadmenu");
-    expect(menu.firstChild.textContent).toBe("+ New conversation");
+    expect(menu.firstChild).toBe(
+      screen.getByTestId(`chatbot-helper-threadrow-${C2.id}`),
+    );
     expect(
       screen.getByTestId(`chatbot-helper-threaddel-${C1.id}`),
     ).toBeTruthy();
@@ -1929,7 +2347,7 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
       multiConvoInvoke({}, [unrenamed]),
     );
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     const toggle = await screen.findByTestId("chatbot-helper-threadtoggle");
     // Ordinal title, no embedded server date.
     expect(toggle.textContent).toContain("Conversation 1");
@@ -1955,7 +2373,7 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
       return undefined;
     });
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     const toggle = await screen.findByTestId(
       "chatbot-helper-threadtoggle",
     );
@@ -2003,7 +2421,7 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
       }),
     );
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     fireEvent.click(
       await screen.findByTestId("chatbot-helper-threadtoggle"),
     );
@@ -2018,10 +2436,40 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
     expect(lastInvokeArgs("chatbot_set_active_conversation")).toEqual({
       id: C1.id,
       runId: "run-old",
+      // The turn predates the record of how its source was chosen, so it
+      // may have been a hand pick: restored as one.
+      runPicked: true,
     });
   });
 
-  it("'+ New conversation' mints a fresh thread and shows it empty", async () => {
+  it("switching into a conversation whose source was never picked by hand restores it as the default", async () => {
+    vi.mocked(listen).mockResolvedValue(() => {});
+    vi.mocked(invoke).mockImplementation(
+      multiConvoInvoke({
+        [C1.id]: {
+          open: true,
+          turns: [
+            { id: 1, q: "older thread q", a: "a", status: "done", runId: "file:file-a.md", runPicked: false },
+          ],
+        },
+      }),
+    );
+    render(<ChatbotHelper />);
+    openChatPanel();
+    fireEvent.click(
+      await screen.findByTestId("chatbot-helper-threadtoggle"),
+    );
+    fireEvent.click(screen.getByText(C1.label));
+    await waitFor(() =>
+      expect(lastInvokeArgs("chatbot_set_active_conversation")).toEqual({
+        id: C1.id,
+        runId: "file:file-a.md",
+        runPicked: false,
+      }),
+    );
+  });
+
+  it("'+ New' is visible without opening the picker and one click starts a fresh active thread", async () => {
     // A freshly created conversation has no alias yet — it's named by
     // its 4-letter perma-id (Model A), which is what the picker shows.
     const NEW = {
@@ -2047,20 +2495,29 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
       return undefined;
     });
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     await waitFor(() =>
       expect(screen.getByTestId("chatbot-helper-q").textContent).toBe(
         "prior",
       ),
     );
-    fireEvent.click(screen.getByTestId("chatbot-helper-threadtoggle"));
-    fireEvent.click(screen.getByTestId("chatbot-helper-threadnew"));
+    // Reachable with the picker closed: a real button in the
+    // Conversation bar, named for what it does.
+    expect(screen.queryByTestId("chatbot-helper-threadmenu")).toBeNull();
+    const newBtn = screen.getByRole("button", { name: "New conversation" });
+    expect(newBtn).toBe(screen.getByTestId("chatbot-helper-threadnew"));
+    expect(
+      screen.getByTestId("chatbot-helper-threadbar").contains(newBtn),
+    ).toBe(true);
+    expect(newBtn.disabled).toBe(false);
+    // One click, no dropdown step.
+    fireEvent.click(newBtn);
     await waitFor(() =>
       expect(
         vi
           .mocked(invoke)
-          .mock.calls.some((c) => c[0] === "chatbot_new_conversation"),
-      ).toBe(true),
+          .mock.calls.filter((c) => c[0] === "chatbot_new_conversation"),
+      ).toHaveLength(1),
     );
     // Fresh thread is active + empty; the prior turn is gone from view
     // (not destroyed — it stays its own selectable conversation).
@@ -2070,6 +2527,318 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
     expect(
       screen.getByTestId("chatbot-helper-threadtoggle").textContent,
     ).toContain(NEW.label);
+  });
+
+  it("'+ New' holds a pending create: a repeat click and a send are refused, then controls recover", async () => {
+    const NEW = {
+      id: "2026-05-03T12-00-00Z",
+      created: "2026-05-03T12-00-00Z",
+      label: "wp3k",
+      name: "2026-05-03T12-00-00Z-wp3k",
+      short_id: "wp3k",
+      alias: "",
+    };
+    let resolveCreate;
+    vi.mocked(listen).mockResolvedValue(() => {});
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "chatbot_new_conversation")
+        return new Promise((r) => { resolveCreate = r; });
+      if (cmd === "chatbot") return 1;
+      return multiConvoInvoke({
+        [C2.id]: {
+          open: true,
+          turns: [{ id: 1, q: "prior", a: "prior a", status: "done",
+            retrieving: false, retrievingQuery: "", resources: null }],
+        },
+      })(cmd, args);
+    });
+    const callsOf = (cmd) =>
+      vi.mocked(invoke).mock.calls.filter((c) => c[0] === cmd);
+    render(<ChatbotHelper />);
+    openChatPanel();
+    await waitFor(() =>
+      expect(screen.getByTestId("chatbot-helper-q").textContent).toBe("prior"),
+    );
+    const input = screen.getByTestId("chatbot-helper-input");
+    fireEvent.change(input, { target: { value: "for the new thread" } });
+    const newBtn = screen.getByTestId("chatbot-helper-threadnew");
+    await waitFor(() => expect(newBtn.disabled).toBe(false));
+
+    // Two clicks before React re-renders: only the synchronous guard can
+    // stop the second one.
+    act(() => {
+      newBtn.click();
+      newBtn.click();
+    });
+    expect(callsOf("chatbot_new_conversation")).toHaveLength(1);
+    // While the create is pending, the thread-changing controls wait.
+    expect(screen.getByTestId("chatbot-helper-threadnew").disabled).toBe(true);
+    expect(screen.getByTestId("chatbot-helper-send").disabled).toBe(true);
+    expect(screen.getByTestId("chatbot-helper-threadtoggle").disabled).toBe(true);
+    // Enter in the composer goes through the same send path: refused.
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(callsOf("chatbot")).toHaveLength(0);
+    // The old thread's turn is still shown untouched.
+    expect(screen.getByTestId("chatbot-helper-q").textContent).toBe("prior");
+
+    await act(async () => {
+      resolveCreate(NEW);
+    });
+    // Exactly one conversation was minted and it is active and empty;
+    // the draft the user typed is kept for it.
+    expect(callsOf("chatbot_new_conversation")).toHaveLength(1);
+    expect(
+      screen.getByTestId("chatbot-helper-threadtoggle").textContent,
+    ).toContain(NEW.label);
+    expect(screen.queryByTestId("chatbot-helper-q")).toBeNull();
+    expect(input.value).toBe("for the new thread");
+    // Controls recover, and a send now starts the turn in the new thread
+    // with no history from the old one.
+    expect(screen.getByTestId("chatbot-helper-threadnew").disabled).toBe(false);
+    expect(screen.getByTestId("chatbot-helper-threadtoggle").disabled).toBe(false);
+    const send = screen.getByTestId("chatbot-helper-send");
+    expect(send.disabled).toBe(false);
+    fireEvent.click(send);
+    await waitFor(() => expect(callsOf("chatbot")).toHaveLength(1));
+    expect(lastInvokeArgs("chatbot").history).toEqual([]);
+    expect(screen.getByTestId("chatbot-helper-q").textContent).toBe(
+      "for the new thread",
+    );
+  });
+
+  it("a switch with its load pending holds '+ New' off; shown turns, bind and saves stay on one id", async () => {
+    const NEW = {
+      id: "2026-05-03T12-00-00Z",
+      created: "2026-05-03T12-00-00Z",
+      label: "wp3k",
+      name: "2026-05-03T12-00-00Z-wp3k",
+      short_id: "wp3k",
+      alias: "",
+    };
+    const turn = (q) => ({ id: 1, q, a: `${q} a`, status: "done",
+      retrieving: false, retrievingQuery: "", resources: null });
+    let resolveC1Load;
+    vi.mocked(listen).mockResolvedValue(() => {});
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "chatbot_list_conversations") return [C2, C1];
+      if (cmd === "chatbot_load_conversation") {
+        if (args.id === C1.id)
+          return new Promise((r) => { resolveC1Load = r; });
+        return { open: true, turns: [turn("c2 q")] };
+      }
+      if (cmd === "chatbot_new_conversation") return NEW;
+      return undefined;
+    });
+    const callsOf = (cmd) =>
+      vi.mocked(invoke).mock.calls.filter((c) => c[0] === cmd);
+    // Every save writes turns that belong to the id it saves under.
+    const ownerOf = { "c2 q": C2.id, "c1 q": C1.id };
+    const expectSavesAgree = () => {
+      for (const [, { id, state }] of callsOf("chatbot_save_conversation")) {
+        for (const t of state.turns) expect(id).toBe(ownerOf[t.q]);
+      }
+    };
+    render(<ChatbotHelper />);
+    openChatPanel();
+    await waitFor(() =>
+      expect(screen.getByTestId("chatbot-helper-q").textContent).toBe("c2 q"),
+    );
+    const newBtn = screen.getByTestId("chatbot-helper-threadnew");
+    await waitFor(() => expect(newBtn.disabled).toBe(false));
+
+    // Start switching to C1 and click New in the same tick, before the
+    // re-render that disables it.
+    fireEvent.click(screen.getByTestId("chatbot-helper-threadtoggle"));
+    const c1Row = screen.getByText(C1.label);
+    act(() => {
+      c1Row.click();
+      newBtn.click();
+    });
+    expect(callsOf("chatbot_new_conversation")).toHaveLength(0);
+    expect(newBtn.disabled).toBe(true);
+    expect(screen.getByTestId("chatbot-helper-threadtoggle").disabled).toBe(true);
+
+    await act(async () => {
+      resolveC1Load({ open: true, turns: [turn("c1 q")] });
+    });
+    // C1 is what's shown, named, bound and saved.
+    expect(screen.getByTestId("chatbot-helper-q").textContent).toBe("c1 q");
+    expect(
+      screen.getByTestId("chatbot-helper-threadtoggle").textContent,
+    ).toContain(C1.label);
+    expect(lastInvokeArgs("chatbot_set_active_conversation").id).toBe(C1.id);
+    expectSavesAgree();
+
+    // With the switch settled, New works and the old turns stay with C1.
+    await waitFor(() => expect(newBtn.disabled).toBe(false));
+    fireEvent.click(newBtn);
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("chatbot-helper-threadtoggle").textContent,
+      ).toContain(NEW.label),
+    );
+    expect(callsOf("chatbot_new_conversation")).toHaveLength(1);
+    expect(screen.queryByTestId("chatbot-helper-q")).toBeNull();
+    expectSavesAgree();
+  });
+
+  it("a chat citation clicked while '+ New' is pending does not switch threads", async () => {
+    const NEW = {
+      id: "2026-05-03T12-00-00Z",
+      created: "2026-05-03T12-00-00Z",
+      label: "wp3k",
+      name: "2026-05-03T12-00-00Z-wp3k",
+      short_id: "wp3k",
+      alias: "",
+    };
+    const CITED = "2026-07-20T01-36-34Z";
+    let resolveCreate;
+    const { handler } = await renderAndGetHandler();
+    vi.mocked(invoke).mockImplementation(convoMock(async (cmd) => {
+      if (cmd === "chatbot_new_conversation")
+        return new Promise((r) => { resolveCreate = r; });
+      return undefined;
+    }));
+    const user = userEvent.setup();
+    await user.type(screen.getByTestId("chatbot-helper-input"), "recall?");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    act(() => { handler({ payload: { event: "chatbot_chunk", delta: "see [1]" } }); });
+    act(() => {
+      handler({ payload: { event: "chatbot_done", resources: [{
+        index: 1, kind: "chat", record_id: `chat:${CITED}@2`, cid: CITED,
+        title: "cli-chat-3", turn_index: 2, preview: "User: q\nAssistant: a",
+      }] } });
+    });
+    const newBtn = screen.getByTestId("chatbot-helper-threadnew");
+    await waitFor(() => expect(newBtn.disabled).toBe(false));
+
+    fireEvent.click(newBtn);
+    fireEvent.click(screen.getByTestId("chatbot-helper-resource-open-1"));
+    const loadedCited = () =>
+      vi.mocked(invoke).mock.calls.some(
+        (c) => c[0] === "chatbot_load_conversation" && c[1]?.id === CITED,
+      );
+    expect(loadedCited()).toBe(false);
+
+    await act(async () => {
+      resolveCreate(NEW);
+    });
+    expect(
+      screen.getByTestId("chatbot-helper-threadtoggle").textContent,
+    ).toContain(NEW.label);
+    expect(screen.queryByTestId("chatbot-helper-q")).toBeNull();
+    expect(loadedCited()).toBe(false);
+    const saves = vi.mocked(invoke).mock.calls.filter(
+      (c) => c[0] === "chatbot_save_conversation",
+    );
+    expect(saves[saves.length - 1][1]).toMatchObject({
+      id: NEW.id,
+      state: { turns: [] },
+    });
+  });
+
+  it("'+ New' waits for the startup load and rebind, so neither can land over the new thread", async () => {
+    let resolveLoad;
+    let resolveBind;
+    vi.mocked(listen).mockResolvedValue(() => {});
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "chatbot_list_conversations") return [C2, C1];
+      if (cmd === "chatbot_load_conversation")
+        return new Promise((r) => { resolveLoad = r; });
+      if (cmd === "chatbot_set_active_conversation")
+        return new Promise((r) => { resolveBind = r; });
+      return undefined;
+    });
+    render(<ChatbotHelper />);
+    openChatPanel();
+    await waitFor(() => expect(resolveLoad).toBeTypeOf("function"));
+    const newBtn = screen.getByTestId("chatbot-helper-threadnew");
+    expect(newBtn.disabled).toBe(true);
+    await act(async () => {
+      resolveLoad({ open: true, turns: [] });
+    });
+    // Load applied, rebind still pending: still held.
+    await waitFor(() => expect(resolveBind).toBeTypeOf("function"));
+    expect(newBtn.disabled).toBe(true);
+    await act(async () => {
+      resolveBind();
+    });
+    await waitFor(() => expect(newBtn.disabled).toBe(false));
+  });
+
+  it("'+ New' is usable after a failed startup load", async () => {
+    vi.mocked(listen).mockResolvedValue(() => {});
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "chatbot_list_conversations") throw new Error("boom");
+      return undefined;
+    });
+    render(<ChatbotHelper />);
+    openChatPanel();
+    await waitFor(() =>
+      expect(screen.getByTestId("chatbot-helper-threadnew").disabled).toBe(
+        false,
+      ),
+    );
+  });
+
+  it("'+ New' is disabled while a reply streams and re-enables after", async () => {
+    const user = userEvent.setup();
+    const { handler } = await renderAndGetHandler();
+    const newBtn = screen.getByTestId("chatbot-helper-threadnew");
+    expect(newBtn.disabled).toBe(false);
+    await user.type(screen.getByTestId("chatbot-helper-input"), "q");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    expect(screen.getByTestId("chatbot-helper-threadnew").disabled).toBe(true);
+    act(() => {
+      handler({ payload: { event: "chatbot_done" } });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("chatbot-helper-threadnew").disabled).toBe(
+        false,
+      ),
+    );
+  });
+
+  it("'+ New' keeps its place in the bar at the panel's narrowest width", async () => {
+    // jsdom does no layout: it cannot measure widths, overflow, or
+    // whether pixels are clipped. What it CAN check is the structure and
+    // the cascaded CSS that decides who gives up space: the button is a
+    // direct flex child of the bar (outside the picker, so the picker's
+    // overflow can't hide it), it refuses to shrink or wrap, and the
+    // picker beside it is allowed to shrink. Real-pixel acceptance is
+    // the running app.
+    const css = readFileSync(join(__dirname, "App.css"), "utf8");
+    const style = document.createElement("style");
+    style.textContent = css;
+    document.head.appendChild(style);
+    try {
+      vi.mocked(listen).mockResolvedValue(() => {});
+      vi.mocked(invoke).mockImplementation(multiConvoInvoke({}));
+      // 300px = the panel's CSS min-width.
+      render(<ChatbotHelper panelWidth={300} />);
+      openChatPanel();
+      const panel = screen.getByTestId("chatbot-helper-panel");
+      expect(panel.style.width).toBe("300px");
+      const bar = screen.getByTestId("chatbot-helper-threadbar");
+      const newBtn = await screen.findByRole("button", {
+        name: "New conversation",
+      });
+      expect(newBtn.parentElement).toBe(bar);
+      const picker = bar.querySelector(".chatbot-helper-mdpicker");
+      expect(
+        picker.compareDocumentPosition(newBtn) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      const btnStyle = getComputedStyle(newBtn);
+      expect(btnStyle.flexShrink).toBe("0");
+      expect(btnStyle.whiteSpace).toBe("nowrap");
+      expect(getComputedStyle(bar).display).toBe("flex");
+      const pickerStyle = getComputedStyle(picker);
+      expect(pickerStyle.minWidth).toBe("0px");
+      expect(pickerStyle.flexShrink).toBe("1");
+    } finally {
+      style.remove();
+    }
   });
 
   it("red X routes through the app's ONE confirm modal, then deletes", async () => {
@@ -2087,7 +2856,7 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
       return undefined;
     });
     render(<ChatbotHelper requestConfirm={requestConfirm} />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     fireEvent.click(
       await screen.findByTestId("chatbot-helper-threadtoggle"),
     );
@@ -2120,6 +2889,89 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
     });
   });
 
+  it("a confirmed delete holds '+ New' off through delete, list and fallback open, then New works", async () => {
+    const NEW = {
+      id: "2026-05-03T12-00-00Z",
+      created: "2026-05-03T12-00-00Z",
+      label: "wp3k",
+      name: "2026-05-03T12-00-00Z-wp3k",
+      short_id: "wp3k",
+      alias: "",
+    };
+    const confirmCalls = [];
+    const requestConfirm = vi.fn((opts) => confirmCalls.push(opts));
+    let resolveDelete;
+    let resolveList = null;
+    let deleted = false;
+    vi.mocked(listen).mockResolvedValue(() => {});
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "chatbot_list_conversations") {
+        if (!deleted) return [C2, C1];
+        return new Promise((r) => { resolveList = r; });
+      }
+      if (cmd === "chatbot_load_conversation")
+        return { open: true, turns: [{ id: 1, q: `${args.id} q`, a: "a",
+          status: "done", retrieving: false, retrievingQuery: "",
+          resources: null }] };
+      if (cmd === "chatbot_delete_conversation") {
+        deleted = true;
+        return new Promise((r) => { resolveDelete = r; });
+      }
+      if (cmd === "chatbot_new_conversation") return NEW;
+      return undefined;
+    });
+    const callsOf = (cmd) =>
+      vi.mocked(invoke).mock.calls.filter((c) => c[0] === cmd);
+    render(<ChatbotHelper requestConfirm={requestConfirm} />);
+    openChatPanel();
+    const newBtn = screen.getByTestId("chatbot-helper-threadnew");
+    await waitFor(() => expect(newBtn.disabled).toBe(false));
+    fireEvent.click(screen.getByTestId("chatbot-helper-threadtoggle"));
+    fireEvent.click(screen.getByTestId(`chatbot-helper-threaddel-${C2.id}`));
+
+    // Confirm, then click New in the same tick. No modal is rendered
+    // here: the lock alone has to hold New off (the real dialog can be
+    // dismissed while the delete runs).
+    let confirmDone;
+    act(() => {
+      confirmDone = confirmCalls[0].onConfirm();
+      newBtn.click();
+    });
+    expect(callsOf("chatbot_delete_conversation")).toHaveLength(1);
+    expect(callsOf("chatbot_new_conversation")).toHaveLength(0);
+    expect(newBtn.disabled).toBe(true);
+
+    // Delete settles; the list refresh is still pending: still held.
+    await act(async () => {
+      resolveDelete(C1);
+    });
+    await waitFor(() => expect(resolveList).toBeTypeOf("function"));
+    fireEvent.click(newBtn);
+    expect(callsOf("chatbot_new_conversation")).toHaveLength(0);
+    expect(newBtn.disabled).toBe(true);
+
+    // List settles; the fallback (C1) is loaded and bound.
+    await act(async () => {
+      resolveList([C1]);
+      await confirmDone;
+    });
+    expect(screen.getByTestId("chatbot-helper-q").textContent).toBe(
+      `${C1.id} q`,
+    );
+    expect(lastInvokeArgs("chatbot_set_active_conversation").id).toBe(C1.id);
+
+    // Now New works, and nothing late switches the panel away from it.
+    await waitFor(() => expect(newBtn.disabled).toBe(false));
+    fireEvent.click(newBtn);
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("chatbot-helper-threadtoggle").textContent,
+      ).toContain(NEW.label),
+    );
+    expect(callsOf("chatbot_new_conversation")).toHaveLength(1);
+    expect(screen.queryByTestId("chatbot-helper-q")).toBeNull();
+  });
+
   it("inline rename keys on the immutable ISO id, sets a cosmetic alias", async () => {
     const renamed = {
       id: C2.id, // UNCHANGED — identity is the immutable ISO prefix
@@ -2138,7 +2990,7 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
       return undefined;
     });
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     fireEvent.click(
       await screen.findByTestId("chatbot-helper-threadtoggle"),
     );
@@ -2240,7 +3092,7 @@ describe("ChatbotHelper — per-message timestamp next to copy (wiring)", () => 
       ),
     );
     render(<ChatbotHelper />);
-    fireEvent.click(screen.getByTestId("chatbot-helper-pill"));
+    openChatPanel();
     await screen.findByText("a1 with ts");
     // Both replies have a copy button; only the ts-bearing turn shows
     // a timestamp (next to copy), the legacy one omits it (no bogus).
@@ -2363,5 +3215,454 @@ describe("ChatbotHelper — attestation is non-blocking for send", () => {
     });
     await typeDraft();
     expect(screen.getByTestId("chatbot-helper-send").disabled).toBe(false);
+  });
+});
+
+// ── First-file onboarding: readiness beats + grounded suggestions ─────
+// The chat panel popping open on the first fast-ingested file already
+// WAS the ready-to-chat signal; these pin that it now says so, and says
+// honestly what that tier can and cannot answer.
+describe("ChatbotHelper — first-file readiness beat", () => {
+  it("shows the generic invitation when readiness is unknown", async () => {
+    await renderAndGetHandler();
+    expect(screen.getByTestId("chatbot-helper-beat-generic")).toBeTruthy();
+  });
+
+  it("shows the generic invitation on an empty vault", async () => {
+    await renderAndGetHandler({
+      readiness: { tier: "empty", fileName: "", fileCount: 0 },
+    });
+    expect(screen.getByTestId("chatbot-helper-beat-generic")).toBeTruthy();
+  });
+
+  it("names the file and scopes the claim to TEXT at the fast tier", async () => {
+    await renderAndGetHandler({
+      readiness: {
+        tier: "fast", fileName: "notes.md", fileCount: 1,
+        deepPassRunning: true,
+      },
+    });
+    const beat = screen.getByTestId("chatbot-helper-beat-fast");
+    expect(beat.textContent).toContain("notes.md is ready.");
+    expect(beat.textContent).toContain("text");
+    // The honesty half: a fast ingest has published NO facts/entities
+    // yet, so the beat must say they're still coming rather than imply
+    // the vault can already answer from them.
+    expect(beat.textContent).toContain("still being extracted");
+  });
+
+  it("does not claim extraction is running when nothing is in flight", async () => {
+    await renderAndGetHandler({
+      readiness: {
+        tier: "fast", fileName: "notes.md", fileCount: 1,
+        deepPassRunning: false,
+      },
+    });
+    const beat = screen.getByTestId("chatbot-helper-beat-fast");
+    expect(beat.textContent).not.toContain("still being extracted");
+    expect(beat.textContent).toContain("later pass");
+  });
+
+  it("pluralizes a multi-file vault without pretending it is one file", async () => {
+    const { rerender } = await renderAndGetHandler({
+      readiness: { tier: "fast", fileName: "notes.md", fileCount: 2 },
+    });
+    expect(screen.getByTestId("chatbot-helper-beat-fast").textContent)
+      .toContain("notes.md and 1 other are ready.");
+    rerender(
+      <ChatbotHelper
+        readiness={{ tier: "fast", fileName: "notes.md", fileCount: 3 }}
+      />,
+    );
+    expect(screen.getByTestId("chatbot-helper-beat-fast").textContent)
+      .toContain("notes.md and 2 others are ready.");
+  });
+
+  it("upgrades to the consolidated beat once the set-wide layer lands", async () => {
+    const { rerender } = await renderAndGetHandler({
+      readiness: { tier: "fast", fileName: "notes.md", fileCount: 1 },
+    });
+    expect(screen.queryByTestId("chatbot-helper-beat-fast")).toBeTruthy();
+    rerender(
+      <ChatbotHelper
+        readiness={{ tier: "full", fileName: "notes.md", fileCount: 1 }}
+      />,
+    );
+    expect(screen.queryByTestId("chatbot-helper-beat-fast")).toBeNull();
+    const beat = screen.getByTestId("chatbot-helper-beat-full");
+    expect(beat.textContent).toContain("Facts, entities and patterns");
+  });
+
+  it("is onboarding, not chrome — the beat goes once a turn exists", async () => {
+    const user = userEvent.setup();
+    await renderAndGetHandler({
+      readiness: { tier: "fast", fileName: "notes.md", fileCount: 1 },
+    });
+    expect(screen.queryByTestId("chatbot-helper-beat-fast")).toBeTruthy();
+    await user.type(screen.getByTestId("chatbot-helper-input"), "hi");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    expect(screen.queryByTestId("chatbot-helper-beat-fast")).toBeNull();
+  });
+});
+
+describe("ChatbotHelper — grounded first questions", () => {
+  const SUGGESTIONS = [
+    { id: "entity:Bob Baker", text: "What do I know about Bob Baker?" },
+    { id: "topic:housing", text: "What does my data say about housing?" },
+  ];
+  // Chat sources as `chatbot_list_runs` reports them; `bound` marks the
+  // one the next message answers from.
+  const VAULT_ROW = {
+    run_id: "set:vault", label: "Vault - everything", store_path: "/v",
+    bound: true, created_at: "", short_id: "",
+  };
+  const FILE_ROW = {
+    run_id: "file:file-other", label: "other.md", store_path: "/f",
+    bound: false, created_at: "", short_id: "",
+  };
+  // What `chatbot_applied_binding` reports for a live host serving `run`.
+  const live = (run) => ({ live: true, announced: true, settled: true, run });
+  // A stand-in for the backend's applied-binding bookkeeping: each
+  // `chatbot_select_run` is a numbered request; `ack(req, run)` is the
+  // host answering one (serving `run`), followed by its event. The
+  // snapshot is settled only when every request sent has been answered.
+  function fakeHost(served = "set:vault") {
+    const h = { served, sent: 0, acked: 0, picks: [], deferPicks: false };
+    h.applied = () => ({
+      live: true, announced: true, settled: h.acked >= h.sent, run: h.served,
+    });
+    h.select = (runId) => {
+      h.sent += 1;
+      const req = h.sent;
+      if (!h.deferPicks) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        h.picks.push({ runId, req, resolve, reject });
+      });
+    };
+    return h;
+  }
+  // Render with the live host serving the vault set and suggestions read
+  // from it. `rows` and `applied` are read on every call, so a test can
+  // move the binding.
+  async function renderBound(
+    props = {},
+    rows = () => [VAULT_ROW],
+    applied = () => live("set:vault"),
+    host = null,
+  ) {
+    let handler = null;
+    vi.mocked(listen).mockImplementation(async (evt, fn) => {
+      if (evt === "chatbot-event") handler = fn;
+      return () => {};
+    });
+    vi.mocked(invoke).mockImplementation(
+      convoMock(async (cmd, args) => {
+        if (cmd === "chatbot_list_runs") return rows();
+        if (cmd === "chatbot_applied_binding") return applied();
+        if (cmd === "chatbot_select_run" && host) return host.select(args.runId);
+        return undefined;
+      }),
+    );
+    const utils = render(
+      <ChatbotHelper
+        suggestions={SUGGESTIONS}
+        suggestionsSource="set:vault"
+        {...props}
+      />,
+    );
+    await waitFor(() => expect(handler).toBeTruthy());
+    return { handler: (p) => handler(p), ...utils };
+  }
+  const chip = (name = "What do I know about Bob Baker?") =>
+    screen.queryByRole("button", { name });
+
+  it("renders nothing when there is nothing grounded to suggest", async () => {
+    await renderAndGetHandler({
+      readiness: { tier: "fast", fileName: "notes.md", fileCount: 1 },
+    });
+    expect(screen.queryByTestId("chatbot-helper-suggestions")).toBeNull();
+  });
+
+  it("renders a chip per suggestion", async () => {
+    await renderBound();
+    await waitFor(() => expect(chip()).toBeTruthy());
+    const chips = screen.getAllByRole("button", { name: /What do/ });
+    expect(chips.map((c) => c.textContent)).toEqual(
+      SUGGESTIONS.map((s) => s.text),
+    );
+  });
+
+  it("clicking a chip SENDS it — one click to the first grounded answer", async () => {
+    const user = userEvent.setup();
+    await renderBound();
+    await waitFor(() => expect(chip()).toBeTruthy());
+    await user.click(
+      screen.getByRole("button", { name: "What do I know about Bob Baker?" }),
+    );
+    // The query must be the chip's text, not an empty draft: setDraft()
+    // then send would read the pre-update value.
+    expect(lastInvokeArgs("chatbot")).toEqual({
+      convoTurnId: expect.any(Number),
+      query: "What do I know about Bob Baker?",
+      history: [],
+    });
+  });
+
+  it("the sent chip becomes a real turn (and clears the suggestions)", async () => {
+    const user = userEvent.setup();
+    await renderBound();
+    await waitFor(() => expect(chip("What does my data say about housing?")).toBeTruthy());
+    await user.click(
+      screen.getByRole("button", { name: "What does my data say about housing?" }),
+    );
+    expect(screen.getByTestId("chatbot-helper-q").textContent).toContain(
+      "What does my data say about housing?",
+    );
+    expect(screen.queryByTestId("chatbot-helper-suggestions")).toBeNull();
+  });
+
+  it("a chip waits out a conversation transition, like Send", async () => {
+    // A chip IS a send. While the startup open is still loading and
+    // rebinding, a send would start a turn the load then clears — so the
+    // chips must be held off exactly as long as the Send button is.
+    const CONV = {
+      id: "2026-05-01T10-00-00Z",
+      created: "2026-05-01T10-00-00Z",
+      label: "conversation-1",
+      name: "2026-05-01T10-00-00Z-qx7m",
+      short_id: "qx7m",
+      alias: "conversation-1",
+    };
+    let resolveLoad;
+    let resolveBind;
+    vi.mocked(listen).mockResolvedValue(() => {});
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "chatbot_list_conversations") return [CONV];
+      if (cmd === "chatbot_list_runs") return [VAULT_ROW];
+      if (cmd === "chatbot_applied_binding") return live("set:vault");
+      if (cmd === "chatbot_load_conversation")
+        return new Promise((r) => { resolveLoad = r; });
+      if (cmd === "chatbot_set_active_conversation")
+        return new Promise((r) => { resolveBind = r; });
+      if (cmd === "chatbot") return 1;
+      return undefined;
+    });
+    const chatCalls = () =>
+      vi.mocked(invoke).mock.calls.filter((c) => c[0] === "chatbot");
+    render(
+      <ChatbotHelper suggestions={SUGGESTIONS} suggestionsSource="set:vault" />,
+    );
+    openChatPanel();
+    await waitFor(() => expect(resolveLoad).toBeTypeOf("function"));
+    await waitFor(() => expect(chip()).toBeTruthy());
+    expect(chip().disabled).toBe(true);
+    fireEvent.click(chip());
+    expect(chatCalls()).toHaveLength(0);
+
+    await act(async () => {
+      resolveLoad({ open: true, turns: [] });
+    });
+    await waitFor(() => expect(resolveBind).toBeTypeOf("function"));
+    // Load applied, rebind still pending: still held.
+    expect(chip().disabled).toBe(true);
+    await act(async () => {
+      resolveBind();
+    });
+    await waitFor(() => expect(chip().disabled).toBe(false));
+    fireEvent.click(chip());
+    await waitFor(() => expect(chatCalls()).toHaveLength(1));
+    expect(lastInvokeArgs("chatbot").query).toBe(
+      "What do I know about Bob Baker?",
+    );
+  });
+  it("shows no chips before the chat's binding is known", async () => {
+    // No source list yet: nothing confirms which corpus a send would hit.
+    await renderBound({}, () => [], () => undefined);
+    expect(chip()).toBeNull();
+  });
+
+  it("shows no chips when the chat is bound to a different source", async () => {
+    // The vault's questions must not be offered (or sent) into a chat
+    // answering from one other file.
+    await renderBound({}, () => [
+      { ...VAULT_ROW, bound: false },
+      { ...FILE_ROW, bound: true },
+    ], () => live(FILE_ROW.run_id));
+    await waitFor(() =>
+      expect(screen.getByTestId("chatbot-helper-runtoggle").textContent)
+        .toContain("other.md"),
+    );
+    expect(chip()).toBeNull();
+  });
+
+  // Pick `runId` in the Source picker.
+  async function pick(runId) {
+    fireEvent.click(screen.getByTestId("chatbot-helper-runtoggle"));
+    fireEvent.click(
+      await screen.findByTestId(`chatbot-helper-runrow-name-${runId}`),
+    );
+  }
+  const BOTH = () => [VAULT_ROW, FILE_ROW];
+  // The host answers request `req`, now serving `run`, and announces it.
+  async function ack(h, handler, req, run) {
+    h.served = run;
+    h.acked = Math.max(h.acked, req);
+    await act(async () => {
+      handler({ payload: { event: "chatbot_bound", run, req } });
+    });
+  }
+  const settleReads = () => act(async () => {});
+
+  it("hides chips from the moment another source is picked until the host answers", async () => {
+    const h = fakeHost();
+    const { handler } = await renderBound({}, BOTH, h.applied, h);
+    await waitFor(() => expect(chip()).toBeTruthy());
+    await pick(FILE_ROW.run_id);
+    await settleReads();
+    expect(chip()).toBeNull();
+    // The host answers with the file: confirmed, but the wrong corpus.
+    await ack(h, handler, 1, FILE_ROW.run_id);
+    expect(chip()).toBeNull();
+    // Back to the vault, answered: the vault's questions return.
+    await pick("set:vault");
+    await settleReads();
+    expect(chip()).toBeNull();
+    await ack(h, handler, 2, "set:vault");
+    await waitFor(() => expect(chip()).toBeTruthy());
+  });
+
+  it("trusts the live host over the list: a retained file binding hides the vault's chips", async () => {
+    // The live host auto-bound to a file; consolidation later made the
+    // vault the list's default, and the host kept its binding (an
+    // unsolicited push to a different source is dropped). The list marks
+    // the vault, but a send would still answer from the file.
+    await renderBound(
+      {},
+      () => [VAULT_ROW, FILE_ROW],
+      () => live(FILE_ROW.run_id),
+    );
+    await waitFor(() =>
+      expect(vi.mocked(invoke).mock.calls.some(
+        (c) => c[0] === "chatbot_applied_binding")).toBe(true),
+    );
+    await act(async () => {});
+    expect(chip()).toBeNull();
+  });
+
+  it("waits for a live host to announce its binding", async () => {
+    let applied = { live: true, announced: false, run: null };
+    const { handler } = await renderBound({}, () => [VAULT_ROW], () => applied);
+    await act(async () => {});
+    expect(chip()).toBeNull();
+    applied = live("set:vault");
+    act(() => {
+      handler({ payload: { event: "chatbot_bound", run: "set:vault" } });
+    });
+    await waitFor(() => expect(chip()).toBeTruthy());
+  });
+
+  it("with a cold host, trusts the list's mark: the next send binds exactly that", async () => {
+    // No host yet: the first send spawns one bound to the row the list
+    // marks, so the first-question path works before any host exists.
+    await renderBound(
+      {},
+      () => [VAULT_ROW],
+      () => ({ live: false, announced: false, run: null }),
+    );
+    await waitFor(() => expect(chip()).toBeTruthy());
+  });
+
+  it("a rapid vault → file → vault pick stays hidden until the last request is answered", async () => {
+    const h = fakeHost();
+    const { handler } = await renderBound({}, BOTH, h.applied, h);
+    await waitFor(() => expect(chip()).toBeTruthy());
+    await pick(FILE_ROW.run_id);
+    await pick("set:vault");
+    await settleReads();
+    // The optimistic pick and the stale list both say "vault", and the
+    // host still serves the vault from before, but two requests are out.
+    expect(chip()).toBeNull();
+    // An OLD announcement for the same token (from before the picks)
+    // arrives late: it answers no request, so nothing is confirmed.
+    await act(async () => {
+      handler({ payload: { event: "chatbot_bound", run: "set:vault" } });
+    });
+    expect(chip()).toBeNull();
+    // The first request is answered (file): one still out.
+    await ack(h, handler, 1, FILE_ROW.run_id);
+    expect(chip()).toBeNull();
+    // The last request is answered: confirmed vault.
+    await ack(h, handler, 2, "set:vault");
+    await waitFor(() => expect(chip()).toBeTruthy());
+  });
+
+  it("a superseded pick's failure doesn't clear the guard of a newer pick", async () => {
+    const h = fakeHost();
+    h.deferPicks = true;
+    const { handler } = await renderBound({}, BOTH, h.applied, h);
+    await waitFor(() => expect(chip()).toBeTruthy());
+    await pick(FILE_ROW.run_id); // A
+    await pick("set:vault"); // B, while A is still being sent
+    await settleReads();
+    expect(h.picks.map((p) => p.runId)).toEqual([FILE_ROW.run_id, "set:vault"]);
+    // A fails while B is still out: the host may yet apply B.
+    await act(async () => {
+      h.picks[0].reject(new Error("rebind write failed"));
+    });
+    await settleReads();
+    expect(chip()).toBeNull();
+    // B's request returns and the host answers it.
+    await act(async () => {
+      h.picks[1].resolve();
+    });
+    await ack(h, handler, 2, "set:vault");
+    await waitFor(() => expect(chip()).toBeTruthy());
+  });
+
+  it("a fallback is an answer: the host applying another source doesn't leave chips waiting", async () => {
+    // The picked file vanished; the resolver bound the default (the
+    // vault) instead. The request is answered with a different token.
+    const h = fakeHost();
+    const { handler } = await renderBound({}, BOTH, h.applied, h);
+    await waitFor(() => expect(chip()).toBeTruthy());
+    await pick(FILE_ROW.run_id);
+    await settleReads();
+    expect(chip()).toBeNull();
+    await ack(h, handler, 1, "set:vault");
+    await waitFor(() => expect(chip()).toBeTruthy());
+  });
+
+  it("an announcement event alone confirms nothing: the backend snapshot decides", async () => {
+    // A replaced host's late line, or any announcement, is only a cue to
+    // re-read. Here the event names the vault, but the live host's
+    // recorded binding is the file, and the re-read is slow: until it
+    // lands, nothing is confirmed (the event alone must not show chips).
+    let reads = 0;
+    const { handler } = await renderBound({}, BOTH, () => {
+      reads += 1;
+      return reads === 1 ? live(FILE_ROW.run_id) : new Promise(() => {});
+    });
+    await settleReads();
+    expect(chip()).toBeNull();
+    await act(async () => {
+      handler({ payload: { event: "chatbot_bound", run: "set:vault" } });
+    });
+    await settleReads();
+    expect(chip()).toBeNull();
+  });
+
+  it("re-checks the binding at click time, not just at render", async () => {
+    const { handler } = await renderBound();
+    await waitFor(() => expect(chip()).toBeTruthy());
+    const el = chip();
+    // The host moves to another source, and the click lands before React
+    // re-renders the chips away: the click must not send.
+    act(() => {
+      handler({ payload: { event: "chatbot_bound", run: FILE_ROW.run_id } });
+      el.click();
+    });
+    expect(
+      vi.mocked(invoke).mock.calls.filter((c) => c[0] === "chatbot"),
+    ).toHaveLength(0);
   });
 });

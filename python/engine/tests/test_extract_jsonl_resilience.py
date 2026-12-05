@@ -17,6 +17,7 @@ import json
 
 
 from engine import runner  # noqa: E402
+from engine.phases import extraction
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -70,7 +71,7 @@ def test_phase3_parser_skips_truncated_trailing_line(tmp_path, monkeypatch):
     truncated = '{"type": "fact", "summary": "Alice signed an unt'  # no `}`
     p.write_text("\n".join(good) + "\n" + truncated, encoding="utf-8")
 
-    dicts = runner._parse_jsonl_facts_tolerant(p)
+    dicts = extraction._parse_jsonl_facts_tolerant(p)
     assert len(dicts) == 3
     assert [d["summary"] for d in dicts] == ["good-0", "good-1", "good-2"]
 
@@ -93,7 +94,7 @@ def test_phase3_parser_skips_truncated_middle_line(tmp_path, monkeypatch):
         encoding="utf-8",
     )
 
-    dicts = runner._parse_jsonl_facts_tolerant(p)
+    dicts = extraction._parse_jsonl_facts_tolerant(p)
     assert [d["summary"] for d in dicts] == ["good-before", "good-after"]
 
     expected_offset = len((good_pre + "\n").encode("utf-8"))
@@ -108,7 +109,7 @@ def test_phase3_parser_no_op_on_well_formed_file(tmp_path, monkeypatch):
     good = [_good_fact_line(f"good-{i}", i) for i in range(5)]
     p.write_text("\n".join(good) + "\n", encoding="utf-8")
 
-    dicts = runner._parse_jsonl_facts_tolerant(p)
+    dicts = extraction._parse_jsonl_facts_tolerant(p)
     assert len(dicts) == 5
     assert "skipping malformed" not in log.getvalue()
 
@@ -127,7 +128,7 @@ def test_repair_partial_jsonl_tails_drops_half_line(tmp_path, monkeypatch):
     p.write_text(good + "\n" + half, encoding="utf-8")
     assert not p.read_bytes().endswith(b"\n")
 
-    runner._repair_partial_jsonl_tails(facts_dir)
+    extraction._repair_partial_jsonl_tails(facts_dir)
 
     repaired = p.read_bytes()
     assert repaired.endswith(b"\n")
@@ -149,7 +150,7 @@ def test_repair_partial_jsonl_tails_no_op_on_well_formed(tmp_path, monkeypatch):
     p.write_text(good, encoding="utf-8")
     before = p.read_bytes()
 
-    runner._repair_partial_jsonl_tails(facts_dir)
+    extraction._repair_partial_jsonl_tails(facts_dir)
 
     assert p.read_bytes() == before
     assert "repaired truncated JSONL tail" not in log.getvalue()
@@ -164,7 +165,7 @@ def test_repair_partial_jsonl_tails_handles_no_newline_anywhere(tmp_path, monkey
     p = facts_dir / "work.jsonl"
     p.write_text('{"type": "fact", "summary": "Alice', encoding="utf-8")
 
-    runner._repair_partial_jsonl_tails(facts_dir)
+    extraction._repair_partial_jsonl_tails(facts_dir)
 
     assert p.read_bytes() == b""
 
@@ -172,4 +173,4 @@ def test_repair_partial_jsonl_tails_handles_no_newline_anywhere(tmp_path, monkey
 def test_repair_partial_jsonl_tails_no_op_on_missing_dir(tmp_path):
     # Pre-Phase-2 sanity sweep must not blow up on a fresh run where
     # facts_dir hasn't been created yet.
-    runner._repair_partial_jsonl_tails(tmp_path / "does-not-exist")
+    extraction._repair_partial_jsonl_tails(tmp_path / "does-not-exist")

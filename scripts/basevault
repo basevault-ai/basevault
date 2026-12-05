@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# `basevault` console-script shim for source checkouts: repo-venv
+# python with the repo's python/ on the path. The packaged entry point
+# ships with the sidecar; this covers dev + agent use from the repo.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec env PYTHONPATH="$root/python${PYTHONPATH:+:$PYTHONPATH}" \
+    "$root/.venv/bin/python" -m cli "$@"

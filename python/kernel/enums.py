@@ -16,24 +16,35 @@ class Environment(Enum):
 
 
 class JobName(Enum):
+    CONSOLIDATION = "Consolidation"
+    CHAT = "Chat"
+    FILE_INGESTION_FAST = "File Ingestion Fast"
+    FILE_INGESTION_FULL = "File Ingestion Full"
+    ATTESTATION = "Attestation"
+    LOCAL_CACHE_WARMUP = "Local Cache Warmup"
     FULL_PIPELINE = "Full Pipeline"
-    EMBEDDING_ONLY = "Embedding Only"
+    TEST_EMBEDDING_ONLY = "Embedding Only"
 
 
 class StageName(Enum):
     INGESTION = "ingestion"
-    EXTRACTION = "extraction_splitter"
+    TIMEPROP = "timeprop"
+    EXTRACTION = "extraction"
     ENTITIES = "entities"
     PATTERNS = "patterns"
     INSIGHTS = "insights"
     ACTIONS = "actions"
     EMBEDDINGS = "embeddings"
     CHAT = "chat"
+    ATTESTATION = "attestation"
+    LOCAL_CACHE_WARMUP = "local_cache_warmup"
 
 
 class PhaseName(Enum):
-    INGESTION = "ingestion"
-    EXTRACTION_SPLITTER = "extraction_splitter"
+    INGESTION_VISION = "ingestion_vision"
+    INGESTION_NORMALIZATION = "ingestion_normalization"
+    INGESTION_SPLITTER = "ingestion_splitter"
+    TIMEPROP = "timeprop"
     EXTRACTION_LLM = "extraction_llm"
     EXTRACTION_COMPLETION = "extraction_completion"
     ENTITY_GROUPING = "entity_grouping"
@@ -44,10 +55,14 @@ class PhaseName(Enum):
     ACTIONS = "actions"
     EMBEDDINGS = "embeddings"
     CHAT = "chat"
+    LOCAL_MODEL_WARMUP = "local_model_warmup"
+    LOCAL_CACHE_PREFILL = "local_cache_prefill"
+    ATTESTATION = "attestation"
 
     def does_llm_call(self) -> bool:
         return self in {
-            PhaseName.INGESTION,
+            PhaseName.INGESTION_VISION,
+            PhaseName.TIMEPROP,
             PhaseName.EXTRACTION_LLM,
             PhaseName.ENTITY_SUMMARIZE,
             PhaseName.ENTITY_DEDUPE,
@@ -59,27 +74,30 @@ class PhaseName(Enum):
         }
 
     def is_non_degrading(self) -> bool:
+        """Returns whether splitting a phase's llm call does not results in degradation."""
+        assert self.does_llm_call()
         return self in {
+            PhaseName.TIMEPROP,
             PhaseName.EXTRACTION_LLM,
             PhaseName.ENTITY_SUMMARIZE,
             PhaseName.EMBEDDINGS,
         }
 
     def is_degrading(self) -> bool:
-        return self in {
-            PhaseName.INGESTION,
-            PhaseName.ENTITY_DEDUPE,
-            PhaseName.PATTERNS,
-            PhaseName.INSIGHTS,
-            PhaseName.ACTIONS,
-            PhaseName.CHAT,
-        }
+        """Returns whether splitting a phase's llm call results in degradation."""
+        assert self.does_llm_call()
+        return not self.is_non_degrading()
 
     def stage_name(self) -> StageName:
-        if self == PhaseName.INGESTION:
+        if self in {
+            PhaseName.INGESTION_VISION,
+            PhaseName.INGESTION_NORMALIZATION,
+            PhaseName.INGESTION_SPLITTER,
+        }:
             return StageName.INGESTION
+        elif self == PhaseName.TIMEPROP:
+            return StageName.TIMEPROP
         elif self in {
-            PhaseName.EXTRACTION_SPLITTER,
             PhaseName.EXTRACTION_LLM,
             PhaseName.EXTRACTION_COMPLETION,
         }:
@@ -100,6 +118,10 @@ class PhaseName(Enum):
             return StageName.EMBEDDINGS
         elif self == PhaseName.CHAT:
             return StageName.CHAT
+        elif self == PhaseName.ATTESTATION:
+            return StageName.ATTESTATION
+        elif self in {PhaseName.LOCAL_MODEL_WARMUP, PhaseName.LOCAL_CACHE_PREFILL}:
+            return StageName.LOCAL_CACHE_WARMUP
         raise ValueError(f"Unknown phase: {self}")
 
 

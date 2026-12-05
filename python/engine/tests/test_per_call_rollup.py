@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 
 
-from engine.runner import _materialize_calls_from_jsonl, materialize_run_stats
+from engine.run_stats import _materialize_calls_from_jsonl, materialize_run_stats
 def _write_events(p: Path, events: list[dict]) -> None:
     """Write a synthetic llm-calls.jsonl by line. Each event is a dict
     with at minimum `event` + `call_id`."""

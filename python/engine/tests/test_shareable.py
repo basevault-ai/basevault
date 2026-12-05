@@ -31,6 +31,15 @@ from engine import shareable as s
 from engine import shareable_markers as sm
 
 
+@pytest.fixture(autouse=True)
+def _homed_shareable(tmp_path, monkeypatch):
+    """These tests point HOME at tmp_path and read diagnostics back from
+    tmp_path/.basevault/shareable. Outside the app that folder is only used
+    when named (store_roots.resolve_root), so name it."""
+    monkeypatch.setenv("BASEVAULT_SHAREABLE_ROOT",
+                       str(tmp_path / ".basevault" / "shareable"))
+
+
 def _stage_stat(**over) -> s.StageStat:
     """A clean StageStat fixture — every required field filled with a
     safe default so a test can dataclasses.replace the one or two
@@ -434,7 +443,7 @@ def test_runner_hook_emits_run_driven_and_is_idempotent(
     monkeypatch.setenv("HOME", str(tmp_path))
     run_dir = tmp_path / ".basevault" / "logs" / "2026-05-17T09-00-00Z-zzzz"
     (run_dir / "stages" / "00-ingestion").mkdir(parents=True)
-    (run_dir / "stages" / "06-embeddings").mkdir(parents=True)
+    (run_dir / "stages" / "08-embeddings").mkdir(parents=True)
     (run_dir / "config.json").write_text(json.dumps({"short_id": "zzzz"}))
     (run_dir / "stages" / "00-ingestion" / "phase_1_marker.json").write_text(
         "{}"
@@ -595,6 +604,9 @@ def test_shareable_root_is_sibling_of_cache_not_under_logs(
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
+    # The real folder, which only the app resolves (see _homed_shareable).
+    monkeypatch.delenv("BASEVAULT_SHAREABLE_ROOT")
+    monkeypatch.setenv("BASEVAULT_AGENT", "app")
     root = s._shareable_root()
     assert root.name == "shareable"
     assert root.parent.name == ".basevault"
@@ -815,7 +827,7 @@ def _populate_run_dir(
     + phase_1_marker.json sentinels + a run-level llm-calls.jsonl.
 
     `stages_with_calls` maps the stage's run-dir leaf (e.g.
-    "01-extraction") to the count of LLM calls to fake for it.
+    "03-extraction") to the count of LLM calls to fake for it.
     """
     (run_dir / "stages" / "00-ingestion").mkdir(parents=True)
     (run_dir / "config.json").write_text(
@@ -886,9 +898,9 @@ def test_high_volume_stage_samples_successes_keeps_all_failures(tmp_path):
     """extract/entities/embeddings get cap-3 deterministic
     first/median/last successes + ALL failures; successful_calls_sampled = True."""
     run_dir = tmp_path / ".basevault" / "logs" / "2026-05-17T09-00-00Z-bbbb"
-    (run_dir / "stages" / "01-extraction").mkdir(parents=True)
+    (run_dir / "stages" / "03-extraction").mkdir(parents=True)
     (run_dir / "config.json").write_text(json.dumps({"short_id": "bbbb"}))
-    (run_dir / "stages" / "01-extraction" / "phase_1_marker.json").write_text("{}")
+    (run_dir / "stages" / "03-extraction" / "phase_1_marker.json").write_text("{}")
     # 10 successes + 2 failures — high-volume stage.
     outcomes = [True] * 10 + [False, False]
     _stage_calls_jsonl(
@@ -928,9 +940,9 @@ def test_low_volume_stage_keeps_every_call_no_sampling(tmp_path):
     """patterns/insights/actions/dedupe/vision stay fully enumerated;
     successful_calls_sampled = False even with many calls."""
     run_dir = tmp_path / ".basevault" / "logs" / "2026-05-17T09-00-00Z-cccc"
-    (run_dir / "stages" / "03-patterns").mkdir(parents=True)
+    (run_dir / "stages" / "05-patterns").mkdir(parents=True)
     (run_dir / "config.json").write_text(json.dumps({"short_id": "cccc"}))
-    (run_dir / "stages" / "03-patterns" / "phase_1_marker.json").write_text("{}")
+    (run_dir / "stages" / "05-patterns" / "phase_1_marker.json").write_text("{}")
     _stage_calls_jsonl(
         run_dir / "llm-calls.jsonl", "patterns", "kimi-k2-6",
         13, base_minute=1,  # 13 topics, the production default
@@ -950,7 +962,7 @@ def test_run_marker_llm_calls_keeps_rollup_drops_calls_tuple(tmp_path):
     run_dir = tmp_path / ".basevault" / "logs" / "2026-05-17T09-00-00Z-dddd"
     _populate_run_dir(
         run_dir, perma_id="dddd",
-        stages_with_calls={"01-extraction": 5, "03-patterns": 3},
+        stages_with_calls={"03-extraction": 5, "05-patterns": 3},
     )
     marker = sm.build_run_marker(store=None, run_dir=run_dir)
     assert marker.llm_calls is not None
@@ -986,12 +998,12 @@ def test_run_marker_yaml_is_substantially_smaller_than_flat(
     _populate_run_dir(
         run_dir, perma_id="eeee",
         stages_with_calls={
-            "01-extraction": 25,   # high-volume → sampled
-            "02-entities":   15,   # high-volume → sampled
-            "03-patterns":   13,   # low-volume → full
-            "04-insights":    1,
-            "05-actions":     1,
-            "06-embeddings":  8,   # high-volume → sampled
+            "03-extraction": 25,   # high-volume → sampled
+            "04-entities":   15,   # high-volume → sampled
+            "05-patterns":   13,   # low-volume → full
+            "06-insights":    1,
+            "07-actions":     1,
+            "08-embeddings":  8,   # high-volume → sampled
         },
     )
     marker = sm.build_run_marker(store=None, run_dir=run_dir)
@@ -1034,9 +1046,9 @@ def test_stage_started_ended_at_match_min_max_of_call_isoz(tmp_path):
     ended_at = max(call.ended_at) — the latest end, since a parallel
     fan-out batch may finish out-of-order vs. start."""
     run_dir = tmp_path / ".basevault" / "logs" / "2026-05-17T09-00-00Z-ffff"
-    (run_dir / "stages" / "01-extraction").mkdir(parents=True)
+    (run_dir / "stages" / "03-extraction").mkdir(parents=True)
     (run_dir / "config.json").write_text(json.dumps({"short_id": "ffff"}))
-    (run_dir / "stages" / "01-extraction" / "phase_1_marker.json").write_text("{}")
+    (run_dir / "stages" / "03-extraction" / "phase_1_marker.json").write_text("{}")
     _stage_calls_jsonl(
         run_dir / "llm-calls.jsonl", "extract", "kimi-k2-6", 5,
         base_minute=2,
@@ -1071,9 +1083,9 @@ def test_stage_success_flag_false_on_any_failure(tmp_path):
     """success is the derived AND-of-everything-clean rollup: a stage
     with even one failure is not a successful stage."""
     run_dir = tmp_path / ".basevault" / "logs" / "2026-05-17T09-00-00Z-gggg"
-    (run_dir / "stages" / "01-extraction").mkdir(parents=True)
+    (run_dir / "stages" / "03-extraction").mkdir(parents=True)
     (run_dir / "config.json").write_text(json.dumps({"short_id": "gggg"}))
-    (run_dir / "stages" / "01-extraction" / "phase_1_marker.json").write_text("{}")
+    (run_dir / "stages" / "03-extraction" / "phase_1_marker.json").write_text("{}")
     _stage_calls_jsonl(
         run_dir / "llm-calls.jsonl", "extract", "kimi-k2-6", 5,
         outcomes=[True, True, False, True, True], base_minute=1,
@@ -1095,7 +1107,7 @@ def test_stage_success_flag_false_on_any_failure(tmp_path):
 def test_outcomes_mirror_runner_classifier_verbatim(tmp_path):
     """The marker's ``Outcome`` enum is the runner's ``OUTCOME_*``
     vocabulary verbatim, and classification is delegated to
-    ``runner._classify_outcome`` — so the diagnostic shows the SAME
+    ``run_stats._classify_outcome`` — so the diagnostic shows the SAME
     label the run-details UI shows for the SAME call, no parallel
     classifier to drift. This pins both the 1:1 mapping AND the
     delegation.
@@ -1106,9 +1118,9 @@ def test_outcomes_mirror_runner_classifier_verbatim(tmp_path):
     in the error dict), aborted (begin without end), skipped (user-
     skip marker file)."""
     run_dir = tmp_path / ".basevault" / "logs" / "2026-05-17T09-00-00Z-mmmm"
-    (run_dir / "stages" / "01-extraction").mkdir(parents=True)
+    (run_dir / "stages" / "03-extraction").mkdir(parents=True)
     (run_dir / "config.json").write_text(json.dumps({"short_id": "mmmm"}))
-    (run_dir / "stages" / "01-extraction" / "phase_1_marker.json").write_text("{}")
+    (run_dir / "stages" / "03-extraction" / "phase_1_marker.json").write_text("{}")
     # User-skipped: marker file under skipped_calls/.
     (run_dir / "skipped_calls").mkdir()
     (run_dir / "skipped_calls" / "0024").write_text("")
@@ -1181,15 +1193,15 @@ def test_outcomes_mirror_runner_classifier_verbatim(tmp_path):
 
 
 def test_reasoning_off_success_preserved_wholesale_in_high_volume(tmp_path):
-    """Director ask: reasoning-off-recovery successes are high-signal
+    """Human ask: reasoning-off-recovery successes are high-signal
     in the retry chain (the UI's run-details surface dumps the
     payload). High-volume sampler preserves them alongside failures
     — never sampled out — so the \"how did this stage recover?\"
     question keeps its answer."""
     run_dir = tmp_path / ".basevault" / "logs" / "2026-05-17T09-00-00Z-llll"
-    (run_dir / "stages" / "01-extraction").mkdir(parents=True)
+    (run_dir / "stages" / "03-extraction").mkdir(parents=True)
     (run_dir / "config.json").write_text(json.dumps({"short_id": "llll"}))
-    (run_dir / "stages" / "01-extraction" / "phase_1_marker.json").write_text("{}")
+    (run_dir / "stages" / "03-extraction" / "phase_1_marker.json").write_text("{}")
     # 10 plain successes + 1 reasoning-off success in the middle. The
     # plain successes would normally get sampled to 3 (first/median/last);
     # the reasoning-off success must NOT be sampled out.
@@ -1254,9 +1266,9 @@ def test_orphan_calls_land_in_fallback_stage_entry_not_dropped(tmp_path):
     # Only the extraction dir is created — but the jsonl carries calls
     # for extract (matches a dir), vision (no dir), and
     # entities_dedupe (no dir).
-    (run_dir / "stages" / "01-extraction").mkdir(parents=True)
+    (run_dir / "stages" / "03-extraction").mkdir(parents=True)
     (run_dir / "config.json").write_text(json.dumps({"short_id": "iiii"}))
-    (run_dir / "stages" / "01-extraction" / "phase_1_marker.json").write_text("{}")
+    (run_dir / "stages" / "03-extraction" / "phase_1_marker.json").write_text("{}")
     calls_path = run_dir / "llm-calls.jsonl"
     _stage_calls_jsonl(
         calls_path, "extract", "kimi-k2-6", 3,
@@ -1326,7 +1338,7 @@ def test_unknown_stage_token_lands_in_other_bucket_not_dropped(tmp_path):
 
 
 def test_call_id_preserves_zero_padded_4digit_form(tmp_path):
-    """Director ask: show the call ids in the runner's standard
+    """Human ask: show the call ids in the runner's standard
     zero-padded 4-digit form (``\"0041\"``), not as a bare int (``41``).
     This matches the join key in ``llm-calls.jsonl`` /
     ``llm-payloads.jsonl`` so a reader can grep the same id across all
@@ -1363,7 +1375,7 @@ def test_call_id_preserves_zero_padded_4digit_form(tmp_path):
 
 
 def test_stages_emit_in_canonical_pipeline_order(tmp_path):
-    """Director ask: dedupe should appear between entities and patterns,
+    """Human ask: dedupe should appear between entities and patterns,
     not at the end. The combined real-dir + orphan list is sorted by
     canonical pipeline order so a reader sees stages top-to-bottom in
     their natural execution sequence — ``entities_dedupe`` (orphan; no
@@ -1374,7 +1386,7 @@ def test_stages_emit_in_canonical_pipeline_order(tmp_path):
     # Real dirs for entities + patterns + insights; entities_dedupe is
     # an orphan (no dir leaf), and should land between entities and
     # patterns in the emitted order.
-    for leaf in ("02-entities", "03-patterns", "04-insights"):
+    for leaf in ("04-entities", "05-patterns", "06-insights"):
         (run_dir / "stages" / leaf).mkdir(parents=True)
         (run_dir / "stages" / leaf / "phase_1_marker.json").write_text("{}")
     (run_dir / "config.json").write_text(json.dumps({"short_id": "mmmm"}))
@@ -1412,10 +1424,10 @@ def test_scaffolding_only_stage_is_dropped_from_marker(tmp_path):
     bookkeeping) but the stage didn't run."""
     run_dir = tmp_path / ".basevault" / "logs" / "2026-05-17T09-00-00Z-hhhh"
     # Scaffolding dirs only — no marker, no calls.
-    (run_dir / "stages" / "05-actions").mkdir(parents=True)
-    (run_dir / "stages" / "01-extraction").mkdir(parents=True)
+    (run_dir / "stages" / "07-actions").mkdir(parents=True)
+    (run_dir / "stages" / "03-extraction").mkdir(parents=True)
     # extraction has a completion sentinel so it IS present.
-    (run_dir / "stages" / "01-extraction" / "phase_1_marker.json").write_text("{}")
+    (run_dir / "stages" / "03-extraction" / "phase_1_marker.json").write_text("{}")
     (run_dir / "config.json").write_text(json.dumps({"short_id": "hhhh"}))
     marker = sm.build_run_marker(store=None, run_dir=run_dir)
     s._assert_content_free(marker)

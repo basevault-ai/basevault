@@ -30,6 +30,7 @@ from engine.rag_vector_store import StoredRecord
 from engine.retrieval import RetrievedRecord
 
 from kernel.abstractions import InferenceProvider, LlmResponse
+from engine import llm_log
 
 
 def _rec(record_id: str, kind: str = "chunk", text: str = "body") -> StoredRecord:
@@ -48,11 +49,12 @@ def _hit(record_id: str, text: str = "body", kind: str = "chunk") -> RetrievedRe
 
 
 def test_resolve_chatbot_from_config_defaults_when_absent():
-    """No ``chatbot`` field → ship defaults (glm-5-2 reasoning-OFF)."""
+    """No ``chatbot`` field → ship defaults (glm-5-3 reasoning-OFF)."""
     out = resolve_chatbot_from_config({})
     assert out == {
         "model": DEFAULT_CHATBOT_MODEL,
         "reasoning": DEFAULT_CHATBOT_REASONING,
+        "web_search": False,
     }
 
 
@@ -61,7 +63,7 @@ def test_resolve_chatbot_from_config_valid_pass_through():
     out = resolve_chatbot_from_config(
         {"chatbot": {"model": "glm-5-2", "reasoning": True}},
     )
-    assert out == {"model": "glm-5-2", "reasoning": True}
+    assert out == {"model": "glm-5-2", "reasoning": True, "web_search": False}
 
 
 def test_resolve_chatbot_from_config_empty_model_falls_back():
@@ -78,6 +80,7 @@ def test_resolve_chatbot_from_config_non_dict_tolerated():
     assert out == {
         "model": DEFAULT_CHATBOT_MODEL,
         "reasoning": DEFAULT_CHATBOT_REASONING,
+        "web_search": False,
     }
 
 
@@ -204,7 +207,7 @@ def test_persona_kills_the_already_know_escape():
 
 
 def test_persona_converts_permission_ask_into_lookup():
-    """#575 iteration (director's exact rule): the permission-ask
+    """#575 iteration (human's exact rule): the permission-ask
     anti-pattern ("should I check?" / "do you want me to look that
     up?") must be converted directly into the lookup directive — never
     ask permission."""
@@ -247,7 +250,7 @@ def test_grounded_rules_supersede_earlier_message_records():
 
 
 def test_persona_stays_general_no_overfit_no_force():
-    """Locks the director constraint: pure prompt/persona, no
+    """Locks the human constraint: pure prompt/persona, no
     ``_force``-style mechanism, no corpus or personal names baked into
     the prompt — generic English only."""
     grounded = build_grounded_prompt("q", [_hit("a", "b")])
@@ -324,7 +327,7 @@ def test_reasoning_persona_precedence_orders_accuracy_over_tone():
 
 def test_reasoning_persona_stays_general_no_overfit():
     """Behavioral directives only — no eval-corpus or personal-name tokens
-    baked into the new block (mirrors the director constraint)."""
+    baked into the new block (mirrors the human constraint)."""
     blob = "".join(_all_persona_systems()).lower()
     for token in ("pepys", "barbellion", "whatsapp", "personal-os", "personal_os"):
         assert token not in blob, f"overfit token leaked into prompt: {token}"
@@ -813,6 +816,30 @@ def test_build_resources_chunk_len_only_on_chunk_kind():
     assert "chunk_len" not in build_resources("[1]", [hit])[0]
 
 
+def test_build_resources_emits_chat_fields():
+    """A cited chat record surfaces the source-conversation fields the UI
+    needs to render 'from your chat on <date>' and navigate to the convo
+    (#1181), distinct from a source-file citation."""
+    hit = RetrievedRecord(
+        record=StoredRecord(
+            kind="chat", record_id="chat:2026-07-20T01-36-34Z-34v9@2",
+            text="Type: chat\n\nUser: q\n\nAssistant: a",
+            display_text="User: q\n\nAssistant: a",
+            extra={"cid": "2026-07-20T01-36-34Z-34v9", "chat_date": "2026-07-20",
+                   "title": "cli-chat-3", "turn_index": 2},
+        ),
+        distance=0.3, rerank_score=9.0,
+    )
+    entry = build_resources("[1]", [hit])[0]
+    assert entry["kind"] == "chat"
+    assert entry["cid"] == "2026-07-20T01-36-34Z-34v9"
+    assert entry["chat_date"] == "2026-07-20"
+    assert entry["title"] == "cli-chat-3"
+    assert entry["turn_index"] == 2
+    # chat-specific keys never leak onto other kinds.
+    assert "cid" not in build_resources("[1]", [_hit("f1@0")])[0]
+
+
 # ── resources_for_emit: the shared UI-emit gate (sidecar + chat eval) ───
 
 
@@ -878,7 +905,7 @@ def test_chatbot_stage_registered_in_budget_maps():
     surfaces run `complete()` outside the runner's per-stage
     bracketing, so both names MUST be registered or every interactive
     query 500s. Pin both budget maps."""
-    from engine.llm import _MAX_RATIO_BY_STAGE, _TYPICAL_RATIO_BY_STAGE
+    from engine.budgets import _MAX_RATIO_BY_STAGE, _TYPICAL_RATIO_BY_STAGE
     for stage in ("chatbot", "rerank"):
         assert stage in _MAX_RATIO_BY_STAGE
         assert stage in _TYPICAL_RATIO_BY_STAGE
@@ -890,7 +917,8 @@ def test_compute_budget_does_not_raise_for_interactive_stages():
     """End-to-end guard: the exact call `complete()` makes
     (`chunk_cap_for_stage(mode, stage)` → `compute_budget`) must
     produce a sane budget for the interactive stages, not raise."""
-    from engine.llm import Mode, chunk_cap_for_stage
+    from engine.budgets import chunk_cap_for_stage
+    from engine.models import Mode
     for stage in ("chatbot", "rerank"):
         cap = chunk_cap_for_stage(Mode.TEE, stage)
         assert isinstance(cap, int)
@@ -901,29 +929,28 @@ def test_stage_scope_sets_and_restores():
     """`stage_scope` must restore the prior `_current_stage` on exit so
     an interactive call can't leak its tag into a later pipeline stage
     (or a nested call)."""
-    from engine import llm
-    from engine.llm import stage_scope
+    from engine import llm_log
+    from engine.llm_log import stage_scope
 
-    assert llm._current_stage is None
+    assert llm_log.get_current_stage() is None
     with stage_scope("chatbot"):
-        assert llm._current_stage == "chatbot"
+        assert llm_log.get_current_stage() == "chatbot"
         with stage_scope("rerank"):
-            assert llm._current_stage == "rerank"
-        assert llm._current_stage == "chatbot"
-    assert llm._current_stage is None
+            assert llm_log.get_current_stage() == "rerank"
+        assert llm_log.get_current_stage() == "chatbot"
+    assert llm_log.get_current_stage() is None
 
 
 def test_stage_scope_restores_on_exception():
     """The restore is in a finally — an exception inside the block must
     not leave `_current_stage` pinned to the interactive tag."""
-    from engine import llm
-    from engine.llm import stage_scope
+    from engine.llm_log import stage_scope
 
-    assert llm._current_stage is None
+    assert llm_log.get_current_stage() is None
     with pytest.raises(RuntimeError):
         with stage_scope("chatbot"):
             raise RuntimeError("boom")
-    assert llm._current_stage is None
+    assert llm_log.get_current_stage() is None
 
 
 # ── chatbot call telemetry (#456): begin/end into a dedicated chatbot log ────
@@ -935,7 +962,7 @@ def test_stage_scope_restores_on_exception():
 
 
 def _fake_completion(content: str = "hi"):
-    from engine.llm import CompletionResult
+    from engine.llm_log import CompletionResult
 
     return CompletionResult(
         content=content, call_id=None, cache_key=None, cached=False,
@@ -948,28 +975,40 @@ def _fake_completion(content: str = "hi"):
 
 @pytest.fixture
 def chatbot_telemetry_env(tmp_path, monkeypatch):
-    """Isolated chatbot telemetry dir + clean llm stat state."""
-    from engine import llm
-    from engine import chatbot_sidecar
+    """Isolated chatbot telemetry dir + clean telemetry stat state.
+    The second tuple element is the telemetry module (historically
+    ``llm``; the stats surface lives in ``llm_log`` now)."""
+    from engine import llm_log as llm
+    from engine import host as chatbot_sidecar
 
     # Chatbot telemetry writes to `_telemetry_dir()` — the active
-    # conversation dir (`BASEVAULT_CHATBOT_CONVO_DIR`, #565/#568), NOT
-    # `<logs_root>/chatbot/` as it did pre-#568. Point it at tmp so the
-    # dedicated llm-calls.jsonl / llm-payloads.jsonl land where the
-    # `_read_events`/`_read_payloads` helpers look (`tmp_path/chatbot/`).
-    monkeypatch.setenv("BASEVAULT_LOGS_ROOT", str(tmp_path))
-    monkeypatch.setenv(
-        "BASEVAULT_CHATBOT_CONVO_DIR", str(tmp_path / "chatbot"))
-    llm.reset_stat_records()
+    # conversation dir (`_CONVO_DIR`, set via a `rebind` frame in
+    # production; #565/#568/#1177), NOT `<logs_root>/chatbot/` as it did
+    # pre-#568. Point it at tmp so the dedicated llm-calls.jsonl /
+    # llm-payloads.jsonl land where the `_read_events`/`_read_payloads`
+    # helpers look (`tmp_path/chatbot/`).
+    monkeypatch.setenv("BASEVAULT_JOBS_ROOT", str(tmp_path))
+    # An empty vault of its own: a host outside the app binds the vault
+    # set when it holds anything, and the suite's shared vault may.
+    monkeypatch.setenv("BASEVAULT_VAULT_DIR", str(tmp_path / "vault"))
+    monkeypatch.setattr(chatbot_sidecar, "_CONVO_DIR", tmp_path / "chatbot")
+    # Telemetry wiring is once-per-process; reset the guard + minted-session
+    # cache + pending session_start marker so each test starts fresh (module
+    # globals persist across tests).
+    monkeypatch.setattr(chatbot_sidecar, "_TELEMETRY_WIRED", [False])
+    monkeypatch.setattr(chatbot_sidecar, "_DEFAULT_SESSION_DIR", None)
+    monkeypatch.setattr(chatbot_sidecar, "_SESSION_START_PAYLOAD", [None])
+    monkeypatch.setattr(chatbot_sidecar, "_SESSION_START_WRITTEN", [False])
+    llm_log.reset_stat_records()
     # NB: the legacy retrieval.complete rebind is gone — retrieval runs on the
     # kernel now, and the chat turn's instrumentation is injected by
     # run_chat_turn (ctx.tracked_complete), not a module rebind.
     try:
         yield tmp_path, llm, chatbot_sidecar
     finally:
-        llm.set_calls_jsonl_path(None)
-        llm.set_payloads_jsonl_path(None)
-        llm.reset_stat_records()
+        llm_log.set_calls_jsonl_path(None)
+        llm_log.set_payloads_jsonl_path(None)
+        llm_log.reset_stat_records()
 
 
 def _read_jsonl(path):
@@ -1015,11 +1054,14 @@ class _ScriptedSidecarProvider(InferenceProvider):
         reply = next(self._replies)
         if call.stream_handler:
             call.stream_handler(reply)
-        return LlmResponse(None, reply, None, 3, 2, 0, 1.0, 1.0)
+        return LlmResponse(None, reply, None, 3, 2, 0, 0, 1.0, 1.0)
 
     def inject_errors(self, phase, errors):
         pass
 
+
+    def attestations(self, models):
+        return []
 
 def _forever(reply: str):
     while True:
@@ -1029,32 +1071,41 @@ def _forever(reply: str):
 def _install_scripted_chat_provider(monkeypatch, replies, *, model="chat-model-x"):
     """Route the sidecar's per-turn kernel chat through a scripted provider.
 
-    Overrides ``build_stage_env`` (the sidecar's per-turn env factory) so the
-    real ``run_chat_turn`` + ``KernelTelemetryHook`` run unchanged
+    Overrides ``engine.env.build_env`` (the env the sidecar — the chat
+    runner — builds per turn, job-agnostically) so the real
+    ``run_chat_turn`` + ``KernelTelemetryHook`` run unchanged
     but every hop's LLM call hits ``_ScriptedSidecarProvider`` instead of the
     live attested model. No disk cache is attached, so the provider is hit
     deterministically every hop. Returns the provider; its ``seen_calls`` is
     the per-hop record the legacy ``complete`` capture used to provide."""
-    from engine.phases import model_specs as model_specs
-    from engine.phases.model_specs import PipelineModelSpec
-    from engine.phases.telemetry_hook import KernelTelemetryHook
+    from engine import env as engine_env
+    from engine.models import PipelineModelSpec
+    from engine.llm_log import KernelTelemetryHook
+    from kernel.enums import PhaseName
     from kernel.execution_env import ExecutionEnv
 
     provider = _ScriptedSidecarProvider(replies)
+    provider.env_caching_requests = []
 
-    def _fake_build_stage_env(
-            phase_name, mode, session_id=None, thinking=None,
-            payload_sink=None, extra_hooks=None):
+    def _fake_build_env(
+            mode, session_id=None, payload_sink=None,
+            failure_payload_sink=None, extra_hooks=None, caching=True,
+            chat=False):
+        # Record the sidecar's caching choice — the chat privacy pin
+        # (test_chat_turns_request_no_cache) asserts on it.
+        provider.env_caching_requests.append(caching)
         spec = PipelineModelSpec(provider, model, 131_000, max_parallelism=4)
         env = ExecutionEnv()
-        env.register_spec(phase_name, spec, spec, bool(thinking))
+        for pn in PhaseName:
+            if pn.does_llm_call():
+                env.register_spec(pn, spec, spec, False)
         env.register_llm_hook(KernelTelemetryHook(
             session_id=session_id, payload_sink=payload_sink, mode=mode))
         for hook in extra_hooks or []:
             env.register_llm_hook(hook)
         return env
 
-    monkeypatch.setattr(model_specs, "build_stage_env", _fake_build_stage_env)
+    monkeypatch.setattr(engine_env, "build_env", _fake_build_env)
     return provider
 
 
@@ -1087,6 +1138,11 @@ def test_persistent_loop_serves_multiple_turns_and_fences_by_turn_id(
     monkeypatch.setattr(chatbot_sidecar, "_read_app_config", lambda: {})
     # Warmup hits the real attested route — neuter it in-test.
     monkeypatch.setattr(chatbot_sidecar, "_warm_client", lambda: None)
+    # Loop-mechanics test: the after-response chat-ingest (its own embed
+    # work) is exercised by test_chat_turn_ingest; stubbing it here keeps
+    # this test's per-turn provider-call count about chat hops only.
+    monkeypatch.setattr(chatbot_sidecar, "_ingest_answered_turn",
+                        lambda *a, **k: None)
     provider = _install_scripted_chat_provider(monkeypatch, _forever("hi"))
 
     # Two framed requests then EOF — distinct turn_ids.
@@ -1124,7 +1180,7 @@ def test_warm_client_constructs_the_tinfoil_provider(
     first turn. Constructing it kicks off the client warm (the `TinfoilAI()`
     ctor crypto-verifies + TLS-pins) — the per-request attestation — so the
     first turn rides an already-attested client. No separate attest step."""
-    from engine import chatbot_sidecar
+    from engine import host as chatbot_sidecar
     import kernel.tinfoil_provider as tp
 
     monkeypatch.setattr(
@@ -1145,7 +1201,7 @@ def test_warm_client_is_non_fatal_when_construction_raises(
     verification blip) must NOT crash the persistent sidecar loop — it
     stays best-effort. The first real turn re-builds and surfaces the same
     error in-band via chatbot_error."""
-    from engine import chatbot_sidecar
+    from engine import host as chatbot_sidecar
     import kernel.tinfoil_provider as tp
 
     monkeypatch.setattr(
@@ -1164,8 +1220,8 @@ def test_warm_client_is_non_fatal_when_construction_raises(
 
 
 def test_resolve_chatbot_mode_local_vs_cloud():
-    from engine import chatbot_sidecar
-    from engine.llm import Mode
+    from engine import host as chatbot_sidecar
+    from engine.models import Mode
 
     assert chatbot_sidecar._resolve_chatbot_mode({"mode": "local"}) == Mode.LOCAL
     assert chatbot_sidecar._resolve_chatbot_mode({"mode": "LOCAL"}) == Mode.LOCAL
@@ -1177,26 +1233,22 @@ def test_resolve_chatbot_mode_local_vs_cloud():
 
 
 def test_chat_call_kwargs_cloud_keeps_kimi_and_force():
-    from engine import chatbot_sidecar
-    from engine.llm import Mode
+    from engine import host as chatbot_sidecar
+    from engine.models import Mode
 
     kw = chatbot_sidecar._chat_call_kwargs(Mode.TEE, {"model": "kimi-k2-6"})
-    assert kw == {"model": "kimi-k2-6", "mode": Mode.TEE, "_force_model_id": True}
+    assert kw == {"model": "kimi-k2-6", "mode": Mode.TEE}
 
 
 def test_chat_call_kwargs_local_picks_local_model_no_force(monkeypatch):
-    from engine import chatbot_sidecar
-    from engine.llm import Mode, Provider
-    from types import SimpleNamespace
+    from engine import host as chatbot_sidecar
+    from engine.models import Mode
 
-    monkeypatch.setattr(
-        chatbot_sidecar, "get_mode_spec",
-        lambda mode: SimpleNamespace(model_id="qwen3.5:9b",
-                                     provider=Provider.OLLAMA))
+    monkeypatch.setattr(chatbot_sidecar, "local_model_id",
+                        lambda: "qwen3.5:9b")
     kw = chatbot_sidecar._chat_call_kwargs(Mode.LOCAL, {"model": "kimi-k2-6"})
     # LOCAL uses the local mode's model (NOT the cloud chatbot model) and
-    # must NOT pass _force_model_id (would KeyError on the Ollama spec
-    # since static _MODEL_SPECS doesn't carry local-backend entries).
+    # never the cloud chatbot model.
     assert kw == {"model": "qwen3.5:9b", "mode": Mode.LOCAL}
     assert "_force_model_id" not in kw
 
@@ -1227,36 +1279,33 @@ def test_warm_client_local_skips_tinfoil_warms_local(
 def test_run_local_mode_builds_ctx_with_local_kwargs_and_mode(
         chatbot_telemetry_env, monkeypatch):
     """In LOCAL mode, _run must populate TurnContext with the LOCAL
-    chat model + Mode.LOCAL in complete_kwargs (no _force_model_id),
+    chat model + Mode.LOCAL in complete_kwargs,
     and Mode.LOCAL on ctx.mode for dispatch. Captures the ctx by
     patching the kernel turn driver to a recorder — proves the
     sidecar's mode-plumbing reaches chatbot_turn correctly, regardless
     of how the loop internally consumes it."""
-    from engine.llm import Mode, Provider
-    from types import SimpleNamespace
+    from engine.models import Mode
     from engine.chatbot_turn import TurnResult
-    from engine.phases import chat as chat_phase
-    from engine.phases import model_specs as model_specs
+    from engine.jobs import chat_job_driver
 
     tmp_path, llm, chatbot_sidecar = chatbot_telemetry_env
 
     captured: list = []
 
-    def _fake_run(ctx, mode, execution_env=None):
+    def _fake_run(ctx, mode, execution_env=None, **_kwargs):
         captured.append(ctx)
         return TurnResult(answer="ok", retrieved=[], lookup_fired=False, hops=1)
 
-    monkeypatch.setattr(chat_phase, "run_chat_turn", _fake_run)
-    monkeypatch.setattr(model_specs, "build_stage_env", lambda *a, **k: None)
+    monkeypatch.setattr(chat_job_driver, "run_chat_turn", _fake_run)
+    from engine import env as _engine_env
+    monkeypatch.setattr(_engine_env, "build_env", lambda *a, **k: None)
     monkeypatch.setattr(
         chatbot_sidecar, "_read_app_config", lambda: {"mode": "local"})
     monkeypatch.setattr(
         chatbot_sidecar, "resolve_chatbot_from_config",
         lambda _cfg: {"model": "kimi-k2-6", "reasoning": False})
-    monkeypatch.setattr(
-        chatbot_sidecar, "get_mode_spec",
-        lambda mode: SimpleNamespace(model_id="qwen3.5:9b",
-                                     provider=Provider.OLLAMA))
+    monkeypatch.setattr(chatbot_sidecar, "local_model_id",
+                        lambda: "qwen3.5:9b")
 
     rc = chatbot_sidecar._run("hello there", [])
     assert rc == 0
@@ -1264,7 +1313,7 @@ def test_run_local_mode_builds_ctx_with_local_kwargs_and_mode(
     ctx = captured[0]
     assert ctx.mode == Mode.LOCAL
     assert ctx.complete_kwargs == {"model": "qwen3.5:9b", "mode": Mode.LOCAL}
-    assert "_force_model_id" not in ctx.complete_kwargs  # unsafe on local
+    assert ctx.complete_kwargs == {"model": "qwen3.5:9b", "mode": Mode.LOCAL}
 
 
 # The legacy `test_run_forces_caller_model_id_for_correct_reasoning_kwarg`
@@ -1308,7 +1357,7 @@ def test_session_id_stable_across_turns_of_one_process():
     a fresh process (a new _start_session) is a new session with a
     distinct id. This is the re-homed equivalent of #503's
     'stable across turns of one conversation' contract."""
-    from engine import chatbot_sidecar
+    from engine import host as chatbot_sidecar
 
     chatbot_sidecar._start_session()
     sid = chatbot_sidecar._SESSION_ID
@@ -1325,21 +1374,21 @@ def test_session_id_stable_across_turns_of_one_process():
 def test_bound_run_name_derived_readonly(tmp_path):
     """The bound run is the resolved store path's run dir, read-only —
     None when nothing resolved."""
-    from engine import chatbot_sidecar
+    from engine import host as chatbot_sidecar
 
-    store = tmp_path / "personal-os" / "stages" / "06-embeddings" / "vectors.db"
+    store = tmp_path / "personal-os" / "stages" / "08-embeddings" / "vectors.db"
     assert chatbot_sidecar._bound_run_name(store) == "personal-os"
     assert chatbot_sidecar._bound_run_name(None) is None
 
 
-def _make_run(logs_root, name, *, size, created_at=None):
+def _make_run(root, name, *, size, created_at=None):
     """Materialize a run dir with a vectors.db of `size` bytes."""
-    store = logs_root / name / "stages" / "06-embeddings" / "vectors.db"
+    store = root / name / "stages" / "08-embeddings" / "vectors.db"
     store.parent.mkdir(parents=True, exist_ok=True)
     store.write_bytes(b"x" * size)
     if created_at is not None:
         import json as _json
-        (logs_root / name / "config.json").write_text(
+        (root / name / "config.json").write_text(
             _json.dumps({"created_at": created_at}))
     return store
 
@@ -1347,7 +1396,7 @@ def _make_run(logs_root, name, *, size, created_at=None):
 def test_is_nonempty_store_excludes_zero_byte(tmp_path):
     """Defect #2: a 0-byte vectors.db is in-flight/aborted, not a
     bindable store — the non-empty guarantee callers always claimed."""
-    from engine import chatbot_sidecar
+    from engine import host as chatbot_sidecar
 
     full = _make_run(tmp_path, "good", size=10)
     empty = _make_run(tmp_path, "inflight", size=0)
@@ -1356,98 +1405,64 @@ def test_is_nonempty_store_excludes_zero_byte(tmp_path):
     assert chatbot_sidecar._is_nonempty_store(tmp_path / "nope.db") is False
 
 
-def test_run_creation_key_prefers_dir_prefix_then_config(tmp_path):
-    """Order key is the run's creation time — the ISO dir prefix, else
-    config.created_at — never the db file's mtime."""
-    from engine import chatbot_sidecar
-
-    (tmp_path / "2026-05-16T03-14-54Z-xttq").mkdir()
-    assert (chatbot_sidecar._run_creation_key(
-        tmp_path / "2026-05-16T03-14-54Z-xttq") == "20260516031454")
-    d = tmp_path / "legacy-slug-only"
-    d.mkdir()
-    (d / "config.json").write_text(
-        '{"created_at": "2026-05-10T01:07:11Z"}')
-    assert chatbot_sidecar._run_creation_key(d) == "20260510010711"
-    bare = tmp_path / "no-prefix-no-config"
-    bare.mkdir()
-    assert chatbot_sidecar._run_creation_key(bare) is None
-
-
-def test_latest_store_path_orders_by_creation_not_mtime_and_skips_empty(
-        tmp_path):
-    """The characterised bug end-to-end: an OLDER run whose db is
-    touched LAST must NOT shadow a newer run, and a 0-byte store of the
-    newest run must NOT win. Selection is by run creation time over the
-    non-empty predicate."""
-    import os
-    import time
-    from engine import chatbot_sidecar
-
-    older = _make_run(tmp_path, "2026-05-16T01-14-42Z-f66s", size=20)
-    newer = _make_run(tmp_path, "2026-05-16T03-14-54Z-xttq", size=20)
-    # Touch the OLDER run's db most recently — the exact mtime trap.
-    now = time.time()
-    os.utime(newer, (now - 9000, now - 9000))
-    os.utime(older, (now, now))
-    assert chatbot_sidecar._latest_store_path(tmp_path) == newer
-
-    # A still-newer run with a 0-byte (in-flight) store is excluded —
-    # the default stays the newest NON-EMPTY run.
-    _make_run(tmp_path, "2026-05-16T09-00-00Z-zzzz", size=0)
-    assert chatbot_sidecar._latest_store_path(tmp_path) == newer
-
-
-def test_resolve_session_binding_env_pick_then_stale_fallback(
+def test_resolve_session_binding_app_awaits_frame_else_the_vault_set(
         tmp_path, monkeypatch):
-    """The Rust-resolved pick is honoured (source 'user'); a pick whose
-    store vanished/emptied degrades to the most-recent-non-empty default
-    (source 'default') rather than binding nothing or a 0-byte file."""
-    from engine import chatbot_sidecar
+    """App-spawned hosts start UNBOUND — the shell pushes the binding as
+    the first ``rebind`` frame (spawn-time binding env is gone, #1177).
+    Ad-hoc/CLI/test hosts (no shell to push) bind the vault set, as the
+    app does by default, and never a run's own store, however recent."""
+    from engine import host as chatbot_sidecar
 
-    monkeypatch.setenv("BASEVAULT_LOGS_ROOT", str(tmp_path))
-    picked = _make_run(tmp_path, "2026-05-16T01-14-42Z-f66s", size=20)
-    default_newest = _make_run(
-        tmp_path, "2026-05-16T03-14-54Z-xttq", size=20)
+    monkeypatch.setenv("BASEVAULT_JOBS_ROOT", str(tmp_path / "jobs"))
+    monkeypatch.setenv("BASEVAULT_VAULT_DIR", str(tmp_path / "vault"))
+    _make_run(tmp_path / "jobs" / "ingestion-full",
+              "2026-05-16T03-14-54Z-xttq", size=20)
 
-    monkeypatch.setenv("BASEVAULT_CHATBOT_STORE_PATH", str(picked))
-    monkeypatch.setenv(
-        "BASEVAULT_CHATBOT_RUN_ID", "2026-05-16T01-14-42Z-f66s")
-    monkeypatch.setenv("BASEVAULT_CHATBOT_BIND_SOURCE", "user")
-    path, run, src = chatbot_sidecar._resolve_session_binding()
-    assert path == picked
-    assert run == "2026-05-16T01-14-42Z-f66s"
-    assert src == "user"
+    # App-spawned: deliberately unbound, awaiting the shell's frame.
+    monkeypatch.setenv("BASEVAULT_AGENT", "app")
+    assert chatbot_sidecar._resolve_session_binding() == (None, None, "default")
 
-    # Pick points at a now-missing store → fall back to the default
-    # (newest non-empty), reported as 'default', never the stale pick.
-    monkeypatch.setenv(
-        "BASEVAULT_CHATBOT_STORE_PATH", str(tmp_path / "gone.db"))
-    path, run, src = chatbot_sidecar._resolve_session_binding()
-    assert path == default_newest
-    assert src == "default"
+    # Ad-hoc, no vault set yet (or an empty one): unbound, even with a run
+    # store on disk.
+    monkeypatch.delenv("BASEVAULT_AGENT")
+    assert chatbot_sidecar._resolve_session_binding() == (None, None, "default")
+    set_store = tmp_path / "vault" / "set-vault" / "vectors.db"
+    set_store.parent.mkdir(parents=True)
+    set_store.write_bytes(b"")
+    assert chatbot_sidecar._resolve_session_binding() == (None, None, "default")
 
-    # No env at all (ad-hoc/test path) → same default rule.
-    monkeypatch.delenv("BASEVAULT_CHATBOT_STORE_PATH")
-    monkeypatch.delenv("BASEVAULT_CHATBOT_RUN_ID")
-    monkeypatch.delenv("BASEVAULT_CHATBOT_BIND_SOURCE")
-    path, _run, src = chatbot_sidecar._resolve_session_binding()
-    assert path == default_newest and src == "default"
+    set_store.write_bytes(b"x" * 20)
+    assert chatbot_sidecar._resolve_session_binding() == (
+        set_store, "set:vault", "default")
 
 
 def test_session_start_records_bound_selection(
         chatbot_telemetry_env, monkeypatch, capsys):
     """The user-selected-vs-default marker is recorded in both the
-    session_start telemetry and the chatbot_bound UI event (#507)."""
+    session_start telemetry and the chatbot_bound UI event (#507). The
+    app flow: the host starts unbound, the shell's initial ``rebind``
+    frame (arriving before any turn) carries the binding, and the
+    pending session_start marker folds it in as the session's real
+    starting state (#1177)."""
     tmp_path, llm, chatbot_sidecar = chatbot_telemetry_env
-    _stub_chat_env(chatbot_sidecar, monkeypatch)
+    monkeypatch.setenv("BASEVAULT_AGENT", "app")
+    _install_scripted_chat_provider(monkeypatch, _forever("just chatting"))
+    monkeypatch.setattr(chatbot_sidecar, "_read_app_config", lambda: {})
+    monkeypatch.setattr(
+        chatbot_sidecar, "resolve_chatbot_from_config",
+        lambda cfg: {"model": "chat-model-x"})
     store = _make_run(tmp_path, "2026-05-16T03-14-54Z-xttq", size=20)
-    monkeypatch.setenv("BASEVAULT_CHATBOT_STORE_PATH", str(store))
-    monkeypatch.setenv(
-        "BASEVAULT_CHATBOT_RUN_ID", "2026-05-16T03-14-54Z-xttq")
-    monkeypatch.setenv("BASEVAULT_CHATBOT_BIND_SOURCE", "user")
 
+    # main()'s real order: session opens (marker held, unbound), the
+    # shell's initial rebind lands, the first turn's wiring flushes.
     chatbot_sidecar._start_session()
+    chatbot_sidecar._handle_rebind({
+        "store_path": str(store),
+        "run_id": "2026-05-16T03-14-54Z-xttq",
+        "selection": "user",
+    })
+    chatbot_sidecar._wire_call_stats()
+
     starts = [
         e for e in _read_events(tmp_path) if e["event"] == "session_start"]
     assert len(starts) == 1
@@ -1459,7 +1474,10 @@ def test_session_start_records_bound_selection(
     bound = [
         json.loads(ln) for ln in lines
         if '"chatbot_bound"' in ln]
+    # Exactly ONE bound event — the rebind's. The unbound app start
+    # emits none (no selector flicker before the real binding).
     assert len(bound) == 1 and bound[0]["selection"] == "user"
+    assert bound[0]["run"] == "2026-05-16T03-14-54Z-xttq"
 
 
 def test_session_start_at_process_start_marks_once_and_stamps_records(
@@ -1473,7 +1491,7 @@ def test_session_start_at_process_start_marks_once_and_stamps_records(
     # Re-enable the chat-side jsonl path so the structured per-call
     # record is readable; the production sidecar leaves it off (the
     # YAML companion carries the same content turn-organized).
-    llm.set_payloads_jsonl_path(tmp_path / "chatbot" / "llm-payloads.jsonl")
+    llm_log.set_payloads_jsonl_path(tmp_path / "chatbot" / "llm-payloads.jsonl")
     chatbot_sidecar._start_session()
     chatbot_sidecar._run("my first question", [])
 
@@ -1534,16 +1552,51 @@ def test_continuation_turn_emits_no_second_marker_but_keeps_session_id(
     assert all(b["session_id"] == sid for b in begins)
 
 
+def test_unscoped_first_turn_lands_session_start_in_minted_dir(
+        chatbot_telemetry_env, monkeypatch):
+    """An unscoped host (no conversation scope set — no rebind frame
+    carried one) defers telemetry wiring to the first turn, where it
+    mints a default session dir. The one-per-session `session_start`
+    boundary marker must still land — exactly once — in that minted dir,
+    alongside the turn's own calls."""
+    tmp_path, llm, chatbot_sidecar = chatbot_telemetry_env
+    # Unscoped: no conversation dir; the default session mints under a tmp
+    # chats root so the test can find it.
+    monkeypatch.setattr(chatbot_sidecar, "_CONVO_DIR", None)
+    monkeypatch.setenv("BASEVAULT_CHATS_ROOT", str(tmp_path / "chats"))
+    # Stub the model/config WITHOUT wiring telemetry, then replay main()'s
+    # real order: defer wiring at start, open the session (marker held), and
+    # let the first turn wire + flush it.
+    _install_scripted_chat_provider(monkeypatch, _forever("just chatting"))
+    monkeypatch.setattr(chatbot_sidecar, "_read_app_config", lambda: {})
+    monkeypatch.setattr(
+        chatbot_sidecar, "resolve_chatbot_from_config",
+        lambda cfg: {"model": "chat-model-x"})
+
+    chatbot_sidecar._wire_call_stats(defer_if_unscoped=True)  # boot: defers
+    chatbot_sidecar._start_session()                          # marker held
+    chatbot_sidecar._run("my first question", [])             # first turn wires + flushes
+
+    session_dir = chatbot_sidecar._DEFAULT_SESSION_DIR
+    assert session_dir is not None and session_dir.parent == tmp_path / "chats"
+    calls = _read_jsonl(session_dir / "llm-calls.jsonl")
+    starts = [e for e in calls if e.get("event") == "session_start"]
+    assert len(starts) == 1
+    assert starts[0]["session_id"] == chatbot_sidecar._SESSION_ID
+    # The turn's own calls landed in the same minted dir.
+    assert any(e.get("event") == "begin" for e in calls)
+
+
 def test_pipeline_runner_events_carry_no_session_id(
         chatbot_telemetry_env):
     """begin/end for a non-chatbot call (session_id unset) stay
     byte-unchanged — no new key for older readers of the pipeline log."""
     tmp_path, llm, chatbot_sidecar = chatbot_telemetry_env
-    llm.set_calls_jsonl_path(tmp_path / "chatbot" / "llm-calls.jsonl")
+    llm_log.set_calls_jsonl_path(tmp_path / "chatbot" / "llm-calls.jsonl")
     (tmp_path / "chatbot").mkdir(parents=True, exist_ok=True)
-    cid = llm.begin_stat_record(
+    cid = llm_log.begin_stat_record(
         stage="extract", category=None, model_hint="m")
-    llm.finalize_stat_record(cid, success=True, duration_ms=5)
+    llm_log.finalize_stat_record(cid, success=True, duration_ms=5)
     for e in _read_events(tmp_path):
         assert "session_id" not in e
 
@@ -1670,7 +1723,7 @@ def test_prepended_preamble_fires_retrieval_and_never_leaks(
 # ── The chatbot reasoning toggle reaches the actual model call ────────
 #
 # These are not unit stubs of the reasoning logic — they drive the REAL
-# `llm.complete()` reasoning-resolution chain
+# chatbot reasoning-resolution chain (post-cutover kernel seam)
 # (`stage_scope("chatbot")` → `_reasoning_enabled_for("chatbot")` →
 # `resolve_chatbot_from_config` → `_reasoning_kwargs`) and intercept
 # ONLY at the network boundary (the kernel provider's `chat.completions.create`),
@@ -1722,16 +1775,19 @@ def _thinking_kwarg_for_config(app_cfg, llm=None, monkeypatch=None) -> bool:
     `_reasoning_kwargs`. This drives that exact live seam, so the three
     reasoning tests still assert what physically reaches the model.
 
-    The `chat_template_kwargs` key name is per-model-family — Kimi uses
-    `thinking`, GLM/Gemma use `enable_thinking` — so read whichever key
-    the resolved model emits rather than pinning to one. Both carry the
+    The wire shape is per-model-family — DeepSeek/Kimi use
+    `chat_template_kwargs.thinking`, Gemma `enable_thinking`, and GLM
+    (no true off) a top-level `reasoning_effort` whose "low" floor is its
+    off — so read whichever the resolved model emits and map it to the
     same on/off boolean.
     """
     from engine.chatbot import resolve_chatbot_from_config
-    from engine.phases.model_specs import _reasoning_kwargs
+    from engine.models import _reasoning_kwargs
 
     chat = resolve_chatbot_from_config(app_cfg)
     kw = _reasoning_kwargs(chat["model"], chat["reasoning"])
+    if "reasoning_effort" in kw:
+        return kw["reasoning_effort"] != "low"
     ctk = kw.get("extra_body", {}).get("chat_template_kwargs", {})
     if "thinking" in ctk:
         return ctk["thinking"]
@@ -1756,7 +1812,7 @@ def test_chatbot_reasoning_toggle_off_passes_off_to_the_call(
     model: chat_template_kwargs.thinking=False. No force-on override
     masks the user's choice."""
     _tmp, llm, _sidecar = chatbot_telemetry_env
-    cfg = {"chatbot": {"model": "kimi-k2-6", "reasoning": False}}
+    cfg = {"chatbot": {"model": "deepseek-v4-1-flash", "reasoning": False}}
     thinking = _thinking_kwarg_for_config(cfg, llm, monkeypatch)
     assert thinking is False
 
@@ -1767,7 +1823,7 @@ def test_chatbot_reasoning_toggle_on_passes_on_to_the_call(
     with the off-case this proves the value is a verbatim pass-through
     of the setting, not a hardcoded constant in either direction."""
     _tmp, llm, _sidecar = chatbot_telemetry_env
-    cfg = {"chatbot": {"model": "kimi-k2-6", "reasoning": True}}
+    cfg = {"chatbot": {"model": "deepseek-v4-1-flash", "reasoning": True}}
     thinking = _thinking_kwarg_for_config(cfg, llm, monkeypatch)
     assert thinking is True
 
@@ -1836,6 +1892,25 @@ def test_chatbot_thinking_also_emitted_when_reasoning_off(
         i for i, e in enumerate(evs)
         if e in ("chatbot_chunk", "chatbot_retrieving", "chatbot_done"))
     assert evs.index("chatbot_thinking") < first_output
+
+
+def test_chat_turns_request_no_cache(
+        chatbot_telemetry_env, monkeypatch, capsys):
+    """The chat privacy line, pinned: the sidecar builds every turn's env
+    with caching=False so nothing chat-derived (turn responses, query
+    embeds) is ever written to the disk cache. A refactor that drops the
+    caching=False argument re-enables chat-content caching — this test
+    is the red that catches it. (build_env's caching=False → no cache
+    hook is pinned separately in test_env.py.)"""
+    tmp_path, llm, chatbot_sidecar = chatbot_telemetry_env
+    provider = _install_scripted_chat_provider(monkeypatch, _forever("hi"))
+    monkeypatch.setattr(chatbot_sidecar, "_read_app_config", lambda: {})
+    monkeypatch.setattr(
+        chatbot_sidecar, "resolve_chatbot_from_config",
+        lambda cfg: {"model": "chat-model-x", "reasoning": False})
+
+    chatbot_sidecar._run("hello", [])
+    assert provider.env_caching_requests == [False]
 
 
 def test_chatbot_thinking_emitted_every_turn_regardless_of_reasoning(
@@ -2505,7 +2580,7 @@ def test_local_mode_clamps_per_lookup_count_to_local_max(monkeypatch):
     leak into a LOCAL turn even when the model explicitly asks for it."""
     from engine import chatbot_turn
     from engine.chatbot_tools import LOCAL_MAX_COUNT
-    from engine.llm import Mode
+    from engine.models import Mode
 
     # Model emits an explicit count=20; on LOCAL we expect 15.
     tool_json = '{"tool": "search", "lookups": [{"query": "q", "count": 20}]}'
@@ -2532,7 +2607,7 @@ def test_local_mode_default_count_is_local_default(monkeypatch):
     default to LOCAL_DEFAULT_K (10), not the cloud DEFAULT_K (15)."""
     from engine import chatbot_turn
     from engine.chatbot_tools import LOCAL_DEFAULT_K
-    from engine.llm import Mode
+    from engine.models import Mode
 
     tool_json = '{"tool": "search", "lookups": [{"query": "q"}]}'
     complete = _streaming_complete([[tool_json], ["done"]])
@@ -2560,7 +2635,7 @@ def test_local_mode_clamps_per_call_lookup_fanout(monkeypatch):
     discipline."""
     from engine import chatbot_turn
     from engine.chatbot_tools import LOCAL_MAX_LOOKUPS
-    from engine.llm import Mode
+    from engine.models import Mode
 
     tool_json = (
         '{"tool": "search", "lookups": ['
@@ -2592,7 +2667,7 @@ def test_local_mode_uses_local_accumulator_cap(monkeypatch):
     the local chat model's CONTEXT block stays within the smaller
     window it can absorb. Pinned via the ``_caps_for_mode`` tuple."""
     from engine import chatbot_turn
-    from engine.llm import Mode
+    from engine.models import Mode
 
     (
         _dk, _mc, _ml, acc_cap,
@@ -2783,7 +2858,9 @@ def test_malformed_then_valid_tool_call_recovers_and_dispatches(monkeypatch):
 #   (1) Rust pushes a `run_available` frame on stdin when an ingest
 #       run finishes. `_handle_run_available` binds the session to it
 #       if currently unbound — no restart, no dropdown pick required.
-#       If already bound, the push is a no-op (no silent swap).
+#       If already bound to the SAME source token, a newer store is a
+#       fast→full upgrade (store swapped, re-emitted); a DIFFERENT
+#       token is a no-op (no silent swap).
 #   (2) For the case where the user asks BEFORE any ingest has ever
 #       finished (truly-no-corpus-ever), the top of `_run`'s lookup
 #       branch emits a deterministic refusal chunk in place of the
@@ -2814,13 +2891,30 @@ def test_read_one_request_defaults_kind_to_turn_for_backward_compat(
     Rust without a synchronised release."""
     import io
     import json as _json
-    from engine import chatbot_sidecar
+    from engine import host as chatbot_sidecar
 
     stdin = io.StringIO(
         _json.dumps({"query": "hi", "history": [], "turn_id": 7}) + "\n")
     monkeypatch.setattr(chatbot_sidecar.sys, "stdin", stdin)
     frame = chatbot_sidecar._read_one_request()
-    assert frame == ("turn", ("hi", [], 7))
+    # convo_turn_id (the transcript turn id, #1181) rides as the 4th payload
+    # element — None when absent, as in this pre-#780 backward-compat frame.
+    assert frame == ("turn", ("hi", [], 7, None))
+
+
+def test_read_one_request_parses_convo_turn_id(monkeypatch):
+    """A turn frame's ``convo_turn_id`` (the client's transcript turn id,
+    #1181) is parsed as the 4th payload element so the after-response chat
+    ingest can key on the exact turn the UI shows."""
+    import io
+    import json as _json
+    from engine import host
+
+    stdin = io.StringIO(_json.dumps({
+        "kind": "turn", "query": "hi", "history": [],
+        "turn_id": 7, "convo_turn_id": 42}) + "\n")
+    monkeypatch.setattr(host.sys, "stdin", stdin)
+    assert host._read_one_request() == ("turn", ("hi", [], 7, 42))
 
 
 def test_read_one_request_dispatches_run_available_frame(monkeypatch):
@@ -2828,7 +2922,7 @@ def test_read_one_request_dispatches_run_available_frame(monkeypatch):
     payload shape — the dispatch contract the Rust push relies on."""
     import io
     import json as _json
-    from engine import chatbot_sidecar
+    from engine import host as chatbot_sidecar
 
     stdin = io.StringIO(_json.dumps({
         "kind": "run_available",
@@ -2853,7 +2947,7 @@ def test_read_one_request_run_available_requires_run_id_and_store_path(
     future Rust version writing a different shape."""
     import io
     import json as _json
-    from engine import chatbot_sidecar
+    from engine import host as chatbot_sidecar
 
     stdin = io.StringIO(
         _json.dumps({"kind": "run_available", "run_id": 123}) + "\n")
@@ -2867,7 +2961,7 @@ def test_read_one_request_unknown_kind_is_noop(monkeypatch):
     know about yet."""
     import io
     import json as _json
-    from engine import chatbot_sidecar
+    from engine import host as chatbot_sidecar
 
     stdin = io.StringIO(_json.dumps({"kind": "future_thing"}) + "\n")
     monkeypatch.setattr(chatbot_sidecar.sys, "stdin", stdin)
@@ -2881,14 +2975,14 @@ def test_handle_run_available_binds_session_when_unbound_and_emits(
     selector. This is the unbound-session arm of #780's fix."""
     tmp_path, llm, chatbot_sidecar = chatbot_telemetry_env
     _stub_chat_env(chatbot_sidecar, monkeypatch)
-    monkeypatch.setenv("BASEVAULT_LOGS_ROOT", str(tmp_path))
+    monkeypatch.setenv("BASEVAULT_JOBS_ROOT", str(tmp_path))
 
     chatbot_sidecar._start_session()
     assert chatbot_sidecar._SESSION_STORE_PATH is None
     _ = _chatbot_events(capsys)  # drop _start_session's chatbot_bound
 
     pushed_store = tmp_path / "2026-05-26T03-19-42Z-m9pp" \
-        / "stages" / "06-embeddings" / "vectors.db"
+        / "stages" / "08-embeddings" / "vectors.db"
     chatbot_sidecar._handle_run_available({
         "run_id": "2026-05-26T03-19-42Z-m9pp",
         "store_path": str(pushed_store),
@@ -2910,24 +3004,27 @@ def test_handle_run_available_binds_session_when_unbound_and_emits(
 def test_handle_run_available_noops_when_already_bound(
         chatbot_telemetry_env, monkeypatch, capsys):
     """An already-bound session does NOT swap to a newly-pushed run.
-    Director's call: an in-conversation user must not have the corpus
+    Human's call: an in-conversation user must not have the corpus
     silently changed under them; the new run appears in the dropdown
     on next open (Rust-side `chatbot_list_runs` is fs-driven) and the
     user picks it manually via the existing respawn path."""
     tmp_path, llm, chatbot_sidecar = chatbot_telemetry_env
     _stub_chat_env(chatbot_sidecar, monkeypatch)
-    monkeypatch.setenv("BASEVAULT_LOGS_ROOT", str(tmp_path))
+    monkeypatch.setenv("BASEVAULT_JOBS_ROOT", str(tmp_path))
+    monkeypatch.setenv("BASEVAULT_AGENT", "app")
     bound = _make_run(tmp_path, "2026-05-16T01-14-42Z-f66s", size=20)
-    monkeypatch.setenv("BASEVAULT_CHATBOT_STORE_PATH", str(bound))
-    monkeypatch.setenv(
-        "BASEVAULT_CHATBOT_RUN_ID", "2026-05-16T01-14-42Z-f66s")
-    monkeypatch.setenv("BASEVAULT_CHATBOT_BIND_SOURCE", "user")
     chatbot_sidecar._start_session()
+    # The app flow's explicit user pick arrives as a rebind frame.
+    chatbot_sidecar._handle_rebind({
+        "store_path": str(bound),
+        "run_id": "2026-05-16T01-14-42Z-f66s",
+        "selection": "user",
+    })
     assert chatbot_sidecar._SESSION_STORE_PATH == bound
-    _ = _chatbot_events(capsys)  # drop _start_session's chatbot_bound
+    _ = _chatbot_events(capsys)  # drop the rebind's chatbot_bound
 
     newer_store = tmp_path / "2026-05-26T03-19-42Z-newer" \
-        / "stages" / "06-embeddings" / "vectors.db"
+        / "stages" / "08-embeddings" / "vectors.db"
     chatbot_sidecar._handle_run_available({
         "run_id": "2026-05-26T03-19-42Z-newer",
         "store_path": str(newer_store),
@@ -2945,12 +3042,70 @@ def test_handle_run_available_noops_when_already_bound(
     assert not any(e["event"] == "chatbot_bound" for e in evs)
 
 
+def test_handle_run_available_upgrades_store_for_same_token(
+        chatbot_telemetry_env, monkeypatch, capsys):
+    """A push for the SAME source token but a NEWER store is a store
+    upgrade, not a swap: a ``file:`` source's backing run improved from
+    fast-ingest to full-ingest. The sidecar follows the better store
+    (open_store is per-turn from ``_SESSION_STORE_PATH``) and re-emits
+    ``chatbot_bound`` so the UI highlight and the answering DB agree.
+    The token + selection are preserved — a "user" pick is not
+    downgraded to "default" by the auto-upgrade."""
+    tmp_path, llm, chatbot_sidecar = chatbot_telemetry_env
+    _stub_chat_env(chatbot_sidecar, monkeypatch)
+    monkeypatch.setenv("BASEVAULT_JOBS_ROOT", str(tmp_path))
+    monkeypatch.setenv("BASEVAULT_AGENT", "app")
+    # Bound to the file: source via its FAST run's store (the immediate
+    # availability arm), as an explicit user pick — via a rebind frame.
+    fast = _make_run(tmp_path, "2026-05-16T01-00-00Z-fast", size=20)
+    full = _make_run(tmp_path, "2026-05-16T02-00-00Z-full", size=40)
+    chatbot_sidecar._start_session()
+    chatbot_sidecar._handle_rebind({
+        "store_path": str(fast),
+        "run_id": "file:file-x.txt",
+        "selection": "user",
+    })
+    assert chatbot_sidecar._SESSION_STORE_PATH == fast
+    assert chatbot_sidecar._SESSION_BOUND_RUN == "file:file-x.txt"
+    _ = _chatbot_events(capsys)  # drop the rebind's chatbot_bound
+
+    # Full ingest completes → Rust pushes the SAME file: token, full store.
+    chatbot_sidecar._handle_run_available({
+        "run_id": "file:file-x.txt",
+        "store_path": str(full),
+        "selection": "default",
+    })
+
+    # Store upgraded; token + selection preserved.
+    assert chatbot_sidecar._SESSION_STORE_PATH == full
+    assert chatbot_sidecar._SESSION_BOUND_RUN == "file:file-x.txt"
+    assert chatbot_sidecar._SESSION_BOUND_SELECTION == "user"
+
+    evs = _chatbot_events(capsys)
+    rebinds = [e for e in evs if e["event"] == "chatbot_bound"]
+    assert len(rebinds) == 1
+    assert rebinds[0]["run"] == "file:file-x.txt"
+    assert rebinds[0]["store_path"] == str(full)
+    assert rebinds[0]["selection"] == "user"
+
+    # A redundant push (same token, SAME store) is not an upgrade — it's
+    # dropped with no re-emit, so the UI doesn't flicker on duplicates.
+    chatbot_sidecar._handle_run_available({
+        "run_id": "file:file-x.txt",
+        "store_path": str(full),
+        "selection": "default",
+    })
+    assert chatbot_sidecar._SESSION_STORE_PATH == full
+    assert not any(
+        e["event"] == "chatbot_bound" for e in _chatbot_events(capsys))
+
+
 def test_main_loop_dispatches_run_available_before_turn(
         chatbot_telemetry_env, monkeypatch, capsys, tmp_path_factory):
     """End-to-end through `main`: a session that started with no run
     binds when the push arrives, then the next turn's tool call
     dispatches against the pushed corpus. This is the smoke-flow shape
-    (#783 director-reproduced): fresh state → open chat → ingest →
+    (#783 human-reproduced): fresh state → open chat → ingest →
     ask."""
     import contextlib
     import io
@@ -2968,13 +3123,17 @@ def test_main_loop_dispatches_run_available_before_turn(
         ])
     monkeypatch.setattr(
         chatbot_sidecar, "_warm_client", lambda: None)
+    # After-response chat-ingest is covered in test_chat_turn_ingest; stub
+    # it here so this dispatch-ordering test's provider calls stay chat-only.
+    monkeypatch.setattr(
+        chatbot_sidecar, "_ingest_answered_turn", lambda *a, **k: None)
     # Point the START-time logs-root at an empty dir so the session
     # binds to None at process start — the truly-empty case the push
     # is meant to recover. The pushed run lives in a separate dir
     # (mimicking Rust resolving the just-finished run's store
-    # directly, not scanning logs_root again).
-    empty_logs = tmp_path_factory.mktemp("empty-logs")
-    monkeypatch.setenv("BASEVAULT_LOGS_ROOT", str(empty_logs))
+    # directly, not scanning the jobs root again).
+    empty_jobs = tmp_path_factory.mktemp("empty-jobs")
+    monkeypatch.setenv("BASEVAULT_JOBS_ROOT", str(empty_jobs))
     new_store = _make_run(tmp_path, "2026-05-26T03-19-42Z-m9pp", size=20)
 
     @contextlib.contextmanager
@@ -3062,7 +3221,7 @@ def test_lookup_unbound_session_refuses_with_deterministic_text(
         # only way to pass is for the loop to refuse + break BEFORE
         # the second hop.
         replies=['{"tool": "search", "query": "project history"}'])
-    monkeypatch.setenv("BASEVAULT_LOGS_ROOT", str(tmp_path))
+    monkeypatch.setenv("BASEVAULT_JOBS_ROOT", str(tmp_path))
 
     chatbot_sidecar._start_session()
     assert chatbot_sidecar._SESSION_STORE_PATH is None

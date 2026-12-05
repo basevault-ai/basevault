@@ -21,6 +21,26 @@ for arg in "$@"; do
     [[ "$arg" == "--skip-smoke" ]] && SMOKE=0
 done
 
+# ── 0. node_modules (worktree convention) ─────────────────────────────
+# `npm run tauri build` resolves the tauri CLI from node_modules/.bin.
+# Linked git worktrees don't get their own node_modules, so a build kicked
+# off from one dies with a cryptic `sh: tauri: command not found`. House
+# convention is to share the main checkout's node_modules via symlink —
+# do it automatically so the release runs from any worktree.
+if [[ ! -e "$APP_DIR/node_modules" ]]; then
+    MAIN_WT="$(git -C "$APP_DIR" worktree list --porcelain 2>/dev/null \
+                 | awk '/^worktree /{print $2; exit}')"
+    if [[ -n "$MAIN_WT" && "$MAIN_WT" != "$APP_DIR" && -d "$MAIN_WT/node_modules" ]]; then
+        echo "node_modules missing in this worktree — linking from main checkout:"
+        echo "  $APP_DIR/node_modules -> $MAIN_WT/node_modules"
+        ln -sfn "$MAIN_WT/node_modules" "$APP_DIR/node_modules"
+    else
+        echo "ERROR: node_modules is missing and there's no main-checkout copy to link." >&2
+        echo "  Run 'npm install' in the main checkout${MAIN_WT:+ ($MAIN_WT)} first." >&2
+        exit 1
+    fi
+fi
+
 # ── 1. Bundled Python sidecar (idempotent) ────────────────────────────
 echo "── 1. Bundled Python ─────────────────────────────────────────────"
 "$SCRIPTS_DIR/setup-bundled-python.sh"
@@ -65,6 +85,7 @@ if [[ -e "$RELEASE_APP/Contents/Resources/python/testing" ]]; then
     exit 1
 fi
 echo "✓ bundle clean: no testing/ tree under Contents/Resources/python"
+"$APP_DIR/scripts/assert_no_ui_driver.sh" "$RELEASE_APP/Contents/MacOS/basevault"
 
 # Convenience symlink so `scp host:BaseVault.dmg ...` works from other machines.
 if [[ ! -e "$HOME/BaseVault.dmg" ]]; then
@@ -101,23 +122,37 @@ Email from the landlord — rent goes up by 4% next quarter. Need to
 budget for that.
 EOF
 
-SMOKE_SESSION="$(date -u +%Y-%m-%dT%H-%M-%SZ)-experiment-release-smoke"
+SMOKE_STORES="$SMOKE_DIR/stores"
 SMOKE_LOG="/tmp/basevault-smoke.log"
 
 echo "  python:  $BUNDLED_PY"
 echo "  runner:  -m engine.runner  (cwd=$BUNDLED_PY_ROOT)"
 echo "  input:   $SMOKE_INPUT"
-echo "  session: $SMOKE_SESSION"
+echo "  stores:  $SMOKE_STORES  (throwaway; not the real ~/.basevault)"
 echo
 
 # env -i wipes shell env to mimic a Finder launch (no shell PATH/keys).
 # Keep only HOME so .env discovery in ~/Library/Application Support/ works.
+#
+# Store self-homing (#1158): the real .app runs the engine with
+# BASEVAULT_AGENT=app, which lets it fall back to the real ~/.basevault
+# store. This smoke is a non-app process, so the store-roots fail-loud
+# guard (engine.common.store_roots.resolve_root → ProdStoreLeak) would
+# abort the run unless every store root is explicitly overridden. Point
+# them all at the throwaway SMOKE_DIR — this mirrors self_home_stores_into
+# and keeps the release smoke hermetic: it exercises the bundled
+# interpreter + TEE route without writing the developer's real vault.
 set +e
 # Pass --subject explicitly so the smoke is hermetic — doesn't depend on
 # whether the user has run the wizard (config.json subject) or has the
 # legacy BASEVAULT_SUBJECT in their dotenv.
 ( cd "$BUNDLED_PY_ROOT" && \
-  env -i HOME="$HOME" PATH=/usr/bin:/bin BASEVAULT_SESSION="$SMOKE_SESSION" \
+  env -i HOME="$HOME" PATH=/usr/bin:/bin BASEVAULT_AGENT=experiment \
+    BASEVAULT_CHATS_ROOT="$SMOKE_STORES/chats" \
+    BASEVAULT_JOBS_ROOT="$SMOKE_STORES/jobs" \
+    BASEVAULT_VAULT_DIR="$SMOKE_STORES/vault" \
+    BASEVAULT_JOBS_MANIFEST="$SMOKE_STORES/jobs-manifest.json" \
+    BASEVAULT_FILES_MANIFEST="$SMOKE_STORES/files-manifest.json" \
     "$BUNDLED_PY" -m engine.runner --paths "$SMOKE_INPUT" --mode tee \
     --subject "Sample" ) \
     > "$SMOKE_LOG" 2>&1

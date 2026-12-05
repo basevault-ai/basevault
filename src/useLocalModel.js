@@ -27,6 +27,27 @@ export function useLocalModel() {
       .catch(() => {/* best-effort; panel falls back to "unknown" */});
   }, []);
 
+  // RAM-tiered model catalog for the selector: which tiers this Mac can
+  // hold (enabled), which is selected, which are already downloaded.
+  const [catalog, setCatalog] = useState(null); // {ram_gb, models:[...]}
+  const loadCatalog = useCallback(() => {
+    invoke("local_model_catalog")
+      .then((c) => setCatalog(c || null))
+      .catch(() => {/* best-effort; selector hides without a catalog */});
+  }, []);
+
+  // Selection persists immediately (same rationale as the backend
+  // toggle: routing preference, and the Wizard reads config.json).
+  const select = useCallback(async (modelId) => {
+    try {
+      await invoke("update_config", { patch: { local_mlx_model: modelId } });
+      loadCatalog();
+      refresh();
+    } catch (e) {
+      setError(e?.message || String(e));
+    }
+  }, [loadCatalog, refresh]);
+
   const download = useCallback(async () => {
     setBusy(true);
     setMsg("Starting…");
@@ -116,6 +137,7 @@ export function useLocalModel() {
 
   return {
     stat, busy, msg, pct, error, setError, refresh, download, remove,
+    catalog, loadCatalog, select,
     verify, verifyStatus, verifyError, fixCmd, cmdCopied, copyFixCmd,
     resetVerify,
   };

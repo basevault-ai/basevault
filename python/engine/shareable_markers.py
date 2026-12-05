@@ -191,7 +191,7 @@ def build_llm_calls_block(
     # ``_emit_shareable_run_marker``, so a top-level import here
     # would cycle. The function-level import resolves only when
     # build_llm_calls_block actually runs.
-    from engine.runner import (
+    from engine.run_stats import (
         _apply_chain_aware_outcomes,
         _classify_outcome,
         _materialize_calls_from_jsonl,
@@ -284,7 +284,7 @@ def build_llm_calls_block(
 
 
 def _normalize_error_to_dict(rec: dict) -> None:
-    """``runner._classify_outcome`` expects ``rec[\"error\"]`` to be a
+    """``run_stats._classify_outcome`` expects ``rec[\"error\"]`` to be a
     dict with ``\"class\"``/``\"message\"`` keys (the live runtime
     builds it that way). Older jsonl streams and synthetic test
     fixtures sometimes write plain strings — normalize them in place
@@ -710,7 +710,7 @@ def build_run_marker(*, store, run_dir: Path | None) -> RunMarker:
     batch_size = None
     if run_dir is not None:
         em = _load_marker(
-            run_dir / "stages" / "06-embeddings" / "phase_1_marker.json"
+            run_dir / "stages" / "08-embeddings" / "phase_1_marker.json"
         )
         if isinstance(em, dict):
             embed_calls = _as_int(em.get("calls"))
@@ -857,7 +857,7 @@ def _sample_calls(
     (``success_empty`` / ``success_sampled`` /
     ``success_reasoning_off``) are PRESERVED, not sampled — each
     carries a signal a reader should not lose to the cap-3 picker.
-    The classification comes from ``runner._classify_outcome`` (and
+    The classification comes from ``run_stats._classify_outcome`` (and
     ``_apply_chain_aware_outcomes``); the sampler just consumes it.
 
     A successful call with no ``started_at`` (telemetry drift) is

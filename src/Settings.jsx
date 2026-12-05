@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { confirm as askConfirm } from "@tauri-apps/plugin-dialog";
+import { askConfirm } from "./confirmDialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   TEE_PROVIDERS,
@@ -43,7 +43,9 @@ const SHIP_DEFAULT_STAGE_MODELS = defaultStageModels();
 // Reasoning ships OFF (reasoning-ON-by-default was too slow on the
 // attested route); it stays a fully honored opt-in the toggle controls
 // verbatim either way.
-const DEFAULT_CHATBOT = { model: "glm-5-2", reasoning: false };
+// Web search ships OFF: it is the chat's only outbound web egress (the
+// model's search query goes to Brave Search), so it is strictly opt-in.
+const DEFAULT_CHATBOT = { model: "glm-5-3", reasoning: false, web_search: false };
 
 // Default topic taxonomy. Keep in sync with
 // `engine/content_extractor.py::_DEFAULT_TOPICS`. Settings → General
@@ -108,11 +110,10 @@ const SENTIMENT_OPTIONS = [
 ];
 const DEFAULT_SENTIMENT = "neutral";
 
-// Keep in sync with engine/llm.py (_build_local_spec / DEFAULT_MLX_MODEL)
-// and Wizard.jsx. MLX is the primary local path; qwen3.5:9b is the
-// Ollama-path model id when the user opts into Ollama.
+// Keep in sync with engine/llm.py (_build_local_spec) and Wizard.jsx.
+// MLX model choice now comes from local_model_catalog (RAM-tiered);
+// qwen3.5:9b is the Ollama-path model id when the user opts into Ollama.
 const DEFAULT_LOCAL_MODEL = "qwen3.5:9b";
-const DEFAULT_MLX_MODEL = "mlx-community/Qwen3.5-9B-4bit";
 
 /**
  * Settings modal: identity + local + TEE + sentiment + cache. Mirrors
@@ -131,7 +132,7 @@ const DEFAULT_MLX_MODEL = "mlx-community/Qwen3.5-9B-4bit";
  * (issue #77) renders runs and outputs natively, so most users never
  * need Obsidian for the day-to-day flow.
  */
-export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
+export default function Settings({ onClose, onChanged, onResetPaneSizes, onReloadAll }) {
   const [loaded, setLoaded] = useState(null);       // original dotenv state
   const [config, setConfig] = useState(null);       // original app config
 
@@ -152,8 +153,8 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
   // "ollama" (opt-in, only if the user already runs it). Persisted as
   // `local_backend`; resolved by engine/llm._build_local_spec.
   const [localBackend, setLocalBackend] = useState("mlx");
-  // Ollama-path model id (mirrors `local_model`). MLX uses the pinned
-  // DEFAULT_MLX_MODEL — one shipping model, no dropdown.
+  // Ollama-path model id (mirrors `local_model`). The MLX model comes
+  // from the RAM-tiered catalog selector (local_model_catalog).
   const [localModel, setLocalModel] = useState(DEFAULT_LOCAL_MODEL);
   // MLX model status + download/delete driver (shared with the Wizard).
   const mlx = useLocalModel();
@@ -220,11 +221,16 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
       "Reset every model + reasoning toggle (per-stage pipeline rows " +
         "and the chatbot row) to the ship defaults?\n\nYour sentiment, " +
         "name, API keys, and local install choice stay the same.",
-      { title: "Reset models to defaults?", kind: "warning" },
+      { title: "Reset models to defaults?", kind: "warning", origin: "reset-models-to-defaults" },
     );
     if (!ok) return;
     setStageModels(defaultStageModels());
-    setChatbot({ ...DEFAULT_CHATBOT });
+    // Model + reasoning reset only — web_search is a privacy consent,
+    // not a model toggle, so the user's choice survives the reset.
+    setChatbot((prev) => ({
+      ...DEFAULT_CHATBOT,
+      web_search: !!prev.web_search,
+    }));
   }
 
   // chatbot surface. One model + reasoning pair used at answer-
@@ -271,25 +277,19 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
   });
   // Dev tab: timing-trace toggle. When ON, the runner + Rust shell +
   // frontend emit `[LAUNCH_TRACE] <step> t=… wall=…` markers across
-  // the launch chain into ~/.basevault/logs/app/app.log. Off by default;
+  // the launch chain into ~/.basevault/sessions/<launch>/app.log. Off by default;
   // flipping this is the only knob — no env var override.
   const [devTracing, setDevTracing] = useState(false);
   // Dev tab: opt into the release-candidate update channel. OFF →
   // updater checks the stable manifest; ON → the rc manifest. Read
   // fresh by Rust on every update check, so no app reload is needed.
   const [includeRC, setIncludeRC] = useState(false);
-  // Dev tab: Tinfoil HTTP wire-capture. When ON, the Python pipeline
-  // attaches httpx event hooks on the TinfoilAI singleton and writes
-  // every chat-completion request + response (full bodies, headers
-  // incl. `tinfoil-enclave`, TLS pin) to a per-pid JSONL alongside
-  // llm-calls.jsonl. Off by default; same disk-impact + sensitivity
-  // tier as full prompt + response logging.
-  const [devWireCapture, setDevWireCapture] = useState(false);
   const [cacheStats, setCacheStats] = useState({ entries: 0, bytes: 0 });
   const [wiping, setWiping] = useState(false);
 
   // Save state
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(null);
   const [error, setError] = useState(null);
 
   // Auto-update state. Status machine:
@@ -419,6 +419,7 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
         setChatbot({
           model: String(cfgChatbot.model),
           reasoning: !!cfgChatbot.reasoning,
+          web_search: !!cfgChatbot.web_search,
         });
       }
     }
@@ -495,7 +496,6 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
         // Dev tracing toggle. Default OFF; only an explicit `true`
         // turns it on.
         setDevTracing(safe.dev_tracing === true);
-        setDevWireCapture(safe.dev_wire_capture === true);
         setIncludeRC(safe.include_release_candidates === true);
         applyHydration();
       })
@@ -517,6 +517,7 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
   useEffect(() => {
     refreshCacheStats();
     mlx.refresh();
+    mlx.loadCatalog();
     // Mount-only: mlx.refresh is useCallback-stable; depending on the
     // whole `mlx` object would re-run every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -563,6 +564,7 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
     const ok = await askConfirm(message, {
       title: "Wipe LLM prompt cache?",
       kind: "warning",
+      origin: "wipe-cache-button",
     });
     if (ok) await doWipeCache();
   }
@@ -598,11 +600,6 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
   // Treat absent as false (default OFF).
   const originalDevTracing = !!(config && config.dev_tracing === true);
   const devTracingDirty = devTracing !== originalDevTracing;
-
-  // Wire-capture dirty: same shape as dev_tracing.
-  const originalDevWireCapture =
-    !!(config && config.dev_wire_capture === true);
-  const devWireCaptureDirty = devWireCapture !== originalDevWireCapture;
 
   // RC-channel opt-in dirty. Treat absent as false (default OFF).
   const originalIncludeRC = !!(config && config.include_release_candidates === true);
@@ -734,6 +731,7 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
       return {
         model: String(cfg.chatbot.model),
         reasoning: !!cfg.chatbot.reasoning,
+        web_search: !!cfg.chatbot.web_search,
       };
     }
     return { ...DEFAULT_CHATBOT };
@@ -741,7 +739,8 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
   const chatbotDirty =
     !!config &&
     ((chatbot.model || "") !== (originalChatbot.model || "") ||
-      !!chatbot.reasoning !== !!originalChatbot.reasoning);
+      !!chatbot.reasoning !== !!originalChatbot.reasoning ||
+      !!chatbot.web_search !== !!originalChatbot.web_search);
 
   // ── Two sections, one shape ──────────────────────────────────────────
   //
@@ -807,14 +806,20 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
     categoriesValid &&
     (nameDirty || keyDirty || localDirty || localModelDirty || localBackendDirty ||
       teeProviderDirty || stageModelsDirty || chatbotDirty || sentimentDirty ||
-      cacheEnabledDirty || devFullPromptDirty || devTracingDirty || devWireCaptureDirty || includeRCDirty || categoriesDirty ||
+      cacheEnabledDirty || devFullPromptDirty || devTracingDirty || includeRCDirty || categoriesDirty ||
       verifyHappened);
 
   // ── Actions ──────────────────────────────────────────────────────────────
+  // Resolves true once written; false when there was nothing to save or
+  // the write failed. `savingRef` holds the write in flight, so a caller
+  // can wait for it (Reload all files).
   async function save() {
-    if (!canSave) return;
+    if (!canSave) return false;
     setSaving(true);
     setError(null);
+    let ok = false;
+    let settle;
+    savingRef.current = new Promise((r) => (settle = r));
     try {
       // 1. Dotenv: Tinfoil key update. States:
       //   - typed a new key AND verified it → write the new value
@@ -877,6 +882,7 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
         fields.chatbot = {
           model: chatbot.model,
           reasoning: !!chatbot.reasoning,
+          web_search: !!chatbot.web_search,
         };
       }
       if (sentimentDirty) {
@@ -900,14 +906,6 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
         // invoke, which gates on the live config so a toggle takes
         // effect without an app reload.
         fields.dev_tracing = devTracing;
-      }
-      if (devWireCaptureDirty) {
-        // Same persist pattern as dev_tracing. Rust reads this at
-        // pipeline-spawn time and sets BASEVAULT_DEV_WIRE_CAPTURE on
-        // the subprocess env. Python's llm.py reads the env var at
-        // module init; a toggle takes effect on the next run, not
-        // mid-run.
-        fields.dev_wire_capture = devWireCapture;
       }
       if (includeRCDirty) {
         // Persist explicitly so absent → false stays distinguishable
@@ -971,11 +969,15 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
       } catch {
         // best-effort; the next event will re-hydrate
       }
+      ok = true;
     } catch (e) {
       setError(e?.message || String(e));
     } finally {
       setSaving(false);
+      savingRef.current = null;
+      settle(ok);
     }
+    return ok;
   }
 
   // Auto-save: debounce 500ms after the last edit. Lets a user finish
@@ -1006,7 +1008,7 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
     categoriesValid &&
     (nameDirty || keyDirtyOnClose || localDirty || localModelDirty || localBackendDirty ||
       teeProviderDirty || stageModelsDirty || chatbotDirty || sentimentDirty ||
-      cacheEnabledDirty || devFullPromptDirty || devTracingDirty || devWireCaptureDirty || includeRCDirty || categoriesDirty ||
+      cacheEnabledDirty || devFullPromptDirty || devTracingDirty || includeRCDirty || categoriesDirty ||
       verifyHappened);
   useEffect(() => {
     if (!canSave) return;
@@ -1153,7 +1155,7 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
     const ok = await askConfirm(
       `Delete the downloaded local model${sz}? You'll need to download ` +
         `it again to run Local mode.`,
-      { title: "Delete local model?", kind: "warning" },
+      { title: "Delete local model?", kind: "warning", origin: "delete-local-model" },
     );
     if (ok) await mlx.remove();
   }
@@ -1163,7 +1165,7 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
       "Remove ALL BaseVault data? This wipes ~/.basevault/ — downloaded " +
         "models, every run's logs and outputs, the exported vault, the " +
         "LLM cache, and your settings. This cannot be undone.",
-      { title: "Remove all data?", kind: "warning" },
+      { title: "Remove all data?", kind: "warning", origin: "remove-all-data" },
     );
     if (!ok) return;
     try {
@@ -1444,10 +1446,35 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
             <h2>Local model</h2>
           </header>
           <p className="field-hint">
-            {DEFAULT_MLX_MODEL} — the Qwen3.5 9B model, downloaded once
-            to ~/.basevault/models/. Multi-GB; downloads in a few
-            minutes. Nothing is downloaded until you click below.
+            Sized to this Mac{mlx.catalog ? ` (${mlx.catalog.ram_gb} GB unified memory)` : ""}:
+            the best-fitting model is preselected, larger tiers are
+            disabled when they can't fit. Downloaded once to
+            ~/.basevault/models/. Multi-GB; nothing is downloaded until
+            you click below.
           </p>
+          {mlx.catalog && (
+            <div className="obsidian-options">
+              {mlx.catalog.models.map((m) => (
+                <label
+                  key={m.id}
+                  className={`obs-option ${m.selected ? "active" : ""} ${!m.enabled ? "disabled" : ""}`}
+                >
+                  <input
+                    type="radio"
+                    name="settings-local-mlx-model"
+                    checked={!!m.selected}
+                    disabled={!m.enabled || mlx.busy}
+                    onChange={() => mlx.select(m.id)}
+                  />
+                  <div>
+                    <strong>{m.label}</strong>
+                    {m.downloaded ? " · downloaded" : ""}
+                    {!m.enabled ? ` — needs ≥${m.min_ram_gb} GB RAM` : ""}
+                  </div>
+                </label>
+              ))}
+            </div>
+          )}
           {mlx.stat?.downloaded ? (
             <>
               <p className="verify-status verify-ok">
@@ -1467,6 +1494,7 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
                   type="button"
                   onClick={askDeleteMlx}
                   disabled={mlx.busy}
+                  data-testid="delete-local-model"
                 >
                   Delete model
                 </button>
@@ -1555,7 +1583,7 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
             the exported vault, the LLM cache, and your settings.
           </p>
           <div className="row gap">
-            <button type="button" onClick={askRemoveAllData}>
+            <button type="button" onClick={askRemoveAllData} data-testid="remove-all-data">
               Remove all BaseVault data…
             </button>
           </div>
@@ -1589,7 +1617,8 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
           </header>
           <p className="field-hint">
             Encrypted cloud processing inside a Trusted Execution
-            Environment (Tinfoil). Raw files never leave your machine.
+            Environment (Tinfoil). The text and images in your files are
+            sent there.
           </p>
           <div className="enable-disable-radios">
             <label className={`enable-radio ${teeChoice === "setup" ? "active" : ""}`}>
@@ -1761,6 +1790,36 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
                             );
                           })}
                         </div>
+                        <p
+                          className="field-hint"
+                          style={{ marginTop: 8 }}
+                          data-testid="stage-models-refresh-hint"
+                        >
+                          Changing a model doesn&apos;t redo files already
+                          loaded.{" "}
+                          {onReloadAll && (
+                            <button
+                              type="button"
+                              className="link-btn"
+                              data-testid="reload-all-files"
+                              // Also while a model change can't be saved
+                              // (the form is invalid): a reload now would
+                              // use the old models.
+                              disabled={saving || (stageModelsDirty && !canSave)}
+                              onClick={async () => {
+                                // The reload must run under the models on
+                                // screen: wait for a save in flight, then
+                                // save what is still unsaved; a failed
+                                // save stops it (its error shows above).
+                                if (savingRef.current && !(await savingRef.current)) return;
+                                if (canSaveRef.current && !(await saveRef.current())) return;
+                                onReloadAll();
+                              }}
+                            >
+                              Reload all files
+                            </button>
+                          )}
+                        </p>
                         {/* Chat model — the interactive call the chatbot
                             surface fires per query, distinct from the
                             per-stage pipeline routing above. Persists to
@@ -1787,6 +1846,41 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
                           onPatch={patchChatbot}
                           testIdPrefix="chatbot"
                         />
+                        {/* Web search — the chat's only outbound web
+                            egress. The query it sends Brave may carry
+                            the minimal specifics a search the user
+                            asked for needs (a title, a topic — see
+                            the persona's web rules), never names or
+                            raw vault text; every call is shown live
+                            in the chat. Ships OFF. */}
+                        <label
+                          className="checkbox-row"
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 8,
+                            marginTop: 12,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={!!chatbot.web_search}
+                            onChange={(e) =>
+                              patchChatbot({ web_search: e.target.checked })
+                            }
+                            data-testid="chatbot-web-search-checkbox"
+                          />
+                          <span>Allow chat to search the web (Brave Search)</span>
+                        </label>
+                        <p className="field-hint" style={{ marginTop: 4 }}>
+                          Off by default. When on, the chat sends the
+                          search phrase it composes to Brave Search. If you
+                          ask it to search for something from your notes, the
+                          phrase can include just those specifics (a title, a
+                          topic) — never your name, other people&apos;s names,
+                          or your raw notes. Each search is shown in the chat
+                          as it happens.
+                        </p>
                         <div style={{ marginTop: 12 }}>
                           <button
                             type="button"
@@ -2056,7 +2150,8 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
             <code>[LAUNCH_TRACE] &lt;step&gt; t=… wall=…</code> markers
             across the click → run-row-visible chain into the
             application log
-            (<code>~/.basevault/logs/app/app.log</code>). Off by default.
+            (<code>app.log</code> in this launch's folder under{" "}
+            <code>~/.basevault/sessions/</code>). Off by default.
             Use the <code>wall</code> field (unix epoch seconds) to
             merge the three timelines:
             {" "}<code>grep '[LAUNCH_TRACE]' app.log | sort -k4</code>.
@@ -2069,40 +2164,6 @@ export default function Settings({ onClose, onChanged, onResetPaneSizes }) {
               aria-label="enable timing traces"
             />
             {" "}<span>Emit timing traces to app.log</span>
-          </label>
-        </section>
-
-        {/* ── Tinfoil wire-capture ────────────────────────────────────── */}
-        <section className="wizard-section">
-          <header>
-            <h2>Tinfoil wire-capture</h2>
-          </header>
-          <p className="field-hint">
-            When ON, every Tinfoil HTTP chat-completion is logged
-            byte-level — full request body (incl. the requested
-            model), full response body (incl. the returned model),
-            all headers (incl. <code>tinfoil-enclave</code> naming the
-            backing enclave that served the call), TLS pin, and
-            bundle digest. Authorization header is redacted. Output
-            sits alongside the call source:{" "}
-            <code>&lt;run-dir&gt;/tinfoil-wire.jsonl</code> for
-            pipeline runs,{" "}
-            <code>&lt;convo-dir&gt;/tinfoil-wire.jsonl</code> for
-            chatbot turns, and{" "}
-            <code>~/.basevault/sessions/&lt;session&gt;/tinfoil-wire.jsonl</code>
-            {" "}for SDK bootstrap + ad-hoc UI attestation. Off by
-            default. Same disk-impact and sensitivity tier as full
-            prompt + response logging — disable when not actively
-            debugging.
-          </p>
-          <label className="dev-tracing-row">
-            <input
-              type="checkbox"
-              checked={devWireCapture}
-              onChange={() => setDevWireCapture((v) => !v)}
-              aria-label="enable tinfoil wire-capture"
-            />
-            {" "}<span>Capture Tinfoil HTTP requests + responses</span>
           </label>
         </section>
 
@@ -2339,7 +2400,7 @@ function CategoriesSection({ categories, setCategories }) {
     if (categoriesEqual(categories, DEFAULT_CATEGORIES)) return;
     const ok = await askConfirm(
       "Reset categories to the ship default? Your edits will be discarded.",
-      { title: "Reset categories?", kind: "warning" },
+      { title: "Reset categories?", kind: "warning", origin: "category-reset" },
     );
     if (ok) setCategories(DEFAULT_CATEGORIES);
   };

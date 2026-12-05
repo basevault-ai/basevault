@@ -20,7 +20,7 @@ from __future__ import annotations
 import pytest
 
 
-from engine.runner import _render_llm_stats_text
+from engine.run_stats import _render_llm_stats_text
 
 
 def _mk_payload() -> dict:
@@ -136,6 +136,17 @@ class TestRunStatsTextStructure:
         assert "(gpt-oss-120b)" not in text
         # Duration: 240,000ms = 4m 0s.
         assert "4m 0s" in text
+
+    def test_cached_input_line_when_prefix_cache_hit(self):
+        payload = _mk_payload()
+        payload["totals"]["cached_prompt_tokens"] = 4500  # of 6000 in
+        text = _render_llm_stats_text(payload)
+        assert "Cached in: 4,500 / 6,000 input tokens (75%)" in text
+
+    def test_no_cached_input_line_without_hit(self):
+        # Base payload has no cached tokens → line omitted so runs with no
+        # cacheable traffic (local mode, non-glm models) stay uncluttered.
+        assert "Cached in:" not in _render_llm_stats_text(_mk_payload())
 
     def test_per_stage_section_present(self):
         text = _render_llm_stats_text(_mk_payload())

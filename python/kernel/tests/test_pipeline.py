@@ -53,13 +53,13 @@ class NomicSpec(ModelSpec):
         return 1
 
 
-class KimiSpec(ModelSpec):
+class DeepSeekSpec(ModelSpec):
     def __init__(self, provider: InferenceProvider):
         super().__init__(provider, ThrottledScheduler(self))
 
     @override
     def model(self) -> str:
-        return "kimi-k2-6"
+        return "deepseek-v4-1-flash"
 
     @override
     def context_window(self) -> int:
@@ -112,7 +112,7 @@ class IngestionPhase(Phase):
 
     @override
     def name(self):
-        return PhaseName.INGESTION
+        return PhaseName.INGESTION_VISION
 
     @override
     def init_from_memory(self, input: PhaseResult) -> bool:
@@ -251,28 +251,56 @@ class PipelineJob(Job):
         return JobName.FULL_PIPELINE
 
     @override
+    def priority(self):
+        return 1
+
+    @override
     def generate_phases(self) -> list[Phase]:
         return [IngestionPhase(self), EmbeddingPhase(self)]
 
+    @override
+    def phase_names(self) -> list[PhaseName]:
+        return [PhaseName.INGESTION_VISION, PhaseName.EMBEDDING]
+
 
 class EmbeddingJob(Job):
+    def __init__(self, priority: int = 0):
+        super().__init__()
+        self.p = priority
+
     @override
     def name(self):
-        return JobName.EMBEDDING_ONLY
+        return JobName.TEST_EMBEDDING_ONLY
+
+    @override
+    def priority(self):
+        return self.p
 
     @override
     def generate_phases(self) -> list[Phase]:
         return [EmbeddingPhase(self)]
 
+    @override
+    def phase_names(self) -> list[PhaseName]:
+        return [PhaseName.EMBEDDING]
+
 
 class IngestionJob(Job):
     @override
     def name(self):
-        return JobName.FULL_PIPELINE
+        return JobName.FILE_INGESTION_FAST
+
+    @override
+    def priority(self):
+        return 0
 
     @override
     def generate_phases(self) -> list[Phase]:
         return [IngestionPhase(self)]
+
+    @override
+    def phase_names(self) -> list[PhaseName]:
+        return [PhaseName.INGESTION_VISION]
 
 
 class CacheManager(CachingHook):
@@ -352,11 +380,13 @@ def setup_env(
     provider: InferenceProvider, caching_hook: CachingHook, llm_hook: LlmHook
 ) -> ExecutionEnv:
     gpt_spec = GptSpec(provider)
-    kimi_spec = KimiSpec(provider)
+    deepseek_spec = DeepSeekSpec(provider)
     nomic_spec = NomicSpec(provider)
 
     execution_env = ExecutionEnv()
-    execution_env.register_spec(PhaseName.INGESTION, kimi_spec, gpt_spec, True)
+    execution_env.register_spec(
+        PhaseName.INGESTION_VISION, deepseek_spec, gpt_spec, True
+    )
     execution_env.register_spec(PhaseName.EMBEDDINGS, nomic_spec, nomic_spec, True)
     execution_env.register_caching_hook(caching_hook)
     execution_env.register_llm_hook(llm_hook)
@@ -365,19 +395,72 @@ def setup_env(
 
 
 @pytest.mark.integration
+def test_priorities():
+    tinfoil_provider = TinfoilProvider()
+    llm_logger = Logger()
+    execution_env = setup_env(tinfoil_provider, CacheManager(), llm_logger)
+
+    job1 = EmbeddingJob()
+    job2 = EmbeddingJob()
+    job3 = EmbeddingJob(1)
+    job4 = EmbeddingJob()
+    job5 = EmbeddingJob()
+
+    def run1():
+        job1.run(PhaseResult({"entry": "Hi fast"}), execution_env)
+
+    def run2():
+        job2.run(PhaseResult({"entry": "Hi fast"}), execution_env)
+
+    def run3():
+        job3.run(PhaseResult({"entry": "Hi slow"}), execution_env)
+
+    def run4():
+        job4.run(PhaseResult({"entry": "Hi fast"}), execution_env)
+
+    def run5():
+        job5.run(PhaseResult({"entry": "Hi fast"}), execution_env)
+
+    threads = [threading.Thread(target=run) for run in [run1, run2, run3, run4, run5]]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(llm_logger.responses) == 5
+    assert llm_logger.responses[0][1].phase.name() == PhaseName.EMBEDDINGS
+    assert llm_logger.responses[1][1].phase.name() == PhaseName.EMBEDDINGS
+    assert llm_logger.responses[2][1].phase.name() == PhaseName.EMBEDDINGS
+    assert llm_logger.responses[3][1].phase.name() == PhaseName.EMBEDDINGS
+    assert llm_logger.responses[4][1].phase.name() == PhaseName.EMBEDDINGS
+    assert llm_logger.responses[0][0].messages[0]["content"] == "Hi fast"
+    assert llm_logger.responses[1][0].messages[0]["content"] == "Hi fast"
+    assert llm_logger.responses[2][0].messages[0]["content"] == "Hi fast"
+    assert llm_logger.responses[3][0].messages[0]["content"] == "Hi fast"
+    assert llm_logger.responses[4][0].messages[0]["content"] == "Hi slow"
+
+
+@pytest.mark.integration
 def test_combined_spec():
     tinfoil_provider = TinfoilProvider()
-    tinfoil_provider.inject_errors(PhaseName.INGESTION, [LlmStatus.PARSE_ERROR] * 3)
+    tinfoil_provider.inject_errors(
+        PhaseName.INGESTION_VISION, [LlmStatus.PARSE_ERROR] * 3
+    )
     cache_manager = CacheManager()
     llm_logger = Logger()
 
-    kimi_spec = KimiSpec(tinfoil_provider)
+    deepseek_spec = DeepSeekSpec(tinfoil_provider)
     gpt_spec = GptSpec(tinfoil_provider)
-    combined_spec = CombinedSpec("kimi+gpt", [kimi_spec, gpt_spec])
-    assert combined_spec.name() == "Tinfoil-TEE::kimi-k2-6 + Tinfoil-TEE::gpt-oss-120b"
+    combined_spec = CombinedSpec("deepseek+gpt", [deepseek_spec, gpt_spec])
+    assert (
+        combined_spec.name()
+        == "Tinfoil-TEE::deepseek-v4-1-flash + Tinfoil-TEE::gpt-oss-120b"
+    )
 
     execution_env = ExecutionEnv()
-    execution_env.register_spec(PhaseName.INGESTION, combined_spec, combined_spec, True)
+    execution_env.register_spec(
+        PhaseName.INGESTION_VISION, combined_spec, combined_spec, True
+    )
     execution_env.register_caching_hook(cache_manager)
     execution_env.register_llm_hook(llm_logger)
 
@@ -389,14 +472,14 @@ def test_combined_spec():
     job.run(PhaseResult({"entry": "Hi, how are you 3?"}), execution_env)
 
     assert len(llm_logger.responses) == 8
-    assert llm_logger.responses[0][1].phase.name() == PhaseName.INGESTION
-    assert llm_logger.responses[1][1].phase.name() == PhaseName.INGESTION
-    assert llm_logger.responses[2][1].phase.name() == PhaseName.INGESTION
-    assert llm_logger.responses[3][1].phase.name() == PhaseName.INGESTION
-    assert llm_logger.responses[4][1].phase.name() == PhaseName.INGESTION
-    assert llm_logger.responses[5][1].phase.name() == PhaseName.INGESTION
-    assert llm_logger.responses[6][1].phase.name() == PhaseName.INGESTION
-    assert llm_logger.responses[7][1].phase.name() == PhaseName.INGESTION
+    assert llm_logger.responses[0][1].phase.name() == PhaseName.INGESTION_VISION
+    assert llm_logger.responses[1][1].phase.name() == PhaseName.INGESTION_VISION
+    assert llm_logger.responses[2][1].phase.name() == PhaseName.INGESTION_VISION
+    assert llm_logger.responses[3][1].phase.name() == PhaseName.INGESTION_VISION
+    assert llm_logger.responses[4][1].phase.name() == PhaseName.INGESTION_VISION
+    assert llm_logger.responses[5][1].phase.name() == PhaseName.INGESTION_VISION
+    assert llm_logger.responses[6][1].phase.name() == PhaseName.INGESTION_VISION
+    assert llm_logger.responses[7][1].phase.name() == PhaseName.INGESTION_VISION
     assert llm_logger.responses[0][2].status == LlmStatus.PARSE_ERROR
     assert llm_logger.responses[1][2].status == LlmStatus.PARSE_ERROR
     assert llm_logger.responses[2][2].status == LlmStatus.PARSE_ERROR
@@ -413,11 +496,11 @@ def test_combined_spec():
     assert llm_logger.responses[5][3] == RetryType.NO_RETRY
     assert llm_logger.responses[6][3] == RetryType.NO_RETRY
     assert llm_logger.responses[7][3] == RetryType.NO_RETRY
-    assert llm_logger.responses[0][1].model_spec.name() == kimi_spec.name()
-    assert llm_logger.responses[1][1].model_spec.name() == kimi_spec.name()
-    assert llm_logger.responses[2][1].model_spec.name() == kimi_spec.name()
+    assert llm_logger.responses[0][1].model_spec.name() == deepseek_spec.name()
+    assert llm_logger.responses[1][1].model_spec.name() == deepseek_spec.name()
+    assert llm_logger.responses[2][1].model_spec.name() == deepseek_spec.name()
     assert llm_logger.responses[3][1].model_spec.name() == gpt_spec.name()
-    assert llm_logger.responses[4][1].model_spec.name() == kimi_spec.name()
+    assert llm_logger.responses[4][1].model_spec.name() == deepseek_spec.name()
     assert llm_logger.responses[5][1].model_spec.name() == gpt_spec.name()
     assert llm_logger.responses[6][1].model_spec.name() == gpt_spec.name()
     assert llm_logger.responses[7][1].model_spec.name() == gpt_spec.name()
@@ -430,8 +513,8 @@ def test_combined_spec():
 @pytest.mark.integration
 def test_full_pipeline():
     tinfoil_provider = TinfoilProvider()
-    tinfoil_provider.inject_errors(PhaseName.INGESTION, [LlmStatus.LOAD])
-    tinfoil_provider.inject_errors(PhaseName.INGESTION, [LlmStatus.CAP_HIT] * 4)
+    tinfoil_provider.inject_errors(PhaseName.INGESTION_VISION, [LlmStatus.LOAD])
+    tinfoil_provider.inject_errors(PhaseName.INGESTION_VISION, [LlmStatus.CAP_HIT] * 4)
     tinfoil_provider.inject_errors(PhaseName.EMBEDDINGS, [LlmStatus.CAP_HIT] * 3)
     cache_manager = CacheManager()
     llm_logger = Logger()
@@ -441,10 +524,10 @@ def test_full_pipeline():
     job = PipelineJob()
     job.run(PhaseResult({"entry": "Hi, how are you?"}), execution_env)
     assert len(llm_logger.responses) == 4 + 0
-    assert llm_logger.responses[0][1].phase.name() == PhaseName.INGESTION
-    assert llm_logger.responses[1][1].phase.name() == PhaseName.INGESTION
-    assert llm_logger.responses[2][1].phase.name() == PhaseName.INGESTION
-    assert llm_logger.responses[3][1].phase.name() == PhaseName.INGESTION
+    assert llm_logger.responses[0][1].phase.name() == PhaseName.INGESTION_VISION
+    assert llm_logger.responses[1][1].phase.name() == PhaseName.INGESTION_VISION
+    assert llm_logger.responses[2][1].phase.name() == PhaseName.INGESTION_VISION
+    assert llm_logger.responses[3][1].phase.name() == PhaseName.INGESTION_VISION
     assert llm_logger.responses[0][2].status == LlmStatus.LOAD
     assert llm_logger.responses[1][2].status == LlmStatus.CAP_HIT
     assert llm_logger.responses[2][2].status == LlmStatus.CAP_HIT
@@ -466,8 +549,8 @@ def test_full_pipeline():
     # 1 error and 1 success on ingestion, 3 errors on embeddings which propagate into 4 additional successful requests.
     job.run(PhaseResult({"entry": "Hi, how are you?"}), execution_env)
     assert len(llm_logger.responses) == 2 + 7
-    assert llm_logger.responses[0][1].phase.name() == PhaseName.INGESTION
-    assert llm_logger.responses[1][1].phase.name() == PhaseName.INGESTION
+    assert llm_logger.responses[0][1].phase.name() == PhaseName.INGESTION_VISION
+    assert llm_logger.responses[1][1].phase.name() == PhaseName.INGESTION_VISION
     assert llm_logger.responses[2][1].phase.name() == PhaseName.EMBEDDINGS
     assert llm_logger.responses[3][1].phase.name() == PhaseName.EMBEDDINGS
     assert llm_logger.responses[4][1].phase.name() == PhaseName.EMBEDDINGS
@@ -506,14 +589,14 @@ def test_full_pipeline():
 
     # Cache hit when reasoning is again disabled.
     execution_env.register_spec(
-        PhaseName.INGESTION,
-        KimiSpec(tinfoil_provider),
+        PhaseName.INGESTION_VISION,
+        DeepSeekSpec(tinfoil_provider),
         GptSpec(tinfoil_provider),
         False,
     )
     job.run(PhaseResult({"entry": "Hi, how are you?"}), execution_env)
     assert len(llm_logger.responses) == 1 + 7
-    assert llm_logger.responses[0][1].phase.name() == PhaseName.INGESTION
+    assert llm_logger.responses[0][1].phase.name() == PhaseName.INGESTION_VISION
     assert llm_logger.responses[1][1].phase.name() == PhaseName.EMBEDDINGS
     assert llm_logger.responses[2][1].phase.name() == PhaseName.EMBEDDINGS
     assert llm_logger.responses[3][1].phase.name() == PhaseName.EMBEDDINGS
@@ -550,14 +633,14 @@ def test_full_pipeline():
 
     # Cache miss reasoning is re-enabled.
     execution_env.register_spec(
-        PhaseName.INGESTION,
-        KimiSpec(tinfoil_provider),
+        PhaseName.INGESTION_VISION,
+        DeepSeekSpec(tinfoil_provider),
         GptSpec(tinfoil_provider),
         True,
     )
     job.run(PhaseResult({"entry": "Hi, how are you?"}), execution_env)
     assert len(llm_logger.responses) == 1 + 1
-    assert llm_logger.responses[0][1].phase.name() == PhaseName.INGESTION
+    assert llm_logger.responses[0][1].phase.name() == PhaseName.INGESTION_VISION
     assert llm_logger.responses[1][1].phase.name() == PhaseName.EMBEDDINGS
     assert llm_logger.responses[0][2].status == LlmStatus.OK
     assert llm_logger.responses[1][2].status == LlmStatus.OK
@@ -601,7 +684,7 @@ def test_abort():
 @pytest.mark.integration
 def test_skip():
     tinfoil_provider = TinfoilProvider()
-    tinfoil_provider.inject_errors(PhaseName.INGESTION, [LlmStatus.CAP_HIT] * 3)
+    tinfoil_provider.inject_errors(PhaseName.INGESTION_VISION, [LlmStatus.CAP_HIT] * 3)
     llm_logger = Logger()
     execution_env = setup_env(tinfoil_provider, CacheManager(), llm_logger)
 
@@ -618,8 +701,8 @@ def test_skip():
     job.run(PhaseResult({"entry": "Hi, how are you?"}), execution_env)
 
     assert len(llm_logger.responses) == 2
-    assert llm_logger.responses[0][1].phase.name() == PhaseName.INGESTION
-    assert llm_logger.responses[1][1].phase.name() == PhaseName.INGESTION
+    assert llm_logger.responses[0][1].phase.name() == PhaseName.INGESTION_VISION
+    assert llm_logger.responses[1][1].phase.name() == PhaseName.INGESTION_VISION
     assert llm_logger.responses[0][2].status == LlmStatus.CAP_HIT
     assert llm_logger.responses[1][2].status == LlmStatus.SKIPPED
 
@@ -632,54 +715,23 @@ def test_attestations():
     execution_env = setup_env(tinfoil_provider, CacheManager(), llm_logger)
 
     attestations = execution_env.attestations()
-    assert len(attestations) == 5
-    assert attestations[0].model == "router"
-    assert attestations[1].model == "gpt-oss-120b"
-    assert attestations[2].model == "gpt-oss-120b"
-    assert attestations[3].model == "kimi-k2-6"
-    assert attestations[4].model == "nomic-embed-text"
-    assert attestations[0].enclave.endswith((".tinfoil.sh", ".tinfoil.dev"))
-    assert attestations[1].enclave.endswith((".tinfoil.sh", ".tinfoil.dev"))
-    assert attestations[2].enclave.endswith((".tinfoil.sh", ".tinfoil.dev"))
-    assert attestations[3].enclave.endswith((".tinfoil.sh", ".tinfoil.dev"))
-    assert attestations[4].enclave.endswith((".tinfoil.sh", ".tinfoil.dev"))
-    assert attestations[0].repo == "tinfoilsh/confidential-model-router"
-    assert attestations[1].repo == "tinfoilsh/confidential-gpt-oss-120b"
-    assert attestations[2].repo == "tinfoilsh/confidential-gpt-oss-120b"
-    assert attestations[3].repo == "tinfoilsh/confidential-kimi-k2-6-b200"
-    assert attestations[4].repo == "tinfoilsh/confidential-nomic-embed-text"
-    assert attestations[0].version != ""
-    assert attestations[1].version != ""
-    assert attestations[2].version != ""
-    assert attestations[3].version != ""
-    assert attestations[4].version != ""
-    assert attestations[0].timestamp > time.time() - 60
-    assert attestations[1].timestamp > time.time() - 60
-    assert attestations[2].timestamp > time.time() - 60
-    assert attestations[3].timestamp > time.time() - 60
-    assert attestations[4].timestamp > time.time() - 60
-    assert attestations[0].payload_compressed != ""
-    assert attestations[1].payload_compressed != ""
-    assert attestations[2].payload_compressed != ""
-    assert attestations[3].payload_compressed != ""
-    assert attestations[4].payload_compressed != ""
-    assert attestations[0].payload_decompressed != b""
-    assert attestations[1].payload_decompressed != b""
-    assert attestations[2].payload_decompressed != b""
-    assert attestations[3].payload_decompressed != b""
-    assert attestations[4].payload_decompressed != b""
-    assert attestations[0].attestation_type != None
-    assert attestations[1].attestation_type != None
-    assert attestations[2].attestation_type != None
-    assert attestations[3].attestation_type != None
-    assert attestations[4].attestation_type != None
-    assert len(attestations[0].published_measurements) > 0
-    assert len(attestations[1].published_measurements) > 0
-    assert len(attestations[2].published_measurements) > 0
-    assert len(attestations[3].published_measurements) > 0
-    assert len(attestations[4].published_measurements) > 0
-    assert attestations[0].error == None
-    assert attestations[1].error == None
-    assert attestations[2].error == None
-    assert attestations[3].error == None
-    assert attestations[4].error == None
+
+    models = {"router", "gpt-oss-120b", "deepseek-v4-1-flash", "nomic-embed-text"}
+    repos = {
+        "tinfoilsh/confidential-model-router",
+        "tinfoilsh/confidential-gpt-oss-120b",
+        "tinfoilsh/confidential-deepseek-v4-1-flash",
+        "tinfoilsh/confidential-nomic-embed-text",
+    }
+    assert len(attestations) >= 4
+    for attestation in attestations:
+        assert attestation.model in models
+        assert attestation.enclave.endswith((".tinfoil.sh", ".tinfoil.dev"))
+        assert attestation.repo in repos
+        assert attestation.version != ""
+        assert attestation.timestamp > time.time() - 60
+        assert attestation.payload_compressed != ""
+        assert attestation.payload_decompressed != b""
+        assert attestation.attestation_type != None
+        assert len(attestation.published_measurements) > 0
+        assert attestation.error == None

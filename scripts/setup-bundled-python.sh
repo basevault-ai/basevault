@@ -99,7 +99,7 @@ if [[ ! -x "$PY_DIR/bin/python3" ]]; then
     exit 1
 fi
 
-# Install pipeline deps into the bundled Python. mlx-lm and its
+# Install pipeline deps into the bundled Python. mlx-vlm and its
 # transitive closure (mlx, transformers, tokenizers, safetensors,
 # huggingface_hub, …) are pinned with wheel hashes in requirements.txt
 # alongside everything else, so the whole runtime is one coherent
@@ -160,7 +160,7 @@ find "$PY_DIR" -type f \( -name "*.dylib" -o -name "*.so" \) -print0 | \
 echo "Verifying critical imports..."
 "$PY_DIR/bin/python3" -c "import dotenv, ollama, openai; print('  ok: dotenv, ollama, openai')"
 "$PY_DIR/bin/python3" -c "import rfc3161_client; print('  ok: rfc3161_client (relocated openssl)')"
-"$PY_DIR/bin/python3" -c "import mlx, mlx_lm, huggingface_hub; print('  ok: mlx, mlx_lm, huggingface_hub')"
+"$PY_DIR/bin/python3" -c "import mlx, mlx_vlm, huggingface_hub; print('  ok: mlx, mlx_vlm, huggingface_hub')"
 
 # Guard: the bundled libmlx.dylib must target the min-supported macOS, or
 # `import mlx.core` dlopen-fails on older OSes. Pins the wheel-override above —

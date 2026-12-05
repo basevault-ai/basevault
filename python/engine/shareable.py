@@ -2,7 +2,7 @@
 
 The trust contract is a LOCATION, not a per-file judgment. Everything
 the app writes under ``~/.basevault/shareable/`` is anonymized BY
-CONSTRUCTION, so a user (or the director) can hand over a file from
+CONSTRUCTION, so a user can hand over a file from
 there with zero redaction review. The directory *is* the boundary.
 
 This module is the only thing in the tree that may name a path under
@@ -80,7 +80,7 @@ _CALL_ID_RE = re.compile(r"^\d{4}$")
 # Sidecar process id — 16 lowercase hex chars, minted once per chatbot
 # sidecar process at startup and stamped on every event/call from that
 # process. The chatbot sidecar today uses ``uuid.uuid4().hex[:16]``
-# (chatbot_sidecar.py:_start_session); ``os.urandom(8).hex()`` is the
+# (host.py:_start_session); ``os.urandom(8).hex()`` is the
 # equivalent shape. Either way the contract is "16 lowercase hex
 # digits" — structurally random, no vault-text bits encodable. Surfaced
 # on the chat marker so a reader can distinguish "same conversation,
@@ -822,8 +822,16 @@ def _shareable_root() -> Path:
     joins ``shareable``. Never wiped by the daily ``cache/`` wipe (that
     wipe operates strictly on ``cache_root()``; a sibling dir is
     structurally out of its reach). The enforcement test pins this as
-    the sole join site."""
-    return _state_root() / "shareable"
+    the sole join site.
+
+    ``BASEVAULT_SHAREABLE_ROOT`` re-roots it for sandboxed callers
+    (isolated CLI sessions, tests, eval runs) so their diagnostics stay
+    inside the sandbox with every other store. Without it only the app
+    gets the real folder: any other process raises ``ProdStoreLeak``
+    (``store_roots.resolve_root``), which every ``emit`` caller treats as
+    a failed best-effort write."""
+    from engine.common.store_roots import resolve_root
+    return resolve_root("BASEVAULT_SHAREABLE_ROOT", _state_root() / "shareable")
 
 
 def resolve_perma_id(state_dir: Path | str | None) -> str | None:

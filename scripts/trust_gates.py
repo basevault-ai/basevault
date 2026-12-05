@@ -9,11 +9,17 @@ inspected. Each check fails the build (nonzero exit) printing the offending
 ``file:line``.
 
   (a) The substring ``fireworks`` may not appear anywhere in the repo root
-      outside ``testing/``. The production binary routes user data only
-      through TEE or LOCAL; even a stray mention is a smell, since the gate
-      is the only structural defence against a future bug that wires the
-      deleted provider path back in. ``testing/`` keeps its references
-      (dev-test infra, never shipped).
+      outside ``testing/``. Fireworks is a third-party cloud LLM provider
+      the eval harness (``python/testing/``) uses to score and compare
+      model outputs — dev/evaluation infrastructure, never part of the
+      shipped product. The production binary routes user data only through
+      TEE or LOCAL, so a ``fireworks`` reference outside ``testing/`` means
+      a cloud-provider path leaking into the product trust surface; even a
+      stray mention is a smell, since the gate is the only structural
+      defence against a future bug that wires the deleted provider path
+      back in. (``python/testing/`` is withheld from the public mirror, so
+      a public reader sees this gate but not the sanctioned eval usage it
+      exempts.)
 
   (b) Production code (``engine/``, ``kernel/``, ``src/``, ``src-tauri/``,
       ``scripts/``) may never import from ``testing/``. The dependency arrow
@@ -23,10 +29,10 @@ inspected. Each check fails the build (nonzero exit) printing the offending
 
   (c) The pipeline (``python/engine``) may never import the TEE-reaching set
       — cloud/TEE SDKs (T1), raw HTTP (T2), or attestation crypto (T3). All
-      enclave access goes through the kernel's attested provider, so an
-      un-attested call is structurally impossible. A documented baseline
-      exempts the known-pending ``attestation.py`` sites (relocating into the
-      kernel, #909 §5a/b) while still hard-failing any NEW site.
+      network access goes through the kernel (the attested provider for the
+      enclave; the sanctioned transport modules for anything else), so an
+      un-attested or un-audited call from the engine is structurally
+      impossible. No exemptions.
 
   (d) The substrings ``__import__`` and ``importlib`` may not appear in
       ``engine`` or ``kernel`` (case-insensitive). Dynamic imports name a
@@ -38,12 +44,32 @@ inspected. Each check fails the build (nonzero exit) printing the offending
       keys and are gitignored; once the repo is public a single ``git add
       -f`` would publish a live credential. Fails if git tracks any ``.env``.
 
+  (f) Rust app code (``src-tauri/src``) and frontend code (``src``) may not
+      use raw network primitives or hide embedded-interpreter fetches inside
+      Rust string literals. Legitimate network is structural: updates go
+      through ``tauri_plugin_updater`` and TEE access goes through the Python
+      kernel's attested provider; frontend code talks to Rust over IPC.
+
+  (g) Engine/kernel code may not patch Python builtins or interpreter globals.
+      If a kernel import needs runtime names, fix the owning module; do not
+      shim it through process-global names.
+
+  (h) The dev UI driver (``src-tauri/src/ui_driver.rs``) — the debug-only
+      remote-control path ``scripts/app-harness`` uses to click through the
+      real app — can never ship. Its ``mod`` line and every call into it must
+      carry exactly ``#[cfg(debug_assertions)]``; no Cargo profile may turn
+      debug assertions on; the release flows (``release.yml``,
+      ``manual-release.sh``) must run ``scripts/assert_no_ui_driver.sh`` on
+      the built binary and never build with ``--debug``; the marker that
+      script greps for must be the one compiled into the driver; and every
+      command registered in lib.rs's ``generate_handler!`` must be
+      classified in ``ui_driver::class_of`` (the harness write guard denies
+      unclassified commands, so a new command must be classified in the PR
+      that adds it).
+
 Run with no arguments to scan the repo from its root. Exit 0 = clean.
 
-Escape hatch (precise, not a blanket ban): an inline ``# ci-allow:net -
-<reason>`` exempts one sanctioned stdlib-net use under gate (c) that does not
-reach the enclave (e.g. the localhost Ollama daemon probe). Gates (a), (b),
-(d), (e) have no escape hatch.
+No gate has a source-level escape hatch.
 
 Correctness tripwires that are NOT trust-surface (e.g. the React ``listen()``
 StrictMode guard) live in ``code_gates.py``.
@@ -129,7 +155,13 @@ def _gate_a_violations() -> list[str]:
                     f"{path.relative_to(REPO_ROOT)}:{i}: "
                     f"'fireworks' substring outside testing/ "
                     f"-- the production binary routes only through TEE or "
-                    f"LOCAL; keep references inside testing/."
+                    f"LOCAL. Do NOT fix this by renaming or paraphrasing "
+                    f"the reference (that defeats the gate, not the leak): "
+                    f"the substring is a SYMPTOM that eval-specific logic "
+                    f"or rationale is living in the production tree. "
+                    f"Remove the eval concept from this code entirely -- "
+                    f"describe the mechanism by its engine-level semantics "
+                    f"and move the eval-facing story into testing/."
                 )
     return out
 
@@ -220,11 +252,9 @@ def _gate_b_violations() -> list[str]:
 # imports nested inside functions) — a top-level `^import` grep would miss
 # the lazy `from tinfoil import TinfoilAI` that llm.py / attestation.py do
 # inside functions. The forbidden set is an explicit list on top of an
-# otherwise-stdlib network surface; the precise inline carve-out
-# `# ci-allow:net - <reason>` exempts a sanctioned stdlib-net use that does
-# NOT reach the enclave (e.g. the localhost Ollama daemon health probe in
-# setup_local.py). Local inference (ollama / mlx) is ALLOWED in the engine
-# — local is in-process / localhost, nothing to attest.
+# otherwise-stdlib network surface. Local inference (ollama / mlx) is ALLOWED
+# in the engine — local is in-process / localhost, nothing to attest — but
+# engine code still may not import raw network primitives directly.
 
 GATE_C_PIPELINE_DIRS = (
     REPO_ROOT / "python" / "engine",
@@ -301,9 +331,7 @@ def _gate_c_match(dotted: str) -> tuple[str, str, str] | None:
 
 def _gate_c_violations() -> list[str]:
     # The engine reaches the enclave through NOTHING but the kernel's attested
-    # provider — no baseline exemptions. (The former GATE_C_BASELINE carved out
-    # the engine-side attestation.py; that module was deleted once attestation
-    # became a kernel-backed visibility view, so the gate is truly clean.)
+    # provider — no exemptions.
     out: list[str] = []
     for base in GATE_C_PIPELINE_DIRS:
         if not base.exists():
@@ -320,18 +348,8 @@ def _gate_c_violations() -> list[str]:
                 tree = ast.parse(src, filename=str(path))
             except SyntaxError:
                 continue
-            srclines = src.splitlines()
             for node in ast.walk(tree):
                 if not isinstance(node, (ast.Import, ast.ImportFrom)):
-                    continue
-                line_txt = (
-                    srclines[node.lineno - 1]
-                    if 0 < node.lineno <= len(srclines) else ""
-                )
-                # A precise inline carve-out exempts a sanctioned stdlib-net
-                # use that does not reach the enclave (e.g. the localhost
-                # Ollama daemon probe). It is the ONLY way past this gate.
-                if "ci-allow:net" in line_txt:
                     continue
                 seen: set[str] = set()
                 for dotted in _gate_c_imported_paths(node):
@@ -426,23 +444,344 @@ def _gate_e_violations() -> list[str]:
     ]
 
 
+# --- Gate (f): app code never uses raw network primitives --------------------
+
+GATE_F_RUST_DIRS = (
+    REPO_ROOT / "src-tauri" / "src",
+)
+GATE_F_FRONTEND_DIRS = (
+    REPO_ROOT / "src",
+)
+GATE_F_SKIP_DIRS = {"target", "__pycache__"}
+GATE_F_RAW_NET = re.compile(
+    r"\b(?:reqwest|ureq|hyper|isahc|curl|TcpStream|socket)\b|std::net"
+)
+GATE_F_EMBEDDED_FETCH = re.compile(
+    r"\b(?:urllib|urlopen|requests|httpx|socket)\b"
+)
+GATE_F_FRONTEND_EXTS = {".js", ".jsx", ".ts", ".tsx"}
+GATE_F_FRONTEND_NET = re.compile(
+    r"\b(?:fetch\s*\(|XMLHttpRequest\b|WebSocket\b|EventSource\b|axios\b)"
+    r"|navigator\s*\.\s*sendBeacon\s*\("
+)
+GATE_F_FRONTEND_DYNAMIC_IMPORT_URL = re.compile(
+    r"\bimport\s*\(\s*[\"'`]https?://"
+)
+
+
+def _strip_line_comment(line: str) -> str:
+    quote: str | None = None
+    escaped = False
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == quote:
+                quote = None
+            i += 1
+            continue
+        if line.startswith("//", i):
+            return line[:i]
+        if c in {"'", '"', "`"}:
+            quote = c
+        i += 1
+    return line
+
+
+def _gate_f_violations() -> list[str]:
+    out: list[str] = []
+    for base in GATE_F_RUST_DIRS:
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            rel = path.relative_to(base)
+            if set(rel.parts[:-1]) & GATE_F_SKIP_DIRS:
+                continue
+            try:
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for i, line in enumerate(lines, 1):
+                # Ignore line comments so rationale can name libraries without
+                # tripping the gate. String literals are preserved.
+                code = _strip_line_comment(line)
+                raw = GATE_F_RAW_NET.search(code)
+                embedded = GATE_F_EMBEDDED_FETCH.search(code)
+                if not raw and not embedded:
+                    continue
+                token = (raw or embedded).group(0)
+                reason = (
+                    "raw Rust network primitive"
+                    if raw else "embedded-interpreter fetch primitive"
+                )
+                out.append(
+                    f"{path.relative_to(REPO_ROOT)}:{i}: "
+                    f"Rust network gate found `{token}` ({reason}) -- "
+                    f"Rust app code may not open raw network paths. Route TEE "
+                    f"access through the Python kernel's attested provider; "
+                    f"updates must stay inside tauri_plugin_updater."
+                )
+    for base in GATE_F_FRONTEND_DIRS:
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*")):
+            rel = path.relative_to(base)
+            if set(rel.parts[:-1]) & GATE_F_SKIP_DIRS:
+                continue
+            if path.suffix not in GATE_F_FRONTEND_EXTS:
+                continue
+            try:
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for i, line in enumerate(lines, 1):
+                code = _strip_line_comment(line)
+                primitive = GATE_F_FRONTEND_NET.search(code)
+                dynamic_import = GATE_F_FRONTEND_DYNAMIC_IMPORT_URL.search(code)
+                if not primitive and not dynamic_import:
+                    continue
+                token = (primitive or dynamic_import).group(0)
+                reason = (
+                    "frontend raw network primitive"
+                    if primitive else "URL dynamic import"
+                )
+                out.append(
+                    f"{path.relative_to(REPO_ROOT)}:{i}: "
+                    f"frontend network gate found `{token}` ({reason}) -- "
+                    f"frontend code must not open raw network paths; use the "
+                    f"Rust IPC surface. Display-only URL literals are fine, "
+                    f"but network primitives are not."
+                )
+    return out
+
+
+# --- Gate (g): engine/kernel never patches Python interpreter globals --------
+
+GATE_G_DIRS = (
+    REPO_ROOT / "python" / "engine",
+    REPO_ROOT / "python" / "kernel",
+)
+GATE_G_FILES = (
+    REPO_ROOT / "python" / "conftest.py",
+)
+GATE_G_SKIP_DIRS = {"__pycache__"}
+
+
+def _gate_g_hit(node: ast.AST) -> tuple[str, int] | None:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if alias.name == "builtins":
+                return "import builtins", node.lineno
+    elif isinstance(node, ast.ImportFrom):
+        if node.level == 0 and node.module == "builtins":
+            return "from builtins import", node.lineno
+    elif isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name):
+            if node.value.id == "builtins":
+                return "builtins.<name>", node.lineno
+            if node.value.id == "__builtins__":
+                return "__builtins__.<name>", node.lineno
+    elif isinstance(node, ast.Subscript):
+        if isinstance(node.value, ast.Name) and node.value.id == "__builtins__":
+            return "__builtins__[...]", node.lineno
+    return None
+
+
+def _gate_g_scan_paths() -> list[Path]:
+    paths: list[Path] = []
+    for base in GATE_G_DIRS:
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            rel = path.relative_to(base)
+            if set(rel.parts[:-1]) & GATE_G_SKIP_DIRS:
+                continue
+            paths.append(path)
+    for path in GATE_G_FILES:
+        if path.exists() and path.is_file():
+            paths.append(path)
+    return paths
+
+
+def _gate_g_violations() -> list[str]:
+    out: list[str] = []
+    for path in _gate_g_scan_paths():
+        try:
+            src = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        try:
+            tree = ast.parse(src, filename=str(path))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            hit = _gate_g_hit(node)
+            if not hit:
+                continue
+            token, lineno = hit
+            out.append(
+                f"{path.relative_to(REPO_ROOT)}:{lineno}: "
+                f"code references `{token}` -- do not patch Python builtins "
+                f"or interpreter globals from engine, kernel, or test "
+                f"configuration. Fix the owning module instead."
+            )
+    return out
+
+
+# --- Gate (h): the dev UI driver never ships -------------------------------
+
+GATE_H_CFG = "#[cfg(debug_assertions)]"
+GATE_H_REF = re.compile(r"\bui_driver\b")
+GATE_H_MARKER_RS = re.compile(r'MARKER:\s*&str\s*=\s*"([^"]+)"')
+GATE_H_MARKER_SH = re.compile(r'^MARKER="([^"]+)"', re.MULTILINE)
+GATE_H_DEBUG_ASSERTIONS_ON = re.compile(r"^\s*debug-assertions\s*=\s*true\b")
+GATE_H_ASSERT_SCRIPT = Path("scripts") / "assert_no_ui_driver.sh"
+GATE_H_HANDLER = re.compile(r"generate_handler!\[(.*?)\]", re.DOTALL)
+GATE_H_CLASS_FN = re.compile(r"fn class_of\(cmd: &str\)(.*?)\n\}\n", re.DOTALL)
+# Each release flow must INVOKE the assert on its shipped binary, as a
+# top-level command that fails the flow — a mere mention doesn't count.
+GATE_H_RELEASE_FLOWS = {
+    Path(".github") / "workflows" / "release.yml": re.compile(
+        r'^\s+run:\s*(\./)?scripts/assert_no_ui_driver\.sh\s+"\$APP_PATH/Contents/MacOS/basevault"\s*$'),
+    Path("scripts") / "manual-release.sh": re.compile(
+        r'^"\$APP_DIR/scripts/assert_no_ui_driver\.sh"\s+"\$RELEASE_APP/Contents/MacOS/basevault"\s*$'),
+}
+
+
+def _gate_h_code_lines(path: Path, comment: str) -> list[tuple[int, str]]:
+    out = []
+    for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+        if comment == "//":
+            code = _strip_line_comment(line)
+        else:  # shell / YAML / TOML: drop whole-line comments
+            code = "" if line.lstrip().startswith("#") else line
+        if code.strip():
+            out.append((n, code))
+    return out
+
+
+def _gate_h_code(text: str) -> str:
+    """`text` with Rust line and block comments removed."""
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
+    return "\n".join(_strip_line_comment(line) for line in text.splitlines()) + "\n"
+
+
+def _gate_h_registrations(block: str) -> tuple[set[str], list[str]]:
+    """Command names in a generate_handler! list (comma-separated, any
+    layout; a path registers its last segment), plus unparseable entries."""
+    names, bad = set(), []
+    for tok in _gate_h_code(block).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*", tok):
+            names.add(tok.rsplit("::", 1)[-1])
+        else:
+            bad.append(tok)
+    return names, bad
+
+
+def _gate_h_classified(body: str) -> set[str]:
+    """Names class_of classifies: string literals in its match arms' patterns
+    (comments removed; arm results are class names, never strings)."""
+    names: set[str] = set()
+    for arm in _gate_h_code(body).split("=>")[:-1]:
+        pattern = arm.rsplit(",", 1)[-1] if "," in arm else arm
+        names.update(re.findall(r'"([a-z_][a-z0-9_]*)"', pattern))
+    return names
+
+
+def _gate_h_violations() -> list[str]:
+    src = REPO_ROOT / "src-tauri" / "src"
+    driver = src / "ui_driver.rs"
+    if not driver.exists():
+        return []
+    v: list[str] = []
+    for path in sorted(src.rglob("*.rs")):
+        if path == driver:
+            continue
+        rel = path.relative_to(REPO_ROOT)
+        lines = _gate_h_code_lines(path, "//")
+        for i, (n, code) in enumerate(lines):
+            if not GATE_H_REF.search(code) or code.strip() == GATE_H_CFG:
+                continue
+            prev = lines[i - 1][1].strip() if i else ""
+            if prev != GATE_H_CFG:
+                v.append(f"{rel}:{n}: ui_driver reference must be directly under "
+                         f"`{GATE_H_CFG}` (the driver may not exist in release builds)")
+    lib = src / "lib.rs"
+    # The ACTIVE invocation: comments removed first, and exactly one.
+    handlers = list(GATE_H_HANDLER.finditer(_gate_h_code(lib.read_text()))) if lib.exists() else []
+    handler = handlers[0] if len(handlers) == 1 else None
+    if len(handlers) != 1:
+        v.append(f"src-tauri/src/lib.rs: expected exactly one generate_handler! invocation, found {len(handlers)}; "
+                 "gate (h) can't take the command inventory")
+    class_fn = GATE_H_CLASS_FN.search(_gate_h_code(driver.read_text()))
+    if handler:
+        registered, bad = _gate_h_registrations(handler.group(1))
+        for tok in bad:
+            v.append(f"src-tauri/src/lib.rs: can't parse generate_handler! entry {tok!r}; "
+                     "gate (h) refuses a partial command inventory")
+        if not class_fn:
+            v.append("src-tauri/src/ui_driver.rs: class_of not found; gate (h) can't check command classification")
+        classified = _gate_h_classified(class_fn.group(1)) if class_fn else set()
+        for name in sorted(registered - classified):
+            v.append(f"src-tauri/src/lib.rs: command `{name}` is registered but not classified in "
+                     "ui_driver::class_of (the harness write guard denies unclassified commands)")
+    m_rs = GATE_H_MARKER_RS.search(driver.read_text())
+    script = REPO_ROOT / GATE_H_ASSERT_SCRIPT
+    m_sh = GATE_H_MARKER_SH.search(script.read_text()) if script.exists() else None
+    if not m_rs or not m_sh or m_rs.group(1) != m_sh.group(1):
+        v.append(f"{GATE_H_ASSERT_SCRIPT}: MARKER must equal ui_driver.rs MARKER "
+                 f"(driver {m_rs and m_rs.group(1)!r}, script {m_sh and m_sh.group(1)!r})")
+    cargo = REPO_ROOT / "src-tauri" / "Cargo.toml"
+    if cargo.exists():
+        for n, code in _gate_h_code_lines(cargo, "#"):
+            if GATE_H_DEBUG_ASSERTIONS_ON.search(code):
+                v.append(f"src-tauri/Cargo.toml:{n}: debug-assertions = true would compile the dev UI driver in")
+    for rel, invocation in GATE_H_RELEASE_FLOWS.items():
+        path = REPO_ROOT / rel
+        if not path.exists():
+            v.append(f"{rel}: release flow missing — gate (h) can't verify it runs {GATE_H_ASSERT_SCRIPT}")
+            continue
+        lines = _gate_h_code_lines(path, "#")
+        hits = [i for i, (_n, code) in enumerate(lines) if invocation.search(code)]
+        if not hits:
+            v.append(f"{rel}: must invoke {GATE_H_ASSERT_SCRIPT} on the shipped binary "
+                     f"(expected a line matching {invocation.pattern!r})")
+        if rel.suffix == ".sh" and not any(re.match(r"^set -[a-z]*e", c) for _n, c in lines):
+            v.append(f"{rel}: needs `set -e` so a failed assert stops the release")
+        if rel.suffix == ".yml":
+            for i in hits:  # the step's neighbourhood must not swallow failure
+                near = " ".join(c for _n, c in lines[max(0, i - 3): i + 4])
+                if "continue-on-error" in near:
+                    v.append(f"{rel}:{lines[i][0]}: the assert step must not continue-on-error")
+        for n, code in lines:
+            if re.search(r"(^|\s)--debug\b", code):
+                v.append(f"{rel}:{n}: release flow builds with --debug (would ship the dev UI driver)")
+    return v
+
+
 def main() -> int:
     violations = (
         _gate_a_violations() + _gate_b_violations() + _gate_c_violations()
-        + _gate_d_violations() + _gate_e_violations()
+        + _gate_d_violations() + _gate_e_violations() + _gate_f_violations()
+        + _gate_g_violations() + _gate_h_violations()
     )
     if not violations:
-        print("trust_gates: clean (gates a + b + c + d + e)")
+        print("trust_gates: clean (gates a + b + c + d + e + f + g + h)")
         return 0
     print("trust_gates: FAIL\n")
     for v in violations:
         print(f"  {v}")
     print(
-        "\nFix the site, or for gate (c) add an inline `# ci-allow:net - "
-        "<reason>` for a sanctioned stdlib-net use that does not reach the "
-        "enclave. Gates a, b, d, e have no escape hatch: this trust-surface "
-        "boundary is what keeps the production binary from routing user data "
-        "to a non-attested provider or shipping a secret."
+        "\nFix the site. The trust gates have no escape hatch: this "
+        "trust-surface boundary is what keeps the production binary from "
+        "routing user data to a non-attested provider or shipping a secret."
     )
     return 1
 

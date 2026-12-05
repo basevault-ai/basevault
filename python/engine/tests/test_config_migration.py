@@ -8,9 +8,9 @@ Verifies the ladder in `llm.resolve_stage_models_from_config`:
   2. cfg.tee_model is a single model id → broadcast to every stage,
      reasoning OFF.
   3. neither set (or tee_model is a retired preset id) → ship default
-     (see _DEFAULT_STAGE_MODELS — extract+entities on gpt-oss-120b
-     reasoning ON, entities_dedupe on gemma4-31b reasoning OFF,
-     patterns/insights/actions on kimi-k2-6 reasoning OFF).
+     (see _DEFAULT_STAGE_MODELS — extract+entities on deepseek-v4-1-flash
+     reasoning OFF, entities_dedupe on gemma4-31b reasoning OFF,
+     patterns/insights/actions on glm-5-3 reasoning OFF).
 
 No live LLM calls. Run with:
     cd engine && pytest tests/test_config_migration.py -v
@@ -19,10 +19,10 @@ from __future__ import annotations
 
 
 
-from engine.llm import (
-    resolve_stage_models_from_config,
+from engine.models import (
     _DEFAULT_STAGE_MODELS,
     _RETIRED_TEE_MODEL_IDS,
+    resolve_stage_models_from_config,
 )
 
 
@@ -31,25 +31,20 @@ from engine.llm import (
 class TestFreshInstall:
     def test_empty_config_returns_ship_default_map(self):
         m = resolve_stage_models_from_config({})
-        # Heavy/dominant stages route off the single-enclave Kimi
-        # pinch point onto gpt-oss-120b reasoning ON.
-        assert m["extract"]["model"] == "gpt-oss-120b"
-        assert m["extract"]["reasoning"] is True
-        assert m["entities"]["model"] == "gpt-oss-120b"
-        assert m["entities"]["reasoning"] is True
-        # Synthesis stages run reasoning OFF (reasoning-ON cap-hits/grinds
-        # at scale per the large-prompt concurrency bench): gemma on dedupe
-        # (best merge correctness; its multi-hour merge hang was reasoning-
-        # ON only), kimi on patterns (best per-topic content).
+        # Heavy/dominant stages run on deepseek-v4-1-flash reasoning OFF.
+        assert m["extract"]["model"] == "deepseek-v4-1-flash"
+        assert m["extract"]["reasoning"] is False
+        assert m["entities"]["model"] == "deepseek-v4-1-flash"
+        assert m["entities"]["reasoning"] is False
+        # Synthesis stages run reasoning OFF: gemma on dedupe (best merge
+        # correctness; its multi-hour merge hang was reasoning-ON only),
+        # glm-5-3 on the tail (its "off" is the reasoning_effort=low floor).
         assert m["entities_dedupe"]["model"] == "gemma4-31b"
         assert m["entities_dedupe"]["reasoning"] is False
-        assert m["patterns"]["model"] == "kimi-k2-6"
-        assert m["patterns"]["reasoning"] is False
-        # Tail synthesis stays on kimi reasoning OFF.
-        assert m["insights"]["model"] == "kimi-k2-6"
-        assert m["insights"]["reasoning"] is False
-        assert m["actions"]["model"] == "kimi-k2-6"
-        assert m["actions"]["reasoning"] is False
+        for stage in ("patterns", "insights", "actions"):
+            assert m[stage] == {"model": "glm-5-3", "reasoning": False}, stage
+        # Image + date stages on deepseek-v4-1-flash, reasoning OFF.
+        assert m["vision"] == {"model": "deepseek-v4-1-flash", "reasoning": False}
 
     def test_ship_default_matches_module_constant(self):
         m = resolve_stage_models_from_config({})
@@ -198,7 +193,7 @@ class TestStageModelsPresent:
 
 class TestUniqueModels:
     def test_three_distinct_models_dedupe_in_pipeline_order(self):
-        from engine.llm import unique_models_in_stage_map
+        from engine.models import unique_models_in_stage_map
         sm = {
             "extract":  {"model": "gpt-oss-120b",   "reasoning": False},
             "entities": {"model": "kimi-k2-6",      "reasoning": False},
@@ -210,5 +205,5 @@ class TestUniqueModels:
         assert out == ["gpt-oss-120b", "kimi-k2-6", "glm-5-2"]
 
     def test_empty_map_returns_empty_list(self):
-        from engine.llm import unique_models_in_stage_map
+        from engine.models import unique_models_in_stage_map
         assert unique_models_in_stage_map({}) == []

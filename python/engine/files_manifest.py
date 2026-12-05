@@ -36,8 +36,6 @@ callers that share an interpreter (tests, the wizard, …).
 """
 from __future__ import annotations
 
-import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -45,14 +43,15 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from engine.common.fslock import posix_file_lock
+
 
 # ── Path resolution ───────────────────────────────────────────────────────────
 
 def _default_manifest_path() -> Path:
-    override = os.environ.get("BASEVAULT_FILES_MANIFEST")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".basevault" / "files-manifest.json"
+    from engine.common.store_roots import resolve_root
+    return resolve_root(
+        "BASEVAULT_FILES_MANIFEST", Path.home() / ".basevault" / "files-manifest.json")
 
 
 # Module-level lock guards the in-process critical section. Cross-
@@ -63,29 +62,11 @@ def _default_manifest_path() -> Path:
 _lock = threading.Lock()
 
 
-@contextlib.contextmanager
-def _file_lock(lock_path: Path):
-    """Cross-process exclusive lock on `lock_path`.
-
-    Acquired for the duration of the `with` block. The lock file is
-    created if missing and is never deleted — `fcntl.flock` keys on
-    the open file descriptor, so the same inode is reused across
-    processes. Posix-only; on Windows we'd swap in `msvcrt.locking`,
-    but BaseVault is mac-first and the sweep harness only runs on
-    macOS / Linux today.
-    """
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    # Open in append-create mode so two processes don't race on an
-    # initial truncate.
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+# Cross-process exclusive lock for the read-merge-write sequence in
+# `update_manifest`. Extracted to `common.fslock.posix_file_lock` (the
+# jobs tracker shares the idiom); aliased here so the call sites below
+# read unchanged.
+_file_lock = posix_file_lock
 
 
 def _lock_path_for(manifest_path: Path) -> Path:

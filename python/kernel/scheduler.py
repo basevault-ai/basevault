@@ -1,7 +1,8 @@
 import time
-from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from itertools import count
+from queue import PriorityQueue
 from threading import BoundedSemaphore, Condition, Thread
 from typing import override
 
@@ -13,7 +14,7 @@ from kernel.execution_env import BoundExecutionEnv
 class ThrottledScheduler(Scheduler):
     def __init__(self, model_spec: ModelSpec):
         super().__init__(model_spec)
-
+        self._seq = count()  # Used to break ties on requests with same priority
         # TODO: Adaptive sqrt-based pool size
         pool_size: int = model_spec.max_parallelism(Environment.get())
         # Pool of workers + semaphore to wait until a slot is available.
@@ -21,8 +22,13 @@ class ThrottledScheduler(Scheduler):
         self.pool_semaphore = BoundedSemaphore(pool_size)
 
         # Queue of work + semaphore to wait until work is available.
-        self.q: deque[tuple[str, Future[LlmResponse], Callable]] = deque()
-        self.retry_q: deque[tuple[str, Future[LlmResponse], Callable]] = deque()
+        # First 3 ints represent an item's priority:
+        # - Job priority (most important of the 3)
+        # - Retry Tier (among same-priority jobs, retries are prioritized)
+        # - Sequence number (earlier work is prioritized)
+        self.q: PriorityQueue[
+            tuple[int, int, int, str, Future[LlmResponse], Callable]
+        ] = PriorityQueue()
         self.condition = Condition()
 
         # Start Scheduler main loop.
@@ -37,7 +43,7 @@ class ThrottledScheduler(Scheduler):
         self, call: LlmCall, execution_env: BoundExecutionEnv, is_retry: bool
     ) -> Future[LlmResponse]:
         # Enqueue the given call and wait until it's done.
-        # If <is_retry> is true, place in a high-priority retry queue.
+        # <is_retry> increases priority of the call.
         future: Future[LlmResponse] = Future()
 
         def do_work() -> None:
@@ -61,10 +67,11 @@ class ThrottledScheduler(Scheduler):
                 future.set_result(LlmResponse.from_status(status, 0))
                 return future
 
-            if is_retry:
-                self.retry_q.append((call.id, future, do_work))
-            else:
-                self.q.append((call.id, future, do_work))
+            priority = execution_env.phase.priority()
+            retry_tier = 0 if is_retry else 1
+            self.q.put(
+                (priority, retry_tier, next(self._seq), call.id, future, do_work)
+            )
             self.condition.notify_all()
 
         for hook in execution_env.llm_hooks:
@@ -78,20 +85,13 @@ class ThrottledScheduler(Scheduler):
         Aborts all queued calls. Already scheduled calls will be aborted by the inference provider.
         """
         with self.condition:
-            new_q = deque()
-            for call, future, work in self.retry_q:
+            new_q = PriorityQueue()
+            while not self.q.empty():
+                priority, retry_tier, seq, call, future, work = self.q.get()
                 if call in calls:
                     future.set_result(LlmResponse.from_status(status, 0))
                 else:
-                    new_q.append((call, future, work))
-            self.retry_q = new_q
-
-            new_q = deque()
-            for call, future, work in self.q:
-                if call in calls:
-                    future.set_result(LlmResponse.from_status(status, 0))
-                else:
-                    new_q.append((call, future, work))
+                    new_q.put((priority, retry_tier, seq, call, future, work))
             self.q = new_q
 
     def _scheduler_loop(self) -> None:
@@ -105,14 +105,11 @@ class ThrottledScheduler(Scheduler):
             # Wait until pool has available
             self.pool_semaphore.acquire()
 
-            # Wait until work is available. Prioritize the retry queue.
+            # Wait until work is available.
             with self.condition:
-                while len(self.retry_q) == 0 and len(self.q) == 0:
+                while self.q.empty():
                     self.condition.wait()
-                if len(self.retry_q) > 0:
-                    (call, _, work) = self.retry_q.popleft()
-                else:
-                    (call, _, work) = self.q.popleft()
+                _, _, _, call, _, work = self.q.get()
 
                 self.pool.submit(work)
                 last_scheduled_time = time.monotonic()

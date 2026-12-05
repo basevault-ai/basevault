@@ -281,6 +281,9 @@ jobs:
           # Bundled Tinfoil key, baked in at compile time by src-tauri/build.rs.
           # Unset on forks/dry-runs -> build.rs falls back to empty -> keyless.
           BUNDLED_TINFOIL_KEY: ${{ secrets.BUNDLED_TINFOIL_KEY }}
+          # Bundled Brave Search key for the chat web_search tool, same
+          # compile-time bake; unset -> keyless build, tool fails soft.
+          BRAVE_SEARCH_API_KEY: ${{ secrets.BRAVE_SEARCH_API_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -349,6 +352,9 @@ jobs:
             exit 1
           fi
           echo "bundle clean: no testing/ tree under Contents/Resources/python"
+
+      - name: Release gate (no dev UI driver in the binary)
+        run: scripts/assert_no_ui_driver.sh "$APP_PATH/Contents/MacOS/basevault"
 
       # Recursively sign every nested binary in the bundled Python
       # sidecar (Contents/Resources/python/), then re-sign the main

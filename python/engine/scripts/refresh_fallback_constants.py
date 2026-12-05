@@ -1,9 +1,9 @@
 """Recompute `progress.FALLBACK_SECONDS_PER_CALL` from the current
 historical pool of `llm-calls.jsonl` files.
 
-Walks `~/.basevault/logs-dev/**/llm-calls.jsonl` (default — the root
-inherited from `progress._logs_root()` when `BASEVAULT_AGENT` is unset,
-where dev / sweep / smoke runs land). Pairs begin/end events per
+Walks every run's `llm-calls.jsonl` under `~/.basevault/jobs/<type>/` (default
+— the root from `progress._jobs_root()`, where all pipeline runs land). Pairs begin/end
+events per
 call_id, drops failures + in-flight pairs, and prints the per-stage
 aggregate median (across all models) of `duration_ms / 1000`. The
 aggregate is the right baseline for FALLBACK because fallback only

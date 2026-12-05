@@ -1,7 +1,7 @@
 """
 Sqlite-vec-backed local vector store for the Embeddings stage.
 
-Single .db file per run under `<run_dir>/stages/06-embeddings/vectors.db`.
+Single .db file per run under `<run_dir>/stages/08-embeddings/vectors.db`.
 One `vec0` virtual table holds the float[768] embeddings; a sibling
 `records` table holds the per-row metadata that downstream retrieval
 (PR 4.1) and enrichment (PR 4.2) need. An `edges` table holds the
@@ -54,6 +54,9 @@ COSINE_JUNK_DISTANCE = 0.5
 # walks between a chunk and its document.
 RECORD_KINDS: tuple[str, ...] = (
     "document", "chunk", "fact", "entity", "pattern", "insight", "action",
+    # BaseVault's own chat turns, ingested back into the vault (#1181).
+    # A retrievable conversational record, not a derived pipeline artifact.
+    "chat",
 )
 
 
@@ -63,7 +66,13 @@ class StoredRecord:
     record_id: str      # canonical id within (kind, run)
     text: str           # embed input text — graph-enriched, what the
                         # embedder sees
+    # Exclusive provenance: a row is EITHER file-derived (file_id set,
+    # set_id empty) OR set-derived (a set-consolidation artifact:
+    # set_id set, file_id empty). The live per-set dbs enforce the
+    # XOR at write time; job-dir dbs may hold legacy rows with
+    # neither (pre-set-scoped cross-file synthesis).
     file_id: str = ""
+    set_id: str = ""
     source_ref: str = ""
     section_path: str = ""
     topic: str = ""
@@ -105,7 +114,8 @@ CREATE TABLE IF NOT EXISTS records(
     topic TEXT NOT NULL DEFAULT '',
     char_offset INTEGER NOT NULL DEFAULT 0,
     extra_json TEXT NOT NULL DEFAULT '{}',
-    display_text TEXT NOT NULL DEFAULT ''
+    display_text TEXT NOT NULL DEFAULT '',
+    set_id TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS records_kind ON records(kind);
 CREATE INDEX IF NOT EXISTS records_file_id ON records(file_id);
@@ -166,6 +176,15 @@ def _ensure_records_columns(conn: sqlite3.Connection) -> None:
             "ALTER TABLE records "
             "ADD COLUMN display_text TEXT NOT NULL DEFAULT ''"
         )
+    if "set_id" not in have:
+        conn.execute(
+            "ALTER TABLE records ADD COLUMN set_id TEXT NOT NULL DEFAULT ''"
+        )
+    # Index created here, not in _SCHEMA_RECORDS: on a legacy db the
+    # column must exist before the index DDL can run.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS records_set_id ON records(set_id)"
+    )
 
 
 def _records_columns(conn: sqlite3.Connection) -> list[str]:
@@ -313,6 +332,13 @@ class VectorStore:
         # cosine below). Self-contained — nothing in the query path.
         _migrate_to_cosine_if_needed(self.path, self.dim)
         conn = sqlite3.connect(str(self.path))
+        # The live set dbs now have more than one writer: the chatbot
+        # sidecar writes chat rows after every turn into the same set-vault
+        # db a consolidation job writes. sqlite serializes writers, so a
+        # contended write must WAIT for the other's short commit rather than
+        # fail immediately (the default 5 s can be too tight under load and
+        # the consolidation side is not fenced). 30 s dwarfs any real write.
+        conn.execute("PRAGMA busy_timeout = 30000")
         _load_extension(conn)
         conn.executescript(_SCHEMA_RECORDS)
         conn.executescript(_SCHEMA_META)
@@ -380,13 +406,13 @@ class VectorStore:
                 """INSERT INTO records
                    (kind, record_id, text, file_id, source_ref,
                     section_path, topic, char_offset, extra_json,
-                    display_text)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    display_text, set_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     rec.kind, rec.record_id, rec.text, rec.file_id,
                     rec.source_ref, rec.section_path, rec.topic,
                     rec.char_offset, _json.dumps(rec.extra, sort_keys=True),
-                    rec.display_text,
+                    rec.display_text, rec.set_id,
                 ),
             )
             rowid = cur.lastrowid
@@ -395,6 +421,48 @@ class VectorStore:
                 (rowid, _pack(vec)),
             )
         conn.commit()
+
+    def delete_file_rows(self, file_id: str) -> int:
+        """Delete every row derived from `file_id` (records + their
+        vectors). The primitive under idempotent per-file replacement
+        in the live set dbs: a file update replaces its rows, never
+        appends beside them. Returns the number of rows removed."""
+        if not file_id:
+            raise ValueError("file_id must be non-empty")
+        conn = self.conn
+        rowids = [r for (r,) in conn.execute(
+            "SELECT rowid FROM records WHERE file_id = ?", (file_id,),
+        ).fetchall()]
+        for rid in rowids:
+            conn.execute("DELETE FROM vectors WHERE rowid = ?", (rid,))
+        conn.execute("DELETE FROM records WHERE file_id = ?", (file_id,))
+        conn.commit()
+        return len(rowids)
+
+    def delete_records(self, file_id: str, record_ids: list[str]) -> int:
+        """Delete specific records (+ their vectors) within a `file_id`.
+        The per-record primitive under INCREMENTAL per-file update: rewrite
+        only the changed/removed records, leaving unchanged rows (and their
+        vectors) in place — no re-embed. Scoped to `file_id` so a record_id
+        can't collide across files. Returns rows removed."""
+        if not file_id or not record_ids:
+            return 0
+        conn = self.conn
+        removed = 0
+        for rid in record_ids:
+            rowids = [r for (r,) in conn.execute(
+                "SELECT rowid FROM records WHERE file_id = ? AND record_id = ?",
+                (file_id, rid),
+            ).fetchall()]
+            for rowid in rowids:
+                conn.execute("DELETE FROM vectors WHERE rowid = ?", (rowid,))
+                removed += 1
+            conn.execute(
+                "DELETE FROM records WHERE file_id = ? AND record_id = ?",
+                (file_id, rid),
+            )
+        conn.commit()
+        return removed
 
     def count(self, kind: str | None = None) -> int:
         if kind is None:

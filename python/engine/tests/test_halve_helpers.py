@@ -13,7 +13,7 @@ No live LLM calls. Run with:
 from __future__ import annotations
 
 
-from engine.content_extractor import _halve_doc_content
+from engine.phases.extraction import _halve_doc_content
 
 
 # ── _halve_doc_content ──────────────────────────────────────────────────────
