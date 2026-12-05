@@ -6,6 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import ChatbotHelper, {
   renumberCitations,
+  citedRefsForHistory,
   renderAnswerWithRefs,
   runRefDate,
   buildReplyCopyText,
@@ -694,6 +695,38 @@ describe("ChatbotHelper — multi-turn transcript", () => {
     });
   });
 
+  it("sends an answer's citations in the order they are shown, so a follow-up's [1] is the [1] on screen", async () => {
+    // The model numbered the sources 2 and 5 but mentioned 5 first, so
+    // the screen shows the "5" source as [1]. The host seats cited_refs
+    // at [1..K] in the order sent, so they must go in that on-screen
+    // order, not the host's ascending one.
+    const user = userEvent.setup();
+    const { handler } = await renderAndGetHandler();
+    const input = screen.getByTestId("chatbot-helper-input");
+    await user.type(input, "what changed most recently?");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    act(() => { handler({ payload: { event: "chatbot_chunk", delta: "Prices fell in November [5]. Back in June you switched [2]." } }); });
+    act(() => {
+      handler({ payload: {
+        event: "chatbot_done",
+        resources: [
+          { index: 2, kind: "fact", record_id: "finance:1", preview: "june", fingerprint: "fpJune" },
+          { index: 5, kind: "fact", record_id: "finance:2", preview: "nov", fingerprint: "fpNov" },
+        ],
+        run: "set:vault",
+        selection: "default",
+      } });
+    });
+    expect(screen.getByText("Prices fell in November", { exact: false }).textContent)
+      .toContain("[1]");
+    await user.type(input, "tell me more about [1]");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    expect(lastInvokeArgs("chatbot").history[1].cited_refs).toEqual([
+      { kind: "fact", record_id: "finance:2", fingerprint: "fpNov" },
+      { kind: "fact", record_id: "finance:1", fingerprint: "fpJune" },
+    ]);
+  });
+
   it("keeps the assistant slot of a non-refused completion in history", async () => {
     // Sister-case to the refusal-drop test above: a turn that completes
     // without `refused: true` (or with it explicitly false) MUST keep
@@ -1055,6 +1088,21 @@ describe("ChatbotHelper — multi-turn transcript", () => {
     openChatPanel();
     expect(screen.getByTestId("chatbot-helper-q").textContent).toBe("q1");
     expect(screen.getByTestId("chatbot-helper-a").textContent).toContain("a1");
+  });
+});
+
+describe("citedRefsForHistory", () => {
+  it("sends a hole where a bracket with no source took a number, so no source moves", () => {
+    // On screen: [1] is the stray, B is [2], A is [3]. Compacting to
+    // B, A would seat A at [2]; the empty entry makes the host seed
+    // nothing from this answer instead.
+    const a = { index: 1, kind: "fact", record_id: "a", fingerprint: "fpA" };
+    const b = { index: 2, kind: "fact", record_id: "b", fingerprint: "fpB" };
+    expect(citedRefsForHistory("Stray [99]. B [2]. A [1].", [a, b])).toEqual([
+      {},
+      { kind: "fact", record_id: "b", fingerprint: "fpB" },
+      { kind: "fact", record_id: "a", fingerprint: "fpA" },
+    ]);
   });
 });
 
@@ -1855,6 +1903,36 @@ describe("ChatbotHelper — transcript persistence across window destroy", () =>
     expect(as[0]).not.toContain("partial sec");
     expect(as[1]).toContain("the resumed full answer");
     expect(as[1]).not.toContain("partial sec");
+  });
+
+  it("a resumed turn's history carries the prior answer's citations in on-screen order", async () => {
+    const saved = {
+      open: true,
+      turns: [
+        { id: 1, q: "what changed?", a: "Prices fell [5]. Earlier you switched [2].",
+          status: "done", retrieving: false, retrievingQuery: "", runId: "set:vault",
+          resources: [
+            { index: 2, kind: "fact", record_id: "finance:1", fingerprint: "fpJune" },
+            { index: 5, kind: "fact", record_id: "finance:2", fingerprint: "fpNov" },
+          ] },
+        { id: 2, q: "tell me more about [1]", a: "partial", status: "streaming",
+          retrieving: false, retrievingQuery: "", resources: null },
+      ],
+    };
+    vi.mocked(listen).mockImplementation(async () => () => {});
+    vi.mocked(invoke).mockImplementation(
+      convoMock(async (cmd) =>
+        cmd === "chatbot_load_transcript" ? saved : undefined,
+      ),
+    );
+    render(<ChatbotHelper />);
+    await waitFor(() =>
+      expect(lastInvokeArgs("chatbot")?.query).toBe("tell me more about [1]"),
+    );
+    expect(lastInvokeArgs("chatbot").history[1].cited_refs).toEqual([
+      { kind: "fact", record_id: "finance:2", fingerprint: "fpNov" },
+      { kind: "fact", record_id: "finance:1", fingerprint: "fpJune" },
+    ]);
   });
 
   it("restores the chat panel OPEN when it was open before close (req 2)", async () => {

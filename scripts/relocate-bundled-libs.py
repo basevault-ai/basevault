@@ -13,6 +13,11 @@ dependency, and no Team-ID hardened-runtime rejection on macOS notarized
 
 Usage: relocate-bundled-libs.py <sidecar-dir>
 
+If BUNDLED_LIB_OVERRIDE_DIR is set, a library found in that directory under
+the same file name is vendored in place of the Homebrew copy. Homebrew builds
+for the build machine's macOS; the override lets the bundle carry a copy
+built for the app's minimum macOS.
+
 Idempotent: running twice does no further work (but must run BEFORE
 recursive code-signing — install_name_tool invalidates signatures).
 """
@@ -99,6 +104,8 @@ def relocate(sidecar_dir: Path) -> int:
     # Pass 1: build the transitive closure of Homebrew deps to vendor.
     #         keyed by ORIGINAL path (the reference string used in load
     #         commands; symlinks resolve via Path.resolve when copying).
+    override = os.environ.get("BUNDLED_LIB_OVERRIDE_DIR")
+    override_dir = Path(override) if override else None
     vendored: dict[str, Path] = {}
     pending: set[str] = set()
     for f in macho_files:
@@ -109,6 +116,8 @@ def relocate(sidecar_dir: Path) -> int:
         if dep in vendored:
             continue
         real = Path(dep).resolve()
+        if override_dir is not None and (override_dir / Path(dep).name).is_file():
+            real = (override_dir / Path(dep).name).resolve()
         if not real.is_file():
             print(f"  ! skip (not found): {dep}", file=sys.stderr)
             continue
@@ -116,7 +125,7 @@ def relocate(sidecar_dir: Path) -> int:
         if not target.exists():
             shutil.copy2(real, target)
             make_writable(target)
-            print(f"  vendored: {dep}")
+            print(f"  vendored: {dep} (from {real.parent})")
         vendored[dep] = target
         # transitive deps of the vendored copy
         for transitive in list_homebrew_deps(target):

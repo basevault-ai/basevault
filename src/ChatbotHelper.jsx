@@ -324,6 +324,27 @@ export function renumberCitations(answer, resources) {
   };
 }
 
+// A finished answer's citations as the next turn's history carries them
+// (`cited_refs`): in the order the user sees them, [1], [2], … by first
+// appearance, through the same renumber the transcript shows. The host
+// seats them at brackets [1..K] in this order, so a follow-up's "[1]" is
+// the record shown as [1], not the one the model numbered 1.
+//
+// A bracket with no source (a stray "[99]") still takes a number on
+// screen, leaving a hole in the sources' numbers. The hole goes as an
+// entry with no record, so the host seeds nothing from this answer (and
+// no older one) rather than moving later sources onto the wrong number.
+export function citedRefsForHistory(answer, resources) {
+  const shown = renumberCitations(answer, resources).resources;
+  const slots = Array.from({ length: shown.at(-1)?.index ?? 0 }, () => ({}));
+  for (const r of shown) {
+    slots[r.index - 1] = {
+      kind: r.kind, record_id: r.record_id, fingerprint: r.fingerprint,
+    };
+  }
+  return slots;
+}
+
 // The single source of the human-readable run label. The "talking
 // about" selector and each message's resources-block source label BOTH
 // go through this so they can never drift: a message must show its
@@ -1200,9 +1221,7 @@ export default function ChatbotHelper({
             const asst = { role: "assistant", content: t.a };
             const refs = Array.isArray(t.resources) ? t.resources : [];
             if (refs.length > 0) {
-              asst.cited_refs = refs.map((r) => ({
-                kind: r.kind, record_id: r.record_id, fingerprint: r.fingerprint,
-              }));
+              asst.cited_refs = citedRefsForHistory(t.a, refs);
               asst.cited_run = t.runId || null;
             }
             msgs.push(asst);
@@ -1795,18 +1814,16 @@ export default function ChatbotHelper({
       if (t.a && !t.refused) {
         const asst = { role: "assistant", content: t.a };
         // Cited records ride along so the sidecar can seed the next
-        // turn's accumulator at brackets [1..K]. Lets the user follow
-        // up with "tell me more about [3]" and have the bracket
-        // resolve to the same record without a fresh search. Only
-        // the keys travel (kind, record_id) with the fingerprint the
-        // host checks the re-fetched record against; it re-fetches from
-        // the bound store only when that is the turn's own source
-        // (`cited_run`).
+        // turn's accumulator at brackets [1..K], in on-screen order.
+        // Lets the user follow up with "tell me more about [3]" and
+        // have the bracket resolve to the record shown as [3] without
+        // a fresh search. Only the keys travel (kind, record_id) with
+        // the fingerprint the host checks the re-fetched record
+        // against; it re-fetches from the bound store only when that is
+        // the turn's own source (`cited_run`).
         const refs = Array.isArray(t.resources) ? t.resources : [];
         if (refs.length > 0) {
-          asst.cited_refs = refs.map((r) => ({
-            kind: r.kind, record_id: r.record_id, fingerprint: r.fingerprint,
-          }));
+          asst.cited_refs = citedRefsForHistory(t.a, refs);
           asst.cited_run = t.runId || null;
         }
         msgs.push(asst);
