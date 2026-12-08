@@ -1,0 +1,16 @@
+{
+ "actions": [
+  {
+   "id": "a-1",
+   "recommendation": "one"
+  },
+  {
+   "id": "a-2",
+   "recommendation": "two"
+  },
+  {
+   "id": "a-3",
+   "recommendation": "three"
+  }
+ ]
+}

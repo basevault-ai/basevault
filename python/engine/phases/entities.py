@@ -2344,16 +2344,10 @@ def entities_stage_hooks(ctx, get_facts) -> dict:
     plain argument at hook-build time)."""
     def _grouping_done(out_state: dict) -> None:
         """Stage banner + progress at the grouping boundary (before the
-        summarize LLM batches fire). Per-entity rewrite: ~sqrt(N_groups)
-        Phase-C calls; dedupe is its own est_calls row. N_groups
-        estimated from fact count (~5 facts/group, Pepys empirics)."""
+        summarize LLM batches fire): one call per packed batch, plus the
+        dedupe call, logged and credited to this row."""
         ctx.log_stage("entities")
-        fbt = out_state.get("facts_by_topic", {})
-        _n_facts_so_far = sum(len(v) for v in fbt.values())
-        _n_groups_est = max(1, _n_facts_so_far // 5)
-        _n_entities_est = max(1, int(_n_groups_est ** 0.5))
-        # +1: the dedupe call, logged and credited to this row.
-        ctx.reemit_total(_n_entities_est + 1)
+        ctx.reemit_total(len(out_state.get("batches") or []) + 1)
         ctx.emit()
 
     # Per-phase markers + per-entity files. The entities slice calls

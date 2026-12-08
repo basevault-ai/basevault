@@ -127,6 +127,21 @@ def test_source_filter_composes_with_kind(tmp_path):
     assert [(r.kind, r.record_id) for r in sel] == [("document", "trip.txt")]
 
 
+def test_filter_select_orders_by_kind_before_the_limit(tmp_path):
+    path = tmp_path / "v.db"
+    recs = [StoredRecord(kind="chunk", record_id=f"c{i}", text="x") for i in range(3)] + [
+        StoredRecord(kind="chat", record_id="t", text="x"),
+        StoredRecord(kind="fact", record_id="f", text="x"),
+    ]
+    with VectorStore(path, dim=4) as store:
+        store.add(recs, [_vec(0.0, 4)] * len(recs))
+        assert [r.record_id for r in store.filter_select(limit=2)] == ["c0", "c1"]
+        assert [r.record_id for r in store.filter_select(
+            limit=3, kind_order=("fact", "chunk"))] == ["f", "c0", "c1"]
+        assert [r.record_id for r in store.filter_select(
+            limit=10, kind_order=("fact", "chunk"))][-1] == "t"
+
+
 def test_dim_mismatch_on_add_raises(tmp_path):
     path = tmp_path / "v.db"
     with VectorStore(path, dim=8) as store:

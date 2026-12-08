@@ -157,6 +157,33 @@ def test_carry_prior_facts_appends_to_existing_bucket(tmp_path, _vault):
     assert len(lines) == 2 and json.loads(lines[1])["id"] == "f1"
 
 
+def test_carries_leave_out_lines_saved_as_no_longer_supported(tmp_path, _vault):
+    """An older vault kept a line, with ``invalidated_at`` set, for a fact
+    its file no longer supported. Reloading that file writes no such line
+    into the new job's facts: neither the carry of an unchanged document
+    nor the carry of an unchanged split brings it along."""
+    kept = {"id": "fact-kept", "summary": "s",
+            "evidence": [{"file_path": "a.md", "file_offset": 110,
+                          "file_length": 20, "text": "the quote"}]}
+    unsupported = dict(kept, id="fact-unsupported",
+                       invalidated_at="2026-06-01T00:00:00Z",
+                       invalidated_by=None)
+    d = _canonical("/in/x.md", {"a.md": "body"},
+                   facts={"work": [kept, unsupported]})
+    prior = [d / "stages" / "03-extraction" / "facts"]
+
+    clean = tmp_path / "clean"
+    I.carry_prior_facts({"a.md"}, prior, clean)
+    moved = tmp_path / "moved"
+    I.carry_remapped_facts({"a.md": [{"id": "s", "old_start": 100,
+                                      "old_len": 50, "new_start": 130}]},
+                           set(), prior, moved)
+    for dest in (clean, moved):
+        ids = [json.loads(x)["id"]
+               for x in (dest / "work.jsonl").read_text().splitlines()]
+        assert ids == ["fact-kept"]
+
+
 # ── Bi-temporal identity: mint once, round-trip forever ─────────────────────
 
 
@@ -175,20 +202,9 @@ def test_fact_identity_round_trips_through_persistence():
     d = _serialize_fact_dict(it)
     assert d["id"] == "fact-abc123def456"
     assert d["extracted_at"] == "2026-07-11T10:00:00Z"
-    assert d["invalidated_at"] is None      # current — never set at extraction
     back = _item_from_dict(d)
     assert back.fact_id == it.fact_id
     assert back.extracted_at == it.extracted_at
-    assert back.invalidated_at is None
-    assert back.invalidated_by is None
-
-    # Supersession round-trips with its evidence link (expert-coherence:
-    # invalidated_by carries WHICH fact superseded, not just when).
-    d2 = dict(d, invalidated_at="2026-08-01T00:00:00Z",
-              invalidated_by="fact-newer0001")
-    back2 = _item_from_dict(d2)
-    assert back2.invalidated_at == "2026-08-01T00:00:00Z"
-    assert back2.invalidated_by == "fact-newer0001"
 
 
 def test_legacy_facts_without_identity_still_load():
@@ -233,7 +249,7 @@ def _preflight(run_dir, state):
     ctx = StageRunContext(
         run_dir=run_dir, mode=Mode.TEE, resume_from="start",
         log_write=lambda *a: None, log_stage=lambda *a: None,
-        emit=lambda *a, **k: None, emit_total=lambda *a: None,
+        emit=lambda *a, **k: None,
         reemit_total=lambda *a: None, progress_tracker=None,
         live_hook=None, mark_run_terminal=lambda *a, **k: None,
         env=None,
@@ -288,7 +304,7 @@ def test_reuse_hook_seeds_buckets_and_materializes_items(tmp_path, _vault):
     ctx = StageRunContext(
         run_dir=run_dir, mode=Mode.TEE, resume_from="start",
         log_write=lambda *a: None, log_stage=lambda *a: None,
-        emit=lambda *a, **k: None, emit_total=lambda *a: None,
+        emit=lambda *a, **k: None,
         reemit_total=lambda *a: None, progress_tracker=None,
         live_hook=None, mark_run_terminal=lambda *a, **k: None,
         env=None,
@@ -792,7 +808,7 @@ def test_full_resume_wipes_stale_extraction_partials(tmp_path, _vault):
     ctx = StageRunContext(
         run_dir=run_dir, mode=Mode.TEE, resume_from="start",
         log_write=lambda *a: None, log_stage=lambda *a: None,
-        emit=lambda *a, **k: None, emit_total=lambda *a: None,
+        emit=lambda *a, **k: None,
         reemit_total=lambda *a: None, progress_tracker=None,
         live_hook=None, mark_run_terminal=lambda *a, **k: None,
         env=None,
@@ -909,17 +925,17 @@ def test_triage_altered_dedup_across_topics(tmp_path, _vault):
     assert [c["fact_id"] for c in cands["a.md"]] == ["fact-ed"]
 
 
-def test_triage_skips_invalidated_carried_and_legacy(tmp_path, _vault):
-    """Already-invalidated history is NOT carried forward (it stays in
-    its killing job); remappable spans belong to the carry lane; legacy
+def test_triage_skips_no_longer_supported_carried_and_legacy(tmp_path, _vault):
+    """A line an older vault saved for a fact no longer supported is not
+    carried forward; remappable spans belong to the carry lane; legacy
     id-less facts re-extract. None reaches same / candidates / deleted."""
-    ghost = _fact_row([("a.md", 0, 4, "gone")], fact_id="fact-dead",
-                      invalidated_at="2026-06-01T00:00:00Z",
-                      invalidated_by="fact-live")
+    unsupported = _fact_row([("a.md", 0, 4, "gone")], fact_id="fact-dead",
+                            invalidated_at="2026-06-01T00:00:00Z",
+                            invalidated_by=None)
     remappable = _fact_row([("a.md", 110, 20, "q")], fact_id="fact-ok")
     legacy = dict(_fact_row([("a.md", 0, 9, "vanished")]), id=None)
     d = _canonical("/in/x.md", {"a.md": "old"},
-                   facts={"work": [ghost, remappable, legacy]})
+                   facts={"work": [unsupported, remappable, legacy]})
 
     same_by, cands, deleted = I.triage_dirty_facts(
         {"a.md"},
@@ -1029,18 +1045,16 @@ def _alt_rec(fid, before, after):
                                 fact_id=fid)}
 
 
-def test_apply_verdicts_same_default_keep_and_invalidate():
+def test_apply_verdicts_same_default_keep_and_delete_invalid():
     doc = _doc("a.md", "Alice leads Product now.", doc_id="a.md::s")
     payload = {"unchanged": [_same_rec("fact-keep", "Alice leads Product"),
                              _same_rec("fact-kill", "Alice leads Product")],
                "altered": [], "changed_ranges": []}
-    # fact-keep unmentioned → kept; fact-kill explicitly invalid → ghost.
+    # fact-keep unmentioned → kept; fact-kill explicitly invalid → deleted.
     verdicts = {"fact-kill": {"verdict": "invalid"}}
-    live, ghosts, missing = _phase()._apply_verdicts(doc, [], verdicts, payload)
+    live, missing, _removed = _phase()._apply_verdicts(doc, [], verdicts, payload)
     assert not missing
     assert [i.fact_id for i in live] == ["fact-keep"]
-    assert [g.fact_id for g in ghosts] == ["fact-kill"]
-    assert ghosts[0].invalidated_at and ghosts[0].invalidated_by is None
 
 
 def test_apply_verdicts_altered_fully_partial_invalid():
@@ -1059,19 +1073,19 @@ def test_apply_verdicts_altered_fully_partial_invalid():
                       "evidence": [{"text": "Bob now leads Sales"}]},
         "fact-inv": {"verdict": "invalid"},
     }
-    live, ghosts, missing = _phase()._apply_verdicts(doc, [], verdicts, payload)
+    live, missing, _removed = _phase()._apply_verdicts(doc, [], verdicts, payload)
     assert not missing
     full = next(i for i in live if i.fact_id == "fact-full")
     assert full.evidence[0].text == "Alice was fired by Acme"   # re-grounded
     part = next(i for i in live if i.fact_id == "fact-part")
     assert part.summary == "Bob→Sales"
     assert part.evidence[0].text == "Bob now leads Sales"
-    assert [g.fact_id for g in ghosts] == ["fact-inv"]
+    assert {i.fact_id for i in live} == {"fact-full", "fact-part"}  # fact-inv deleted
 
 
-def test_apply_verdicts_altered_missing_verdict_ghosts_fail_closed():
-    """FAIL CLOSED: an ALTERED fact the model never adjudicated is GHOSTED
-    (history preserved), NEVER kept live with its now-stale summary against
+def test_apply_verdicts_altered_missing_verdict_deletes_fail_closed():
+    """FAIL CLOSED: an ALTERED fact the model never adjudicated is deleted,
+    NEVER kept live with its now-stale summary against
     the changed evidence. A prior 'Alice was hired' whose quote changed to
     'Alice was fired' must not survive live by omission."""
     doc = _doc("a.md", "Alice was fired by Acme.", doc_id="a.md::s")
@@ -1079,11 +1093,9 @@ def test_apply_verdicts_altered_missing_verdict_ghosts_fail_closed():
                "altered": [_alt_rec("fact-x", "Alice was hired by Acme",
                                     "Alice was fired by Acme")],
                "changed_ranges": []}
-    live, ghosts, missing = _phase()._apply_verdicts(doc, [], {}, payload)
+    live, missing, _removed = _phase()._apply_verdicts(doc, [], {}, payload)
     assert missing == ["fact-x"]
     assert [i.fact_id for i in live] == []              # NOT kept live
-    assert [g.fact_id for g in ghosts] == ["fact-x"]    # ghosted → history
-    assert ghosts[0].invalidated_at and ghosts[0].invalidated_by is None
 
 
 def test_apply_verdicts_stamps_per_run_lineage():
@@ -1105,7 +1117,7 @@ def test_apply_verdicts_stamps_per_run_lineage():
                         evidence=[EvidenceSpan(text="Brand new clause",
                                                source_ref="")],
                         fact_id="fact-new", topics=["work"])
-    live, _ghosts, _missing = _phase()._apply_verdicts(
+    live, _missing, _removed = _phase()._apply_verdicts(
         doc, [new], verdicts, payload)
     lineage = {i.fact_id: i.lineage for i in live}
     assert lineage == {"fact-same": "same", "fact-alt": "altered",
@@ -1123,13 +1135,144 @@ def test_dedup_new_facts_by_change_overlap():
         return ExtractedItem(item_type="fact", summary="s",
                              evidence=[EvidenceSpan(text=text, source_ref="")],
                              topics=["work"])
-    out = _phase()._dedup_new(
+    out, from_removed = _phase()._dedup_new(
         [item("Unchanged intro sentence"),         # entirely unchanged → drop
          item("Brand new inserted clause"),        # overlaps change → keep
          item("not present anywhere")],            # unlocatable → keep
         changed, content)
     assert [i.evidence[0].text for i in out] == \
         ["Brand new inserted clause", "not present anywhere"]
+    assert from_removed == []
+
+
+_OLD_NOTE = ("# Garden log\n\nThe allotment on Wren Lane has a new water butt."
+             "\n\nThe beekeeping club meets on the second Sunday at Hollin "
+             "Farm. Tomas Brandt keeps four hives there.\n\nThe tomato "
+             "seedlings went into the greenhouse in May.\n")
+_NEW_NOTE = ("# Garden log\n\nThe allotment on Wren Lane has a new water butt."
+             "\n\nThe tomato seedlings went into the greenhouse in May.\n")
+
+
+def _new_fact(quote):
+    from engine.schema import EvidenceSpan, ExtractedItem
+    return ExtractedItem(item_type="fact", summary="s",
+                         evidence=[EvidenceSpan(text=quote, source_ref="")],
+                         topics=["other"])
+
+
+def test_dedup_new_drops_a_new_fact_quoting_removed_text():
+    """A reload shows the model the removed paragraph as DELETED context.
+    A new fact it extracts from there, quote verbatim in the removed text
+    and absent from the new text, is dropped, not kept as current."""
+    out, from_removed = _phase()._dedup_new(
+        [_new_fact("Tomas Brandt keeps four hives there"),
+         _new_fact("beekeeping club meets on the second Sunday")],
+        [], _NEW_NOTE, _OLD_NOTE)
+    assert out == []
+    assert from_removed == ["Tomas Brandt keeps four hives there",
+                            "beekeeping club meets on the second Sunday"]
+
+
+def _fact_quoting(*quotes):
+    from engine.schema import EvidenceSpan, ExtractedItem
+    return ExtractedItem(item_type="fact", summary="s",
+                         evidence=[EvidenceSpan(text=q, source_ref="")
+                                   for q in quotes],
+                         topics=["other"])
+
+
+def test_dedup_new_checks_every_quote_of_a_fact():
+    """A fact whose first quote is new text but whose second comes from
+    the removed paragraph is dropped. A fact with two quotes in the new
+    text is kept when either is in a changed region."""
+    old = "Alice joined Northwind. Bob keeps bees at Hollin Farm. Carol paints."
+    new = "Alice joined Northwind. Dana opened a bakery. Carol paints."
+    changed = [(new.index("Dana"), new.index(" Carol"))]
+    out, from_removed = _phase()._dedup_new(
+        [_fact_quoting("Dana opened a bakery", "Bob keeps bees"),
+         _fact_quoting("Alice joined Northwind", "Dana opened a bakery"),
+         _fact_quoting("Alice joined Northwind", "Carol paints")],
+        changed, new, old)
+    assert [[e.text for e in i.evidence] for i in out] == [
+        ["Alice joined Northwind", "Dana opened a bakery"]]
+    assert from_removed == ["Bob keeps bees"]
+
+
+def test_dedup_new_drops_a_quote_crossing_into_removed_text():
+    """The word diff counts the removed paragraph's first word, "The", as
+    unchanged (the next paragraph starts with it too), so a quote that
+    starts there crosses from unchanged into removed text. It is still
+    dropped: its old occurrence overlaps the removed text."""
+    from engine.incremental import diff_align
+    gone_start = _OLD_NOTE.index("The beekeeping")
+    assert any(tag == "equal" and o_s <= gone_start < o_e
+               for tag, o_s, o_e, _a, _b in diff_align(_OLD_NOTE, _NEW_NOTE))
+    out, from_removed = _phase()._dedup_new(
+        [_new_fact("The beekeeping club meets on the second Sunday")],
+        [], _NEW_NOTE, _OLD_NOTE)
+    assert out == []
+    assert from_removed == ["The beekeeping club meets on the second Sunday"]
+
+
+def test_dedup_new_keeps_slightly_off_and_insertion_only_quotes():
+    """Only quotes from removed text go. A slightly-off quote (in neither
+    text) is kept, as at a first extraction, and so is an old quote whose
+    only change is an insertion inside it."""
+    old = "Alice joined Northwind in 2021. Bob leads Sales."
+    new = "Alice joined Northwind as an engineer in 2021. Bob leads Sales."
+    out, from_removed = _phase()._dedup_new(
+        [_new_fact("Alice joined Northwind in early 2021"),   # slightly off
+         _new_fact("Alice joined Northwind in 2021")],        # insertion only
+        [(len("Alice joined Northwind "),
+          len("Alice joined Northwind as an engineer "))], new, old)
+    assert [i.evidence[0].text for i in out] == [
+        "Alice joined Northwind in early 2021",
+        "Alice joined Northwind in 2021"]
+    assert from_removed == []
+
+
+def test_dedup_new_drops_a_rederived_fact_when_the_edit_only_removed_text():
+    """A reload whose only change is a removed paragraph has no inserted or
+    edited text. A new fact quoting the unchanged text re-derives a fact
+    already kept, so it is dropped, not kept as a second copy."""
+    from engine.incremental import changed_new_ranges
+    changed = changed_new_ranges(_OLD_NOTE, _NEW_NOTE)
+    assert changed == []
+    out, from_removed = _phase()._dedup_new(
+        [_new_fact("The allotment on Wren Lane has a new water butt."),
+         _new_fact("The tomato seedlings went into the greenhouse in May.")],
+        changed, _NEW_NOTE, _OLD_NOTE)
+    assert out == [] and from_removed == []
+
+
+def test_dedup_new_keeps_every_fact_of_a_split_with_no_old_match():
+    """A wholly new split (nothing of it in the old text) is all changed
+    region, so its facts are kept."""
+    from engine.incremental import changed_new_ranges
+    content = "Priya Raman opened a pottery studio on Mill Street in June."
+    changed = changed_new_ranges(_OLD_NOTE, content)
+    out, _removed = _phase()._dedup_new(
+        [_new_fact("Priya Raman opened a pottery studio"),
+         _new_fact("on Mill Street in June")],
+        changed, content, "")
+    assert [i.evidence[0].text for i in out] == [
+        "Priya Raman opened a pottery studio", "on Mill Street in June"]
+
+
+def test_partially_valid_prior_fact_keeps_its_id_through_a_reload():
+    """A prior fact judged still true with a changed detail is updated in
+    place: new summary and quote, same fact id."""
+    doc = _doc("a.md", "Bob now leads Sales.", doc_id="a.md::s")
+    payload = {"unchanged": [],
+               "altered": [_alt_rec("fact-bob", "Bob leads Ops",
+                                    "Bob now leads Sales")],
+               "changed_ranges": []}
+    verdicts = {"fact-bob": {"verdict": "partially_valid",
+                             "summary": "Bob leads Sales",
+                             "evidence": [{"text": "Bob now leads Sales"}]}}
+    live, missing, _removed = _phase()._apply_verdicts(doc, [], verdicts, payload)
+    assert not missing
+    assert [(i.fact_id, i.summary) for i in live] == [("fact-bob", "Bob leads Sales")]
 
 
 def test_validate_pure_verdict_response_scoped_to_candidate_ids():
@@ -1169,10 +1312,10 @@ def test_validate_pure_verdict_response_scoped_to_candidate_ids():
     assert ph.validate("   ") is LlmStatus.SUCCESS_EMPTY
 
 
-def test_preflight_builds_payload_and_ghosts_deleted(tmp_path, _vault):
+def test_preflight_builds_payload_and_deletes_fact_whose_quote_is_gone(tmp_path, _vault):
     """Dirty document through the preflight: SAME + ALTERED become the
-    per-split revalidation payload (deferred, not yet in items), DELETED
-    is ghosted to its topic file in THIS job."""
+    per-split revalidation payload (deferred, not yet in items), and a
+    fact whose quote is gone is deleted: no line in this job's facts."""
     same = _fact_row([("a.md", 0, 9, "the quote")], fact_id="fact-mv")
     edited = _fact_row([("a.md", 20, 23, "Alice was hired by Acme")],
                        fact_id="fact-ed")
@@ -1197,18 +1340,18 @@ def test_preflight_builds_payload_and_ghosts_deleted(tmp_path, _vault):
     assert {r["fact_id"] for r in slot["altered"]} == {"fact-ed"}
     # SAME facts are deferred — NOT materialized as live items yet.
     assert "fact-mv" not in {i.fact_id for i in out.get("items") or []}
-    # DELETED ghosted to disk as history in this job.
-    bucket = (tmp_path / "stages" / "03-extraction" / "facts" / "work.jsonl")
-    lines = [json.loads(x) for x in bucket.read_text().splitlines()]
-    ghost = next(x for x in lines if x["id"] == "fact-gn")
-    assert ghost["invalidated_at"] and ghost["invalidated_by"] is None
+    facts = tmp_path / "stages" / "03-extraction" / "facts"
+    written = [json.loads(x)["id"] for f in sorted(facts.glob("*.jsonl"))
+               for x in f.read_text().splitlines() if x.strip()]
+    assert written == []
+    assert out["revalidation_stats"]["deleted"] == 1
 
 
-def test_run_main_applies_verdicts_and_persists_ghosts():
+def test_run_main_applies_verdicts_and_deletes_invalid():
     """run_main end-to-end with a scripted env: prompt carries the
     revalidation section; a fully_valid altered fact re-enters the live
-    set with its id; an invalid one's ghost reaches STREAM persistence
-    (history) but never the live items."""
+    set with its id; an invalid one is deleted: neither streamed to the
+    facts files nor in the items."""
     from unittest.mock import patch
 
     from kernel.abstractions import PhaseResult
@@ -1275,11 +1418,91 @@ def test_run_main_applies_verdicts_and_persists_ghosts():
     assert "REVALIDATION" in _Env.prompts[0]
     assert [i.fact_id for i in out["items"]] == ["fact-keep"]
     assert out["items"][0].evidence[0].text == "Alice was fired by Acme"
-    ghost_ids = {i.fact_id for i in persisted if i.invalidated_at}
-    assert ghost_ids == {"fact-drop"}
+    assert [i.fact_id for i in persisted] == ["fact-keep"]
 
 
-def test_load_facts_by_topic_filters_invalidated(tmp_path):
+
+def _run_fresh_extraction(callback_after_state: bool):
+    """One split, one response with two new facts, through run_main.
+    Returns (items persisted by the stream callback, state items)."""
+    from unittest.mock import patch
+
+    from kernel.abstractions import PhaseResult
+    from engine.phases.extraction_llm import ExtractionPhase
+
+    doc = _doc("a.md", "Lunch with Alice. Dinner with Bob.",
+               doc_id="a.md::region_00::split_00")
+    doc.origin_char = 0
+    response = json.dumps({"items": [
+        {"type": "fact", "summary": "Alice had lunch",
+         "evidence": [{"text": "Lunch with Alice.", "source_ref": "d"}],
+         "topics": ["relationships"], "affect": [], "confidence": 0.9},
+        {"type": "fact", "summary": "Bob had dinner",
+         "evidence": [{"text": "Dinner with Bob.", "source_ref": "d"}],
+         "topics": ["relationships"], "affect": [], "confidence": 0.9},
+    ]})
+
+    persisted: list = []
+    ph = ExtractionPhase.__new__(ExtractionPhase)
+    ph.init_from_memory(PhaseResult({
+        "docs": [doc], "max_tokens": 100,
+        "on_split_complete":
+            lambda d, items, summaries: persisted.extend(items),
+    }))
+
+    def _new_call(messages, max_tokens, prev, context=None):
+        c = type("C", (), {})()
+        c.messages, c.max_tokens, c.context = messages, max_tokens, context
+        return c
+    ph.new_call = _new_call
+
+    deferred: list = []
+
+    def _run_deferred(*a, **k):
+        # Called right after the state assembly parses the split: the
+        # callback parses second, still before the phase returns.
+        while deferred:
+            deferred.pop(0)()
+
+    class _Fut:
+        def result(self):
+            r = type("R", (), {})()
+            r.payload = response
+            return [r]
+
+        def add_done_callback(self, cb):
+            if callback_after_state:
+                deferred.append(lambda: cb(self))
+            else:
+                cb(self)
+
+    class _Env:
+        def run(self, call):
+            return _Fut()
+
+    with patch("engine.phases.extraction_llm.set_call_category",
+               lambda *a, **k: None), \
+         patch("engine.phases.extraction_llm.record_call_counts",
+               _run_deferred), \
+         patch("engine.phases.extraction_llm.fire_stage_done",
+               lambda *a, **k: None):
+        out = ph.run_main(_Env()).data
+    return persisted, out["items"]
+
+
+@pytest.mark.parametrize("callback_after_state", [False, True])
+def test_a_new_fact_has_one_id_in_the_stream_write_and_the_state(
+        callback_after_state):
+    """The stream callback (which writes the jsonl) and the state the
+    later stages read (embeddings included) get the same id for each new
+    fact, whichever of the two parses the response first."""
+    persisted, items = _run_fresh_extraction(callback_after_state)
+    ids = [i.fact_id for i in items]
+    assert len(ids) == 2 and all(ids) and len(set(ids)) == 2
+    assert [i.fact_id for i in persisted] == ids
+    assert all(i.extracted_at for i in items)
+
+def test_load_facts_by_topic_skips_line_saved_as_no_longer_supported(tmp_path):
     from engine.phases.extraction import _load_facts_by_topic
 
     facts = tmp_path / "stages" / "03-extraction" / "facts"
@@ -1293,7 +1516,7 @@ def test_load_facts_by_topic_filters_invalidated(tmp_path):
     assert [i.fact_id for i in loaded["work"]] == ["fact-live"]
 
 
-def test_completion_marker_counts_live_and_invalidated(tmp_path):
+def test_completion_marker_counts_every_fact(tmp_path):
     from kernel.enums import PhaseName
 
     from engine.models import Mode
@@ -1304,9 +1527,8 @@ def test_completion_marker_counts_live_and_invalidated(tmp_path):
     facts = run_dir / "stages" / "03-extraction" / "facts"
     facts.mkdir(parents=True)
     (facts / "work.jsonl").write_text(
-        json.dumps(_fact_row([], fact_id="fact-live")) + "\n" +
-        json.dumps(_fact_row([], fact_id="fact-dead",
-                             invalidated_at="2026-06-01T00:00:00Z")) + "\n",
+        json.dumps(_fact_row([], fact_id="fact-a")) + "\n" +
+        json.dumps(_fact_row([], fact_id="fact-b")) + "\n",
         encoding="utf-8")
 
     dumps = {}
@@ -1314,7 +1536,7 @@ def test_completion_marker_counts_live_and_invalidated(tmp_path):
         run_dir=run_dir, mode=Mode.TEE, resume_from="start",
         dump=lambda rel, payload: dumps.update({rel: payload}),
         log_write=lambda *a: None, log_stage=lambda *a: None,
-        emit=lambda *a, **k: None, emit_total=lambda *a: None,
+        emit=lambda *a, **k: None,
         reemit_total=lambda *a: None, progress_tracker=None,
         live_hook=None, mark_run_terminal=lambda *a, **k: None,
         env=None,
@@ -1323,9 +1545,8 @@ def test_completion_marker_counts_live_and_invalidated(tmp_path):
     hooks["on_stage_done"][PhaseName.EXTRACTION_COMPLETION]({})
 
     marker = dumps["stages/03-extraction/phase_2_marker.json"]
-    assert marker["topics"] == {"work": 1}          # live only
-    assert marker["total_facts"] == 1
-    assert marker["invalidated_facts"] == 1
+    assert marker["topics"] == {"work": 2}
+    assert marker["total_facts"] == 2
 
 
 class TestOldWindowLargeDocPerf:
@@ -1459,7 +1680,7 @@ def test_reuse_partition_refines_the_extract_count_to_the_work_list(tmp_path):
     ctx = StageRunContext(
         run_dir=tmp_path, mode=Mode.TEE, resume_from="start",
         log_write=lambda *a: None, log_stage=lambda *a: None,
-        emit=lambda *a, **k: None, emit_total=lambda *a: None,
+        emit=lambda *a, **k: None,
         reemit_total=lambda *a: None, progress_tracker=t,
         live_hook=None, mark_run_terminal=lambda *a, **k: None,
         env=None, extras={"stage_model_map": {"extract": "m"}},

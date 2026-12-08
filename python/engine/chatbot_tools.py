@@ -56,9 +56,11 @@ call is ever dispatched.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 from dataclasses import dataclass
 
+from engine.item_numbers import ItemRef, parse_item_ref
 from engine.rag_vector_store import RECORD_KINDS
 
 
@@ -104,6 +106,9 @@ MAX_K = MAX_COUNT
 # fanout call still dispatches its first ``MAX_LOOKUPS`` legs
 # instead of failing the whole turn.
 MAX_LOOKUPS = 3
+# Item labels read per lookup: a lookup names a few items, and each one
+# is a term of the store's WHERE clause.
+MAX_ITEMS = 20
 
 # Per-turn cap on returned entries after the array's lookups union and
 # dedup. Enforced in the dispatcher; named here so the contract lives
@@ -162,6 +167,10 @@ class Lookup:
     exact_match: tuple[str, ...] = ()
     entry_type: tuple[str, ...] = ()
     source: tuple[str, ...] = ()
+    # The item references as asked ("insight 5") and as resolved for
+    # the store (kinds, topic slug, number), in the same order.
+    item: tuple[str, ...] = ()
+    items: tuple[ItemRef, ...] = ()
     count: int = DEFAULT_K
 
     def as_audit(self) -> dict:
@@ -179,6 +188,8 @@ class Lookup:
             out["entry_type"] = list(self.entry_type)
         if self.source:
             out["source"] = list(self.source)
+        if self.item:
+            out["item"] = list(self.item)
         return out
 
 
@@ -289,6 +300,15 @@ TOOLS: dict[str, dict] = {
                 "(Patterns/insights/actions span many files and carry no "
                 "single source — reach them by filtering facts, then "
                 "has_neighbor up.)"
+            ),
+            "item": (
+                "Per-lookup: list of item labels as the app shows them "
+                "and the user may type them — \"Insight 5\", "
+                "\"Action 3\", \"Finance fact 12\", \"Work pattern "
+                "2\", or a topic and a number (\"finance 12\") for "
+                "that topic's fact or pattern with that number. Returns "
+                "exactly those entries. Use it on its own, without a "
+                "query."
             ),
             "count": (
                 f"Per-lookup: max results (1-{MAX_COUNT}, default "
@@ -512,6 +532,14 @@ def _validate_search_lookup(
         or _str_list(raw, "file_id")
         or _str_list(raw, "file")
     )
+    # ``item`` (typed item labels) also answers to ``items``, up to
+    # ``MAX_ITEMS`` of them. A label that names no number is dropped; a
+    # lookup left with nothing to select on fails below like any other
+    # empty lookup.
+    labels = (_str_list(raw, "item") or _str_list(raw, "items"))[:MAX_ITEMS]
+    parsed = [(t, parse_item_ref(t)) for t in labels]
+    item = tuple(t for t, ref in parsed if ref is not None)
+    items = tuple(ref for _, ref in parsed if ref is not None)
     count = _clamp_count(raw, default_k=default_k, max_count=max_count)
     if (
         query is None
@@ -519,10 +547,11 @@ def _validate_search_lookup(
         and not exact_match
         and not entry_type
         and not source
+        and not items
     ):
         raise ToolCallError(
             f"{tool}: lookup must have at least one of "
-            f"query / has_neighbor / exact_match / entry_type / source"
+            f"query / has_neighbor / exact_match / entry_type / source / item"
         )
     return Lookup(
         query=query,
@@ -530,8 +559,17 @@ def _validate_search_lookup(
         exact_match=exact_match,
         entry_type=entry_type,
         source=source,
+        item=item,
+        items=items,
         count=count,
     )
+
+
+def _items_first(lk: Lookup) -> Lookup:
+    """A lookup that names items by number finds them by number alone: a
+    query beside them is dropped, so its distance cutoff can't drop the
+    item the number names. A search by meaning is its own lookup."""
+    return dataclasses.replace(lk, query=None) if lk.items and lk.query else lk
 
 
 def _coerce_lookups(raw: dict, tool: str) -> list[dict]:
@@ -653,9 +691,9 @@ def validate_tool_call(
         raw_lookups = _coerce_lookups(raw, tool)
         raw_lookups = raw_lookups[:max_lookups]
         lookups = tuple(
-            _validate_search_lookup(
+            _items_first(_validate_search_lookup(
                 lk, tool, default_k=default_k, max_count=max_count,
-            )
+            ))
             for lk in raw_lookups
         )
         return ToolCall(
@@ -707,6 +745,8 @@ def describe(call: ToolCall) -> str:
         if lk.exact_match:
             quoted = ", ".join(f"'{s}'" for s in lk.exact_match)
             bits.append(f"matching {quoted}")
+        if lk.item:
+            bits.append(", ".join(lk.item))
         if lk.has_neighbor:
             n = len(lk.has_neighbor)
             bits.append(

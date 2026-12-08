@@ -96,7 +96,7 @@ class PatternsPhase(Phase):
         # again on every run.
         prior_empty = prior_empty_pattern_topics(prior_dirs)
         self._carried_empty: set[str] = set()
-        # A deleted fact is ghosted out of facts_by_topic, so a topic that
+        # A deleted fact is not in facts_by_topic, so a topic that
         # lost a fact but kept its others reads as unaffected — carry it and
         # its prior patterns keep grounding that's gone. Treat a topic that
         # lost a fact as affected so it re-synthesizes over the survivors.

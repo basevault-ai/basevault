@@ -1,16 +1,17 @@
-// Suggested first questions for the cold-start chat.
+// Example questions for the empty chat: one per kind of record the chat's
+// source can search right now, so each is one the source can answer.
 //
-// A first-time user lands on a blank composer with no idea what their
-// vault can answer. These prompts are GROUNDED — derived from the
-// records the pipeline actually published — and therefore LATE: nothing
-// is suggested until extraction has produced entities, because a
-// suggestion the vault can't answer is worse than no suggestion at all.
+//   * entities → "What do I know about <one of the top entities>?", a
+//     person when one is among the top three;
+//   * facts    → "What does my data say about <the topic most facts are
+//     under>?";
+//   * text     → one generic question about the vault (or the file).
 //
-// The entities doc is the only input: `read_source_entities` returns
-// {subject, entities[], relations[]} where each entity carries
-// `canonical_name`, `entity_type`, `mention_count` and `topics`. That
-// one read covers both question shapes (entity + topic), so the cold
-// path costs a single command.
+// At most three, in that order. The wording lives in COPY
+// (./chatReadiness).
+
+import { COPY } from "./chatReadiness";
+import { titleCaseSlug } from "./RunViews";
 
 // How salient an entity must be before it's worth suggesting. 1 means
 // "mentioned once" — a passing reference the model will struggle to say
@@ -21,6 +22,16 @@ const MIN_MENTIONS = 2;
 // date or a quantity has no story to tell. Ranked-out rather than
 // hard-filtered elsewhere so the list stays in one place.
 const WEAK_TYPES = new Set(["date", "time", "quantity", "number"]);
+
+// Names the pipeline gives whoever wrote the file: asking the user about
+// themselves is no example. Also "Narrator of <file>", which the entities
+// phase makes for each first-person file.
+const WRITER_NAMES = new Set([
+  "author", "the author", "narrator", "the narrator", "writer", "the writer",
+  "me", "myself", "i",
+]);
+const isWriter = (name) =>
+  WRITER_NAMES.has(name.toLowerCase()) || /^narrator of /i.test(name);
 
 function cleanName(entity) {
   const name = String(entity?.canonical_name ?? "").trim();
@@ -34,7 +45,7 @@ function cleanName(entity) {
 function rank(entities) {
   return entities
     .filter((e) => !WEAK_TYPES.has(String(e?.entity_type || "").toLowerCase()))
-    .filter((e) => cleanName(e))
+    .filter((e) => cleanName(e) && !isWriter(cleanName(e)))
     .filter((e) => Number(e?.mention_count || 0) >= MIN_MENTIONS)
     .sort((a, b) => {
       const d = Number(b.mention_count || 0) - Number(a.mention_count || 0);
@@ -42,72 +53,40 @@ function rank(entities) {
     });
 }
 
-// The topic carried by the most salient entities. Weighted by mentions
-// so one chatty entity's topic beats a long tail of single mentions.
-function topTopic(ranked) {
-  const weight = new Map();
-  for (const e of ranked) {
-    const topics = Array.isArray(e?.topics) ? e.topics : [];
-    for (const t of topics) {
-      const key = String(t || "").trim();
-      if (!key) continue;
-      weight.set(key, (weight.get(key) || 0) + Number(e.mention_count || 0));
-    }
-  }
-  let best = "";
-  let bestW = 0;
-  for (const [t, w] of [...weight.entries()].sort((a, b) =>
-    a[0].localeCompare(b[0]),
-  )) {
-    if (w > bestW) {
-      best = t;
-      bestW = w;
-    }
-  }
-  return best;
-}
+// How many of the top-ranked entities a person is picked from.
+const TOP = 3;
 
-/**
- * Build up to `max` grounded first questions from an entities doc.
- * Returns `[{ id, text }]` — empty when there's nothing solid to ask
- * about, which is the correct cold-start answer, not a failure.
- */
-export function suggestFirstQuestions(entitiesDoc, max = 3) {
+// The example entity: a person among the top few, else the top one.
+// Empty when nothing is salient enough to ask about.
+export function exampleEntity(entitiesDoc) {
   const entities = Array.isArray(entitiesDoc?.entities)
     ? entitiesDoc.entities
     : [];
-  const ranked = rank(entities);
-  if (!ranked.length) return [];
+  const top = rank(entities).slice(0, TOP);
+  const pick = top.find(
+    (e) => String(e.entity_type || "").toLowerCase() === "person",
+  ) || top[0];
+  return pick ? cleanName(pick) : "";
+}
 
-  // Resolve the topic question FIRST so it can claim a slot — otherwise
-  // a vault with no topics would silently return one fewer suggestion
-  // than asked for, holding a slot open for a question that never comes.
-  const topic = topTopic(ranked);
-  const entityBudget = topic ? max - 1 : max;
-
+/**
+ * The example questions, `[{ id, text }]`, for what the source can search.
+ * `availability` is `source_availability`'s answer; `entitiesDoc` the
+ * source's entities (read only when it has them); `fileName` names a file
+ * picked by hand (empty for the vault).
+ */
+export function exampleQuestions({ availability, entitiesDoc, fileName = "" }) {
+  const a = availability || {};
   const out = [];
-  // Prefer VARIETY over raw rank for the entity questions: two prompts
-  // about the same kind of thing (two places, two people) teach the user
-  // less about what the vault holds than one of each.
-  const usedTypes = new Set();
-  const usedNames = new Set();
-  for (const pass of [1, 2]) {
-    for (const e of ranked) {
-      if (out.length >= entityBudget) break;
-      const type = String(e.entity_type || "").toLowerCase();
-      const name = cleanName(e);
-      if (usedNames.has(name)) continue;
-      // Pass 1 takes one entity per type; pass 2 backfills from what's
-      // left when the vault simply hasn't got that much variety.
-      if (pass === 1 && usedTypes.has(type)) continue;
-      usedTypes.add(type);
-      usedNames.add(name);
-      out.push({ id: `entity:${name}`, text: `What do I know about ${name}?` });
-    }
+  const name = a.entities ? exampleEntity(entitiesDoc) : "";
+  if (name) out.push({ id: `entity:${name}`, text: COPY.askEntity(name) });
+  if (a.facts && a.topic) {
+    out.push({ id: `topic:${a.topic}`, text: COPY.askTopic(titleCaseSlug(a.topic).toLowerCase()) });
   }
-
-  if (topic && out.length < max) {
-    out.push({ id: `topic:${topic}`, text: `What does my data say about ${topic}?` });
+  if (a.text) {
+    out.push(fileName
+      ? { id: "text:file", text: COPY.askFile(fileName) }
+      : { id: "text:vault", text: COPY.askVault });
   }
-  return out.slice(0, max);
+  return out;
 }

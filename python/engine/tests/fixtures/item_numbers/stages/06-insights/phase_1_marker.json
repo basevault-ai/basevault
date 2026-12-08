@@ -1,0 +1,21 @@
+{
+ "cross_domain": [
+  {
+   "id": "i-c1",
+   "name": "c1"
+  },
+  {
+   "id": "i-c2",
+   "name": "c2"
+  }
+ ],
+ "critical": [
+  {
+   "name": "no id"
+  },
+  {
+   "id": "i-k2",
+   "name": "k2"
+  }
+ ]
+}

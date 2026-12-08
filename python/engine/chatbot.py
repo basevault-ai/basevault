@@ -39,10 +39,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 
 from engine.chat_quote_check import CITATION_RE as _CITATION_RE
 from engine.chat_quote_check import inexact_quotes
 from engine.chatbot_tools import TOOLS, WEB_KIND
+from engine.item_numbers import record_label
 from engine.rag_vector_store import StoredRecord, open_store
 from engine.retrieval import RetrievedRecord
 
@@ -129,7 +131,7 @@ _IDENTITY = (
 # from a pattern in one `has_neighbor` hop when the graph routes
 # pattern → fact → chunk.
 _VAULT_SCHEMA = (
-    "The vault holds seven kinds of entries. Each record carries its "
+    "The vault holds eight kinds of entries. Each record carries its "
     "own fields plus pointers UP to its sources and DOWN to entries "
     "built on top of it.\n"
     "\n"
@@ -168,11 +170,22 @@ _VAULT_SCHEMA = (
     "insights / patterns: title, type, prose, date span, insight + "
     "pattern + fact counts. UP: topics + entities (histograms) from "
     "facts mentioned + patterns + insights mentioned.\n"
+    "  - chat — one answered turn of a conversation the user had with "
+    "you in BaseVault: their question and your answer, with the date it "
+    "was said. You do not see other "
+    "conversations directly, but every answered turn is stored here, "
+    "so search this kind (entry_type [\"chat\"]) when the user asks "
+    "what they asked, told you, or discussed with you before, or "
+    "refers to an earlier conversation. A chat turn records what was "
+    "said, not a source the user wrote: for what happened in their "
+    "life, the files and the entries drawn from them are the "
+    "evidence.\n"
     "\n"
     "Derivation chain (bottom up): document → chunk → fact → pattern → "
     "insight → action; entities sit alongside, linked directly to "
     "their facts and transitively to the top patterns / insights / "
-    "actions those facts roll up into.\n"
+    "actions those facts roll up into. Chat turns sit outside the "
+    "chain.\n"
     "\n"
     "Actions are BaseVault's own synthesis — the user never wrote, "
     "decided, or reviewed them — so present an action as BaseVault's "
@@ -222,7 +235,14 @@ _VAULT_SCHEMA = (
     "bracket form is the ONLY anchor shape the dispatcher accepts. "
     "Brackets do not carry across turns — to walk from an entry "
     "referenced in an earlier turn, re-fetch it first so it lands "
-    "in this turn's CONTEXT with its own bracket index."
+    "in this turn's CONTEXT with its own bracket index.\n"
+    "\n"
+    "Facts, patterns, insights and actions in CONTEXT start with the "
+    "label the app shows for them (\"Insight 5\", \"Action 3\", "
+    "\"Finance fact 12\"). When the user names an entry that way, "
+    "fetch exactly that entry with the `item` filter. The label is the "
+    "entry's number in the app, not its bracket index: cite with the "
+    "bracket."
 )
 
 
@@ -302,8 +322,9 @@ def _render_tools(include_web: bool = False) -> str:
 
 _TOOL_PROTOCOL_HEAD = (
     "You can look things up in the user's own processed data — "
-    "their notes, journals, messages, and the facts, patterns, "
-    "insights, and actions derived from them — by calling a "
+    "their notes, journals, messages, the facts, patterns, "
+    "insights, and actions derived from them, and their earlier "
+    "conversations with you — by calling a "
     "retrieval tool, for example when they ask what they concluded, "
     "decided, recorded, or experienced, where something comes from, "
     "or ask you to summarize or dig into their material. To call a "
@@ -666,6 +687,57 @@ def resolve_chatbot_from_config(cfg: dict) -> dict:
     }
 
 
+# A citation in an earlier answer, with the spaces in front of it and, when
+# it stands alone in inline code (`[10]`), the backticks. Which brackets
+# count is the same rule as everywhere else: ``_CITATION_RE``, as the UI.
+_HISTORY_CITATION_RE = re.compile(
+    r"[ \t]*(?:`\[[0-9]+\]`|" + _CITATION_RE.pattern + ")"
+)
+
+# A fence line: three or more backticks or tildes, then any info text. A
+# block closes on a run of the same character at least as long as the one
+# that opened it, with nothing after it, so a ```` block can hold ``` lines.
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+
+
+def _close_gaps(text: str) -> str:
+    """``text`` after brackets were cut out of it: no space left before
+    sentence punctuation, no doubled space."""
+    text = re.sub(r" +([.,;:!?])", r"\1", text)
+    return re.sub(r"[ \t]{2,}", " ", text)
+
+
+def _history_answer(text: str) -> str:
+    """A prior answer as the model gets it back: citations removed with
+    the spaces in front of them, and any gap left before punctuation
+    closed, including one saved in the answer. Code (fenced blocks,
+    indented blocks, inline code) is not tidied: ``git add .`` stays as
+    written."""
+    text = _HISTORY_CITATION_RE.sub("", text)
+    lines: list[str] = []
+    fence = ""
+    for line in text.split("\n"):
+        opener = _FENCE_RE.match(line)
+        if fence:
+            if (opener and opener.group(1)[0] == fence[0]
+                    and len(opener.group(1)) >= len(fence)
+                    and not opener.group(2).strip()):
+                fence = ""
+        elif opener:
+            fence = opener.group(1)
+        elif not line.startswith(("    ", "\t")):
+            parts: list[str] = []
+            at = 0
+            for m in _INLINE_CODE_RE.finditer(line):
+                parts += [_close_gaps(line[at:m.start()]), m.group(0)]
+                at = m.end()
+            line = "".join(parts) + _close_gaps(line[at:])
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
 def _history_messages(history: list[dict] | None) -> list[dict]:
     """Trailing conversation turns as chat messages, oldest dropped
     past ``MAX_HISTORY_TURNS``.
@@ -685,6 +757,12 @@ def _history_messages(history: list[dict] | None) -> list[dict]:
     nothing. The UI's own resources panel renders from the per-turn
     ``cited_refs`` payload, not from this history string, so display
     is untouched.
+
+    Each bracket goes with the spaces in front of it, so no gap is left
+    where it was. A gap ("the cost .") reads to the model as a citation
+    with no number: after a few such answers it writes its own that way
+    and stops citing. Code in the answer is not tidied
+    (``_history_answer``).
     """
     if not history:
         return []
@@ -693,10 +771,11 @@ def _history_messages(history: list[dict] | None) -> list[dict]:
         if not isinstance(turn, dict):
             continue
         role = turn.get("role")
-        content = str(turn.get("content") or "").strip()
-        if role == "assistant" and content:
-            content = _CITATION_RE.sub("", content)
-            content = re.sub(r"[ \t]{2,}", " ", content).strip()
+        content = str(turn.get("content") or "")
+        # An answer is trimmed after its code is found, so code on its
+        # first line keeps the indent that marks it as code.
+        content = (_history_answer(content) if role == "assistant"
+                   else content.strip())
         if role in ("user", "assistant") and content:
             clean.append({"role": role, "content": content})
     # Keep the last MAX_HISTORY_TURNS exchanges (2 messages per turn).
@@ -740,6 +819,21 @@ def _display_body(rec: StoredRecord) -> str:
     return rec.display_text or rec.text
 
 
+def _chat_label(rec: StoredRecord) -> str:
+    """``Chat turn · <date>`` for a chat record: the local date the turn
+    was answered (its ``ts``), the same clock as the turn's "today",
+    else its conversation's UTC start date. The stored title is left
+    out: unless the conversation was renamed it is the 4-letter id, and
+    after a rename the row keeps the old name, so the model would hand
+    the user a name the app no longer shows."""
+    extra = rec.extra or {}
+    ts = extra.get("ts")
+    date = (time.strftime("%Y-%m-%d", time.localtime(ts / 1000))
+            if isinstance(ts, (int, float)) and ts > 0
+            else extra.get("chat_date") or "")
+    return f"Chat turn · {date}" if date else "Chat turn"
+
+
 def _context_line(idx: int, rec: RetrievedRecord) -> str:
     """One numbered context entry — ``[N] text``.
 
@@ -762,9 +856,19 @@ def _context_line(idx: int, rec: RetrievedRecord) -> str:
     walk legible; the per-turn pool is bounded by ``ACCUMULATOR_CAP``
     in the loop and by ``MAX_LOOKUPS`` × ``MAX_COUNT`` × ``MAX_HOPS``
     at the protocol level.
+
+    A fact, pattern, insight or action that carries its page number
+    starts with the label the app shows for it (``[4] Insight 3 · …``),
+    so the user and the model name items the same way. The label is the
+    item's own number on its page, not the bracket.
+
+    A chat turn starts with the conversation it came from (title and
+    date), so the model can tell a past exchange from a source file.
     """
     text = _display_body(rec.record).replace("\n", " ").strip()
-    return f"[{idx}] {text}"
+    label = (_chat_label(rec.record) if rec.record.kind == "chat"
+             else record_label(rec.record))
+    return f"[{idx}] {label} · {text}" if label else f"[{idx}] {text}"
 
 
 def _context_body(
@@ -780,12 +884,17 @@ def _context_body(
     which tools dispatched this turn, so a web-only miss is never
     presented to the model as a vault miss (the same provenance rule
     the resources panel follows). Defaults reproduce the vault-only
-    wording for every caller that predates web search.
+    wording for every caller that predates web search. When nothing has
+    been searched yet this turn (a retry after a tool call that didn't
+    parse), it says so: "nothing was found" there is a search result
+    that never happened, and the model would pass it on to the user.
     """
     if retrieved:
         return "\n".join(
             _context_line(i + 1, rec) for i, rec in enumerate(retrieved)
         )
+    if not vault_searched and not web_searched:
+        return "(no lookup has run yet this turn, so nothing has been searched)"
     if web_searched and vault_searched:
         return (
             "(no matching records were found in the user's data, and "
@@ -1050,6 +1159,15 @@ def build_resources(
             chunk_len = rec.record.extra.get("chunk_len")
             if isinstance(chunk_len, int) and chunk_len > 0:
                 entry["chunk_len"] = chunk_len
+        # Fact, pattern, insight and action citations scroll to the cited
+        # item on its page. The UI finds it by this id; record_id's index
+        # does not follow the page's order. Absent for records embedded
+        # before the id was stored: the UI then opens the page at the top.
+        if rec.record.kind in ("fact", "pattern", "insight", "action"):
+            id_key = f"{rec.record.kind}_id"
+            item_id = rec.record.extra.get(id_key)
+            if isinstance(item_id, str) and item_id:
+                entry[id_key] = item_id
         # Web citations open in the browser: the UI needs the page URL
         # and title (record_id is the URL too, but the explicit fields
         # keep the frontend contract self-describing).

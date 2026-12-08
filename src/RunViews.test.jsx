@@ -97,6 +97,22 @@ describe("FactsView", () => {
     expect(meta.textContent).not.toContain("Apr 15");
   });
 
+  it("marks each fact row with its fact's id, beside the type-scoped anchor", async () => {
+    stubInvoke({ read_source_facts_for_topic: [
+      { ...sampleFact, id: "fact-aaa" },
+      { ...sampleFact, summary: "Bob paid the deposit", id: "fact-bbb" },
+    ] });
+    const { container } = render(
+      <FactsView runId="set:vault" topic="work" refreshTick={0} onNavigate={vi.fn()} />,
+    );
+    await flush();
+    const row = container.querySelector('section.md-section[data-item-id="fact-bbb"]');
+    expect(row).toBeTruthy();
+    expect(row.id).toBe("fact-2");
+    expect(row.querySelector(".md-section-heading").textContent)
+      .toContain("Bob paid the deposit");
+  });
+
   it("adds vault-scale patterns to a FILE fact's 'Cited by' (matched by stable fact_id)", async () => {
     // A file's fact feeds vault-wide patterns; surface them via fact_deps
     // (fact_id) even though positional indices differ across sources.
@@ -353,6 +369,22 @@ describe("PatternsView", () => {
       },
     ],
   };
+
+  it("marks each pattern row with its pattern's id", async () => {
+    stubInvoke({
+      read_source_patterns_for_topic: [
+        { ...samplePattern, id: "pattern-a" },
+        { ...samplePattern, name: "Pattern B", id: "pattern-b" },
+      ],
+      read_source_facts_for_topic: [sampleFact],
+    });
+    const { container } = render(
+      <PatternsView runId="r1" topic="work" refreshTick={0} onNavigate={vi.fn()} />,
+    );
+    await flush();
+    const row = container.querySelector('section.md-section[data-item-id="pattern-b"]');
+    expect(row.querySelector(".md-section-heading").textContent).toContain("Pattern B");
+  });
 
   it("numbers each pattern heading sequentially", async () => {
     stubInvoke({
@@ -901,6 +933,20 @@ describe("InsightsView", () => {
       .toEqual(["1", "2", "3"]);
   });
 
+  it("marks each insight row with its insight's id", async () => {
+    const withIds = {
+      cross_domain: [{ ...insightsPayload.cross_domain[0], id: "insight-x" }],
+      critical: insightsPayload.critical.map((ins, i) => ({ ...ins, id: `insight-c${i}` })),
+    };
+    stubInvoke({ read_source_insights: withIds });
+    const { container } = render(
+      <InsightsView runId="r1" refreshTick={0} onNavigate={vi.fn()} />,
+    );
+    await flush();
+    const row = container.querySelector('section.md-section[data-item-id="insight-c1"]');
+    expect(row.querySelector(".md-section-heading").textContent).toContain("Crit B");
+  });
+
   it("shows 'no insights detected' when both buckets are empty", async () => {
     stubInvoke({
       read_source_insights: { cross_domain: [], critical: [] },
@@ -947,6 +993,18 @@ describe("ActionsView", () => {
     const h2s = screen.getAllByRole("heading", { level: 2 });
     expect(h2s.map((h) => h.querySelector(".md-h-num")?.textContent))
       .toEqual(["1", "2"]);
+  });
+
+  it("marks each action row with its action's id", async () => {
+    stubInvoke({ read_source_actions: { actions: actionsPayload.actions.map(
+      (a, i) => ({ ...a, id: `action-${"ab"[i]}` })) } });
+    const { container } = render(
+      <ActionsView runId="r1" refreshTick={0} onNavigate={vi.fn()} />,
+    );
+    await flush();
+    const row = container.querySelector('section.md-section[data-item-id="action-b"]');
+    expect(row.querySelector(".md-section-heading").textContent)
+      .toContain("Do the second thing");
   });
 
   it("renders 'no actions generated' when the actions list is empty", async () => {

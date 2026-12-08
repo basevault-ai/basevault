@@ -465,10 +465,11 @@ describe("Settings — per-stage rows (PR #36)", () => {
     vi.mocked(askConfirm).mockResolvedValue(true);
     await user.click(screen.getByTestId("reset-models-to-defaults"));
 
-    // Post-reset: no ship-default stage runs reasoning ON; the chatbot
-    // snaps back to its reasoning-OFF ship default, so nothing is checked.
-    await waitFor(() => expect(checkedNow()).toBe(0));
-    expect(screen.getByTestId("chatbot-reasoning-toggle").checked).toBe(false);
+    // Post-reset: the chatbot snaps back to its reasoning-OFF ship default;
+    // insights is the one ship-default stage with reasoning ON.
+    await waitFor(() =>
+      expect(screen.getByTestId("chatbot-reasoning-toggle").checked).toBe(false));
+    expect(checkedNow()).toBe(1);
     expect(screen.getByTestId("chatbot-model-select").value).toBe("glm-5-3");
   });
 });

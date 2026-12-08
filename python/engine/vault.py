@@ -18,8 +18,10 @@ Four concerns, four sections:
   ``jobs/<type>/`` stay the detailed per-job record.
 - THE VAULT DIR — ``~/.basevault/vault/`` (env ``BASEVAULT_VAULT_DIR``;
   distinct from ``BASEVAULT_VAULT_ROOT``, the Obsidian export root):
-  per-file (``file-<basename>/``, `` (2)`` on collisions, keyed by a
-  ``.source.json`` marker) and per-set (``set-<id>/``) most-recent
+  per-file (``file-<key>/``, found by a ``.source.json`` marker; the key
+  is the file's name, `` (2)`` before the suffix for a different file with
+  the same name, and every record of the file carries it as ``file_id``)
+  and per-set (``set-<id>/``) most-recent
   state, stage artifacts in the job run format so the app loads them
   like a run. Jobs publish here at end of stages, replace-wholesale.
 - LIVE PER-SET VECTOR DBS — ``<vault>/set-<id>/vectors.db``, derived
@@ -38,6 +40,7 @@ stability), deliberately NOT part of the substrate.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -256,6 +259,9 @@ def vault_dir() -> Path:
     return resolve_root("BASEVAULT_VAULT_DIR", Path.home() / ".basevault" / "vault")
 
 
+_FILE_DIR_PREFIX = "file-"
+
+
 def _read_source(d: Path) -> str | None:
     try:
         return json.loads((d / _SOURCE_MARKER).read_text(
@@ -264,31 +270,130 @@ def _read_source(d: Path) -> str | None:
         return None
 
 
-def file_state_dir(source_path: str, create: bool = True) -> Path | None:
-    """The per-file dir for `source_path`, keyed by the ``.source.json``
-    marker (stable across republishes). First allocation takes
-    ``file-<basename>``; a DIFFERENT source with the same basename gets
-    ``file-<basename> (2)``, ``(3)``, … With ``create=False`` returns
-    the existing dir or None."""
-    source_path = str(Path(source_path).expanduser())
-    root = vault_dir()
-    base = f"file-{Path(source_path).name}"
-    for d in sorted(root.glob("file-*")):
+def file_key(d: Path) -> str:
+    """The key a loaded file's records carry as their ``file_id`` (vector
+    rows, ``documents/<key>.md``, chunk ids, fact evidence), for its dir
+    ``d``: the dir's name, so unique per file."""
+    return d.name[len(_FILE_DIR_PREFIX):]
+
+
+def holds(keys: set[str], key: str) -> bool:
+    """Whether the document key ``key`` is one of ``keys`` or one a file
+    keyed by one of them could derive (an archive member, a Day One year)."""
+    from engine.replace import _claims
+    return any(_claims(key, k, {k}) for k in keys)
+
+
+def other_keys(d: Path) -> dict[str, str]:
+    """The keys the loaded files other than the one in dir ``d`` hold, with
+    each one's source: its key, and the keys its published state derives
+    (archive members, Day One years). A file's bare name is not one of
+    them: two same-name files loaded by an older release both published
+    it, and the file it is the key of reloads onto it."""
+    from engine.replace import _published_fids
+    out: dict[str, str] = {}
+    for x in vault_dir().glob(f"{_FILE_DIR_PREFIX}*"):
+        if not x.is_dir() or x == d or not (src := _read_source(x)):
+            continue
+        out[file_key(x)] = src
+        for name in ("stages", "stages-new"):
+            if (x / name).is_dir():
+                for f in _published_fids(x / name):
+                    if f != Path(src).name:
+                        out.setdefault(f, src)
+    return out
+
+
+def held_keys(but: Path | None = None) -> set[str]:
+    """Every document key the loaded files hold, except the file in dir
+    ``but``: each one's key and the keys its published state records."""
+    from engine.replace import _published_fids
+    out: set[str] = set()
+    for d in vault_dir().glob(f"{_FILE_DIR_PREFIX}*"):
+        if not d.is_dir() or d == but:
+            continue
+        out.add(file_key(d))
+        for name in ("stages", "stages-new"):
+            if (d / name).is_dir():
+                out.update(_published_fids(d / name))
+    return out
+
+
+def _distinct(sql: str, arg: str) -> set[str]:
+    out: set[str] = set()
+    for p in sorted(vault_dir().glob("set-*/vectors.db")):
+        with VectorStore(p) as store:
+            out.update(r[0] for r in store.conn.execute(sql, (arg,)))
+    return out
+
+
+def row_sources(file_id: str) -> set[str]:
+    """The sources of the live rows keyed ``file_id``, across every set db
+    (rows that name no source, such as facts, aside)."""
+    return _distinct("SELECT DISTINCT source_ref FROM records "
+                     "WHERE file_id = ? AND source_ref != ''", file_id)
+
+
+def source_file_ids(source_path: str) -> set[str]:
+    """The keys of the live rows whose source is ``source_path``."""
+    return _distinct("SELECT DISTINCT file_id FROM records "
+                     "WHERE source_ref = ? AND file_id != ''", source_path)
+
+
+def file_published(source_path: str) -> bool:
+    """Whether the file has published ingestion output. Its dir alone says
+    nothing: the dir is allocated when its first job starts, before the
+    file is read."""
+    d = file_state_dir(source_path, create=False)
+    return d is not None and any(
+        (d / name).is_dir() for name in ("stages", "stages-new"))
+
+
+def _find_file_dir(root: Path, source_path: str) -> Path | None:
+    for d in sorted(root.glob(f"{_FILE_DIR_PREFIX}*")):
         if d.is_dir() and _read_source(d) == source_path:
             return d
-    if not create:
-        return None
-    n = 1
-    while True:
-        cand = root / (base if n == 1 else f"{base} ({n})")
-        if not cand.exists():
-            break
-        n += 1
-    cand.mkdir(parents=True, exist_ok=True)
-    (cand / _SOURCE_MARKER).write_text(
-        json.dumps({"source_path": source_path}, indent=2),
-        encoding="utf-8")
-    return cand
+    return None
+
+
+def file_state_dir(source_path: str, create: bool = True) -> Path | None:
+    """The per-file dir for `source_path`, found by its ``.source.json``
+    marker (stable across republishes). Allocated as ``file-<key>``: the
+    first file with a name takes the name as its key, a DIFFERENT file with
+    the same name ``<stem> (2)<suffix>``, then ``(3)``, … (the suffix stays
+    last, so the keys derived from it keep their form). A key that could
+    be, or derive, one another loaded file holds is skipped too. With
+    ``create=False`` returns the existing dir or None."""
+    source_path = str(Path(source_path).expanduser())
+    root = vault_dir()
+    d = _find_file_dir(root, source_path)
+    if d is not None or not create:
+        return d
+    # Two same-name files added together allocate in parallel jobs: each
+    # must get its own dir, and one file never two.
+    with posix_file_lock(root / ".file-dirs.lock"):
+        d = _find_file_dir(root, source_path)
+        if d is not None:
+            return d
+        name = Path(source_path).name
+        stem, suffix = Path(name).stem, Path(name).suffix
+        held = held_keys()
+        n = 1
+        while True:
+            key = name if n == 1 else f"{stem} ({n}){suffix}"
+            if holds(held, key) or any(holds({key}, k) for k in held):
+                n += 1
+                continue
+            d = root / f"{_FILE_DIR_PREFIX}{key}"
+            try:
+                d.mkdir(parents=True)
+                break
+            except FileExistsError:
+                n += 1
+        (d / _SOURCE_MARKER).write_text(
+            json.dumps({"source_path": source_path}, indent=2),
+            encoding="utf-8")
+        return d
 
 
 def set_state_dir(set_id: str) -> Path:
@@ -600,9 +705,19 @@ def replace_file_rows(
                 f"got file_id={r.file_id!r} set_id={r.set_id!r} for "
                 f"{r.kind}/{r.record_id} (expected file_id={file_id!r}, no set_id)"
             )
+    # A set numbers its items on its own pages (``stamp_set_numbers`` at
+    # each consolidation); the file's own number would be wrong here.
+    records = [_without_number(r) for r in records]
     with VectorStore(set_db_path(set_id), dim=dim) as store:
         store.delete_file_rows(file_id)
         store.add(records, vectors)
+
+
+def _without_number(r: StoredRecord) -> StoredRecord:
+    if "number" not in r.extra and "numbers" not in r.extra:
+        return r
+    return dataclasses.replace(
+        r, extra={k: v for k, v in r.extra.items() if k not in ("number", "numbers")})
 
 
 def propagate_file(
@@ -662,6 +777,63 @@ def wipe_set_kind(set_id: str, kind: str, dim: int | None = None) -> int:
         store.conn.execute("DELETE FROM records WHERE kind = ?", (kind,))
         store.conn.commit()
     return len(rowids)
+
+
+def stamp_set_numbers(set_id: str, numbers: dict, dim: int | None = None) -> int:
+    """Give every fact, pattern, insight and action row in one set db the
+    number its item has on the set's pages now (``item_numbers``), and
+    clear it from rows whose item isn't shown there. Rewrites row
+    metadata only: vectors stay as they are. Returns rows changed."""
+    from engine.item_numbers import ITEM_KINDS, fact_pages, record_number_key
+
+    p = set_db_path(set_id)
+    if not p.exists():
+        return 0
+    kwargs = {"dim": dim} if dim is not None else {}
+    changed = 0
+    pages = fact_pages(numbers)
+    with VectorStore(p, **kwargs) as store:
+        conn = store.conn
+        # Take the write lock before reading, so no other writer can
+        # replace a row (and hand its rowid to a new one) between the
+        # read and the update. The update also changes only ``number``
+        # (and a fact's ``numbers``, its number on each of its pages), and
+        # only while the row still holds the item it was read as.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            marks = ",".join("?" * len(ITEM_KINDS))
+            rows = conn.execute(
+                f"SELECT rowid, kind, topic, extra_json FROM records "
+                f"WHERE kind IN ({marks})", ITEM_KINDS,
+            ).fetchall()
+            for rowid, kind, topic, extra_json in rows:
+                extra = json.loads(extra_json or "{}")
+                key = record_number_key(
+                    StoredRecord(kind=kind, record_id="", text="", topic=topic,
+                                 extra=extra))
+                n = numbers.get(key)
+                m = pages.get(key[2]) if key and kind == "fact" else None
+                if extra.get("number") == n and extra.get("numbers") == m:
+                    continue
+                expr = "json_remove(extra_json, '$.number', '$.numbers')"
+                params: list = []
+                if n is not None:
+                    expr = f"json_set({expr}, '$.number', ?)"
+                    params.append(n)
+                if m:
+                    expr = f"json_set({expr}, '$.numbers', json(?))"
+                    params.append(json.dumps(m, ensure_ascii=False))
+                cur = conn.execute(
+                    f"UPDATE records SET extra_json = {expr} "
+                    f"WHERE rowid = ? AND kind = ? "
+                    f"AND json_extract(extra_json, '$.{kind}_id') IS ?",
+                    params + [rowid, kind, key[2] if key else None])
+                changed += cur.rowcount
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    return changed
 
 
 def set_has_kind(set_id: str, kind: str) -> bool:

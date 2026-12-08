@@ -1304,8 +1304,6 @@ def _item_from_dict(it: dict):
         confidence=it.get("confidence", 1.0),
         fact_id=it.get("id"),
         extracted_at=it.get("extracted_at"),
-        invalidated_at=it.get("invalidated_at"),
-        invalidated_by=it.get("invalidated_by"),
         lineage=it.get("lineage", "new"),
         relation_candidate=it.get("relation_candidate"),
     )
@@ -1420,6 +1418,7 @@ def _load_facts_by_topic(run_dir: Path):
     """Reconstruct facts_by_topic from the per-topic JSONL bucket files
     under stages/03-extraction/facts/. Returns dict[str, list[ExtractedItem]].
     Used on resume from stages downstream of extraction."""
+    from engine.incremental import no_longer_supported
 
     facts_dir = run_dir / "stages" / "03-extraction" / "facts"
     result: dict[str, list] = {}
@@ -1436,10 +1435,7 @@ def _load_facts_by_topic(run_dir: Path):
                 it = json.loads(line)
             except (json.JSONDecodeError, ValueError):
                 continue
-            # Superseded facts stay in the buckets (point-in-time
-            # history) but never re-enter the live set — the resume
-            # path must match what a fresh run's state carried.
-            if it.get("invalidated_at"):
+            if no_longer_supported(it):
                 continue
             items.append(_item_from_dict(it))
         result[topic] = items
@@ -1635,16 +1631,11 @@ def _serialize_fact_dict(it) -> dict:
         "affect": it.affect,
         "tags": it.tags,
         "confidence": it.confidence,
-        # Identity + bi-temporal (see schema.ExtractedItem — occurred_at
-        # is the contradiction-override key; extracted_at is audit/
-        # tiebreak only): id/mint-time persist verbatim across carries;
-        # invalidated_at/_by are stamped by revalidation at extraction
-        # entry (a candidate the LLM did not revalidate) and by
-        # coherence supersession — never cleared.
+        # Identity (see schema.ExtractedItem — occurred_at is the
+        # contradiction-override key; extracted_at is audit/tiebreak
+        # only): id/mint-time persist verbatim across carries.
         "id": it.fact_id,
         "extracted_at": it.extracted_at,
-        "invalidated_at": it.invalidated_at,
-        "invalidated_by": it.invalidated_by,
         # Per-run incremental lineage (new | same | altered) — audit-only.
         "lineage": getattr(it, "lineage", "new"),
         "relation_candidate": it.relation_candidate,
@@ -1670,8 +1661,11 @@ def _estimate_per_stage(ctx, docs_list) -> dict[str, int]:
         chunk_cap=max(1, chunk_cap_for_stage(ctx.mode, "extract")),
         n_topics=max(1, len(_topics_for_run())),
     )
-    est = estimate_pipeline(stats, is_local=(ctx.extras["mode_str"] == "local"))
+    est = estimate_pipeline(stats)
     out = dict(est.calls_per_stage)
+    # Timeprop packs these same splits into its calls.
+    from engine.phases.timeprop import timeprop_batches
+    out["timeprop"] = max(1, len(timeprop_batches(list(docs_list))))
     # No `vision` row when no images (#115 acceptance criterion).
     if out.get("vision", 0) <= 0:
         out.pop("vision", None)
@@ -1710,24 +1704,14 @@ def extraction_stage_hooks(ctx, stop_run):
         append every item to its TOPIC.jsonl bucket(s) and every entity
         mention to its per-entity JSONL bucket. (The per-call record is
         PHASE output — "extract_calls" in state.)"""
-        from uuid import uuid4
-
-        from engine.common.dates import now_iso_z
         from engine.schema import _slugify as _entity_slug
         for it in items:
-            # Mint identity ONCE, at first persistence — carried and
-            # revalidated facts arrive with ids and keep them.
-            if it.fact_id is None:
-                it.fact_id = f"fact-{uuid4().hex[:12]}"
-                it.extracted_at = now_iso_z()
+            # Every item arrives with its id: a new fact gets it when the
+            # extraction response is parsed; carried and revalidated facts
+            # keep theirs.
             d = _serialize_fact_dict(it)
             for topic in it.topics:
                 _append_fact_jsonl(facts_dir / f"{topic}.jsonl", d)
-            # A superseded fact keeps its bucket line (point-in-time
-            # history) but streams no entity mentions — it is not
-            # part of the live world downstream stages summarize.
-            if it.invalidated_at:
-                continue
             for ref in it.entities:
                 name = (ref.entity.name or "").strip()
                 if not name:
@@ -1797,7 +1781,6 @@ def extraction_stage_hooks(ctx, stop_run):
         if per_stage.get("vision", 0) > 0:
             ctx.progress_tracker.mark_stage_finished("vision")
         revised_total = sum(per_stage.values())
-        ctx.emit_total(revised_total)
         ctx.log_write(
             f"Revised estimate: {revised_total} LLM calls expected "
             f"(per stage: {per_stage})"
@@ -1866,7 +1849,6 @@ def extraction_stage_hooks(ctx, stop_run):
                 "extract",
                 ctx.extras.get("stage_model_map", {}).get("extract", "?"),
                 len(out_state["docs"]))
-            ctx.emit_total(ctx.progress_tracker.compute_pipeline_total_calls())
         _carry_reused(out_state)
         _triage_dirty(out_state)
 
@@ -1916,10 +1898,7 @@ def extraction_stage_hooks(ctx, stop_run):
                     except (json.JSONDecodeError, ValueError):
                         continue
                     # A multi-topic fact is one line PER topic bucket
-                    # but ONE item; superseded history stays in the
-                    # buckets without re-entering the live set.
-                    if obj.get("invalidated_at"):
-                        continue
+                    # but ONE item.
                     if obj.get("id"):
                         if obj["id"] in seen_ids:
                             continue
@@ -1939,29 +1918,13 @@ def extraction_stage_hooks(ctx, stop_run):
             f"{len(out_state['extract_calls'])} extraction record(s)"
         )
 
-    def _ghost_deleted(deleted: list[dict]) -> None:
-        """Bi-temporal delete (spec § Incremental Updates): a fact whose
-        every quote was fully removed is stamped invalidated in THIS job
-        and written to its topic files as history only — never a live
-        item, never carried into future jobs. Deterministic, so it lands
-        at the preflight (no LLM)."""
-        if not deleted:
-            return
-        from engine.common.dates import now_iso_z
-        stamp = now_iso_z()
-        for obj in deleted:
-            obj["invalidated_at"] = stamp
-            obj.setdefault("invalidated_by", None)
-            for topic in (obj.get("topics") or []):
-                _append_fact_jsonl(facts_dir / f"{topic}.jsonl", obj)
-
     def _triage_dirty(out_state: dict) -> None:
         """Deterministic triage over the dirty work list (spec §
         Incremental Updates). Classifies each prior fact of a changed
         document (``triage_dirty_facts``): SAME + ALTERED become the
         per-split revalidation payload the LLM phase adjudicates
-        (materialization DEFERRED — an invalidated fact must never be
-        written live), and DELETED facts are ghosted here and now."""
+        (materialization DEFERRED — a fact the model rejects must never
+        be written), and DELETED facts are not written at all."""
         from engine.incremental import triage_dirty_facts
         prior = out_state.get("prior_state") or {}
         docs_dirty = out_state.get("docs") or []
@@ -1978,8 +1941,7 @@ def extraction_stage_hooks(ctx, stop_run):
             dirty_fids, out_state.get("reuse_remap") or {},
             set(out_state.get("reused_fids") or []),
             prior.get("facts_dirs", []), new_by_fid)
-        _ghost_deleted(deleted)
-        # Delta synthesis (item 4): a deleted fact is ghosted OUT of
+        # Delta synthesis (item 4): a deleted fact is not in
         # facts_by_topic, so the new/altered-only affectedness check can't
         # see it — a pattern/entity whose only change is a deleted supporting
         # fact would otherwise be carried verbatim (stale grounding). Surface
@@ -2028,8 +1990,8 @@ def extraction_stage_hooks(ctx, stop_run):
         if n_same or n_alt or deleted:
             ctx.log_write(
                 f"Triage: {n_same} unchanged + {n_alt} altered prior "
-                f"fact(s) → LLM revalidation; {len(deleted)} deleted "
-                f"fact(s) ghosted"
+                f"fact(s) → LLM revalidation; {len(deleted)} "
+                f"fact(s) deleted (quote gone)"
             )
 
     def _extract_llm_done(out_state: dict) -> None:
@@ -2052,18 +2014,11 @@ def extraction_stage_hooks(ctx, stop_run):
         per-topic JSONL in place by the SAME key the phase's in-memory
         assembly uses; then the phase-3 marker."""
         topic_counts: dict[str, int] = {}
-        # Per-category incremental lineage of the LIVE facts (new = freshly
+        # Per-category incremental lineage of the facts (new = freshly
         # extracted, same = carried unchanged, altered = re-grounded prior
         # fact). All "new" on a fresh/full run; surfaces the reuse mix on
         # an incremental run.
         lineage_by_topic: dict[str, dict] = {}
-        n_invalidated = 0
-        # Unique ghosted facts across ALL paths (evidence-removed deletes +
-        # revalidation-rejected + fail-closed) — a topic-fanned fact is one
-        # id in many buckets, so the record count (`n_invalidated`) oversells;
-        # the unique id count is the honest "how many facts died" figure the
-        # run log reports, comparable to the triage line's deleted count.
-        ghosted_ids: set[str] = set()
         for jsonl_path in sorted(facts_dir.glob("*.jsonl")):
             dicts = _parse_jsonl_facts_tolerant(jsonl_path)
             dicts.sort(key=_fact_sort_key)
@@ -2073,25 +2028,15 @@ def extraction_stage_hooks(ctx, stop_run):
                 encoding="utf-8",
             )
             tmp.replace(jsonl_path)
-            # `topics`/`total_facts` keep their pre-revalidation
-            # meaning — LIVE facts; superseded history is its own
-            # count, not a silent inflation of the live one.
-            dead = sum(1 for d in dicts if d.get("invalidated_at"))
-            n_invalidated += dead
-            for d in dicts:
-                if d.get("invalidated_at") and d.get("id"):
-                    ghosted_ids.add(d["id"])
-            live = [d for d in dicts if not d.get("invalidated_at")]
-            topic_counts[jsonl_path.stem] = len(live)
+            topic_counts[jsonl_path.stem] = len(dicts)
             lin = {"new": 0, "same": 0, "altered": 0}
-            for d in live:
+            for d in dicts:
                 lin[d.get("lineage") if d.get("lineage") in lin else "new"] += 1
             if lin["same"] or lin["altered"]:  # only when reuse happened
                 lineage_by_topic[jsonl_path.stem] = lin
         _marker2 = {
             "topics": topic_counts,
             "total_facts": sum(topic_counts.values()),
-            "invalidated_facts": n_invalidated,
         }
         if lineage_by_topic:
             _marker2["lineage_by_topic"] = lineage_by_topic
@@ -2099,14 +2044,6 @@ def extraction_stage_hooks(ctx, stop_run):
                 k: sum(v[k] for v in lineage_by_topic.values())
                 for k in ("new", "same", "altered")}
         ctx.dump("stages/03-extraction/phase_2_marker.json", _marker2)
-        # Run-visible TRUE ghost total — the triage line counts only
-        # evidence-removed deletes; this is every prior fact that died this
-        # run (deletes + revalidation-rejected + fail-closed), so a large
-        # deletion no longer looks tiny in the log.
-        if ghosted_ids:
-            ctx.log_write(
-                f"  {len(ghosted_ids)} prior fact(s) ghosted this run "
-                f"(all paths; {n_invalidated} across topics)")
 
     from kernel.enums import PhaseName as _PhaseName
     return {
@@ -2126,7 +2063,7 @@ def extraction_stage_hooks(ctx, stop_run):
     }
 
 _PIPELINE_STAGE_ORDER = (
-    "extract", "entities", "entities_dedupe", "patterns",
+    "timeprop", "extract", "entities", "entities_dedupe", "patterns",
     "insights", "actions", "embeddings",
 )
 
@@ -2188,7 +2125,6 @@ def load_extract_resume(ctx):
             _actual_calls_per_stage(ctx.run_dir),
             ctx.resume_from,
         ))
-        ctx.emit_total(ctx.progress_tracker.compute_pipeline_total_calls())
         ctx.log_write(
             f"Resume: pre-registered upcoming pipeline stages; "
             f"tracker total = "

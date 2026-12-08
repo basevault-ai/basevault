@@ -747,6 +747,191 @@ def test_dispatch_union_dedupes_by_kind_record_id(tmp_path, stub_embed):
     assert "topic:0" in rids and "topic:1" in rids and "topic:2" in rids
 
 
+def test_dispatch_and_accumulate_keep_two_files_rows_sharing_a_label(
+    tmp_path, stub_embed,
+):
+    """A vault db holds each file's fact rows under that file's own
+    `topic:i`, so two files can both hold `finance:0`. Both rows survive
+    the union, query-ranked and filter-only, and the turn's accumulator."""
+    from engine.chatbot_turn import _accumulate
+    with open_store(tmp_path / "vectors.db") as s:
+        _seed_store(s, [
+            (_make_record("fact", "finance:0", "rent paid", file_id="a.md"),
+             _unit(0.99, 0.01)),
+            (_make_record("fact", "finance:0", "refund received", file_id="b.md"),
+             _unit(0.98, 0.02)),
+        ])
+        for lookup in ({"query": "qA"}, {"entry_type": ["fact"]}):
+            out = chatbot_dispatch.dispatch(
+                t.validate_tool_call({"tool": "search", "lookups": [lookup]}), store=s)
+            assert sorted(r.record.file_id for r in out) == ["a.md", "b.md"]
+    acc = _accumulate(out[:1], out, cap=10)
+    assert sorted(r.record.file_id for r in acc) == ["a.md", "b.md"]
+
+
+def test_an_item_lookup_returns_exactly_the_numbered_entries(tmp_path, stub_embed):
+    """`item` resolves a typed label to the rows carrying that page
+    number: an insight or action by number, a fact or pattern by topic
+    and number, "<topic> N" to both kinds there. A fact filed under
+    several topics has one row, under one of them, and answers to its
+    number on each page it is on. Rows without a number never match, and
+    a label that names no number is dropped."""
+    def rec(kind, rid, text, topic="", number=None, numbers=None):
+        extra = {} if number is None else {"number": number}
+        if numbers:
+            extra["numbers"] = numbers
+        return _make_record(kind, rid, text, topic=topic, **extra)
+    rows = [
+        rec("insight", "critical:0", "insight two", number=2),
+        rec("insight", "cross_domain:0", "insight one", number=1),
+        rec("action", "0", "action two", number=2),
+        rec("fact", "finance:0", "finance fact three", topic="finance", number=3),
+        rec("pattern", "finance:0", "finance pattern three", topic="finance", number=3),
+        rec("fact", "work:0", "work fact three", topic="work", number=3),
+        rec("fact", "mental_health:0", "mh fact one", topic="mental_health", number=1),
+        rec("fact", "finance:9", "old row without a number", topic="finance"),
+        rec("fact", "work:1", "work and health fact", topic="work", number=1,
+            numbers={"work": 1, "health": 4}),
+        rec("fact", "health:0", "health fact one", topic="health", number=1,
+            numbers={"health": 1}),
+    ]
+    with open_store(tmp_path / "vectors.db") as s:
+        _seed_store(s, [(r, _unit(0.5 + i / 100, 0.5)) for i, r in enumerate(rows)])
+
+        def texts(*item):
+            call = t.validate_tool_call({"tool": "search", "lookups": [{"item": list(item)}]})
+            return sorted(r.record.text for r in chatbot_dispatch.dispatch(call, store=s))
+        assert texts("Insight 2") == ["insight two"]
+        assert texts("action 2") == ["action two"]
+        assert texts("Finance fact 3") == ["finance fact three"]
+        assert texts("finance 3") == ["finance fact three", "finance pattern three"]
+        assert texts("fact 3") == ["finance fact three", "work fact three"]
+        assert texts("Mental Health fact 1") == ["mh fact one"]
+        assert texts("Health fact 4") == ["work and health fact"]
+        assert texts("health 4") == ["work and health fact"]
+        assert texts("Work fact 1") == ["work and health fact"]
+        assert texts("Health fact 1") == ["health fact one"]
+        assert texts("Insight 2", "Action 2") == ["action two", "insight two"]
+        assert texts("Insight 9") == []
+        assert texts("insight two", "Insight 1") == ["insight one"]
+    with pytest.raises(t.ToolCallError):
+        t.validate_tool_call({"tool": "search", "lookups": [{"item": ["insight"]}]})
+    call = t.validate_tool_call({"tool": "search", "item": "Insight 5"})
+    lk = call.args["lookups"][0]
+    assert (lk.item, lk.items) == (("Insight 5",), ((("insight",), "", 5),))
+    assert lk.as_audit()["item"] == ["Insight 5"]
+    assert "Insight 5" in t.describe(call)
+
+
+def test_item_labels_that_name_no_page_number_never_reach_the_store(tmp_path, stub_embed):
+    """Labels whose number isn't a plain bounded decimal are dropped at
+    the tool boundary: alone, the lookup fails as an empty lookup (a
+    ToolCallError the turn handles); next to a good label, the good one
+    is looked up. A lookup reads at most MAX_ITEMS labels."""
+    for bad in (["Health fact \u00b2"], ["Insight 9223372036854775808"]):
+        with pytest.raises(t.ToolCallError):
+            t.validate_tool_call({"tool": "search", "lookups": [{"item": bad}]})
+    call = t.validate_tool_call({"tool": "search", "lookups": [
+        {"item": ["Health fact \u00b2", "Insight 9223372036854775808", "Insight 1"]}]})
+    assert call.args["lookups"][0].items == ((("insight",), "", 1),)
+    many = t.validate_tool_call({"tool": "search", "lookups": [
+        {"item": [f"Insight {i}" for i in range(1, 1101)]}]})
+    assert len(many.args["lookups"][0].items) == t.MAX_ITEMS
+    with open_store(tmp_path / "vectors.db") as s:
+        _seed_store(s, [(_make_record("insight", "cross_domain:0", "insight one", number=1),
+                         _unit(1.0, 0.0))])
+        assert [r.record.text for r in chatbot_dispatch.dispatch(many, store=s)] == ["insight one"]
+        assert [r.record.text for r in chatbot_dispatch.dispatch(call, store=s)] == ["insight one"]
+
+
+def test_an_item_asked_with_a_query_is_found_by_its_number_alone(tmp_path, stub_embed):
+    """A lookup that names an item by number finds it by number alone:
+    a query beside it is dropped, so the query's distance cutoff can't
+    drop the item. No lookup is added, so a separate item request in
+    the same call keeps its slot under any lookup cap."""
+    call = t.validate_tool_call({"tool": "search", "lookups": [
+        {"item": ["Health fact 4"], "query": "qA", "entry_type": ["fact"]}]})
+    assert [(lk.query, lk.items, lk.entry_type) for lk in call.args["lookups"]] == [
+        (None, ((("fact",), "health", 4),), ("fact",))]
+    two = t.validate_tool_call({"tool": "search", "lookups": [
+        {"item": ["Health fact 4"], "query": "qA"}, {"item": ["Insight 2"]}]}, max_lookups=2)
+    with open_store(tmp_path / "vectors.db") as s:
+        # Far from qA: a query alone would drop it.
+        _seed_store(s, [
+            (_make_record("fact", "health:3", "the numbered fact", topic="health", number=4),
+             _unit(0.0, 1.0)),
+            (_make_record("insight", "critical:0", "insight two", number=2), _unit(0.0, 1.0)),
+        ])
+        assert [r.record.text for r in chatbot_dispatch.dispatch(call, store=s)] == ["the numbered fact"]
+        assert sorted(r.record.text for r in chatbot_dispatch.dispatch(two, store=s)) == [
+            "insight two", "the numbered fact"]
+
+
+def test_a_fact_found_by_another_pages_number_is_labelled_as_on_that_page(tmp_path, stub_embed):
+    """A fact filed under Work and Health has one row, under Work. Asked
+    for as "Health fact 4", it reaches CONTEXT as Health fact 4, once;
+    asked for as "Work fact 1", or found by any other lookup, as Work
+    fact 1."""
+    from engine import chatbot
+    row = _make_record("fact", "work:0", "shared fact", topic="work", number=1,
+                       numbers={"work": 1, "health": 4})
+    with open_store(tmp_path / "vectors.db") as s:
+        _seed_store(s, [(row, _unit(1.0, 0.0))])
+
+        def lines(lookup):
+            call = t.validate_tool_call({"tool": "search", "lookups": [lookup]})
+            return [chatbot._context_line(i + 1, r)
+                    for i, r in enumerate(chatbot_dispatch.dispatch(call, store=s))]
+        assert lines({"item": ["Health fact 4"]}) == ["[1] Health fact 4 \u00b7 shared fact"]
+        assert lines({"item": ["health 4"]}) == ["[1] Health fact 4 \u00b7 shared fact"]
+        assert lines({"item": ["Work fact 1"]}) == ["[1] Work fact 1 \u00b7 shared fact"]
+        assert lines({"item": ["Work fact 1", "Health fact 4"]}) == ["[1] Work fact 1 \u00b7 shared fact"]
+        assert lines({"entry_type": ["fact"]}) == ["[1] Work fact 1 \u00b7 shared fact"]
+
+        # Found first by a broad lookup, then asked for by Health number in
+        # the same call: one bracket, labelled as asked.
+        call = t.validate_tool_call({"tool": "search", "lookups": [
+            {"entry_type": ["fact"]}, {"item": ["Health fact 4"]}]})
+        assert [chatbot._context_line(i + 1, r) for i, r in
+                enumerate(chatbot_dispatch.dispatch(call, store=s))] == [
+            "[1] Health fact 4 \u00b7 shared fact"]
+
+        # The same across hops: the row keeps its bracket from the first
+        # hop and takes the page the second hop asked by.
+        from engine.chatbot_turn import _accumulate
+        first = chatbot_dispatch.dispatch(
+            t.validate_tool_call({"tool": "search", "lookups": [{"entry_type": ["fact"]}]}), store=s)
+        second = chatbot_dispatch.dispatch(
+            t.validate_tool_call({"tool": "search", "lookups": [{"item": ["Health fact 4"]}]}), store=s)
+        acc = _accumulate(_accumulate([], first, 50), second, 50)
+        assert [chatbot._context_line(i + 1, r) for i, r in enumerate(acc)] == [
+            "[1] Health fact 4 \u00b7 shared fact"]
+
+        # The page last asked by wins, its own page included: Health then
+        # Work, in one call and across hops, reads Work fact 1.
+        call = t.validate_tool_call({"tool": "search", "lookups": [
+            {"item": ["Health fact 4"]}, {"item": ["Work fact 1"]}]})
+        assert [chatbot._context_line(i + 1, r) for i, r in
+                enumerate(chatbot_dispatch.dispatch(call, store=s))] == [
+            "[1] Work fact 1 \u00b7 shared fact"]
+        own = chatbot_dispatch.dispatch(
+            t.validate_tool_call({"tool": "search", "lookups": [{"item": ["Work fact 1"]}]}), store=s)
+        acc = _accumulate(_accumulate([], second, 50), own, 50)
+        assert [chatbot._context_line(i + 1, r) for i, r in enumerate(acc)] == [
+            "[1] Work fact 1 \u00b7 shared fact"]
+
+        # At the cap: a new row is not admitted, and a later hit still
+        # relabels the row it already holds.
+        from engine.retrieval import RetrievedRecord
+        held = list(first) + [
+            RetrievedRecord(_make_record("fact", f"other:{i}", f"other {i}"), 0.0, None)
+            for i in range(49)]
+        new_row = RetrievedRecord(_make_record("fact", "new:0", "new row"), 0.0, None)
+        acc = _accumulate(held, [new_row] + list(second), 50)
+        assert len(acc) == 50
+        assert chatbot._context_line(1, acc[0]) == "[1] Health fact 4 \u00b7 shared fact"
+
+
 def test_dispatch_union_mixed_query_and_filter_only_tiers(
     tmp_path, stub_embed,
 ):
@@ -817,6 +1002,28 @@ def test_dispatch_filter_only_orders_by_stage_rank(tmp_path, stub_embed):
     kinds = [r.record.kind for r in out]
     # action < pattern < fact < chunk per the addendum's stage rank.
     assert kinds == ["action", "pattern", "fact", "chunk"]
+
+
+def test_dispatch_filter_only_reaches_matches_stored_after_the_pool(tmp_path, stub_embed):
+    """More chunks match than the pool holds, and a fact and a pattern
+    that match were stored after them. They still reach the lookup's
+    result: the pool is cut after ordering by stage, not by insertion."""
+    n = chatbot_dispatch.MAX_TOTAL_RESULTS + 10
+    with open_store(tmp_path / "vectors.db") as s:
+        _seed_store(s, [
+            (_make_record("chunk", f"f@{i}", "the lobster dinner", file_date="2024-01-01"),
+             _unit(1.0, 0.0)) for i in range(n)
+        ] + [
+            (_make_record("fact", "topic:0", "a lobster at dinner", file_date="2024-01-01"),
+             _unit(0.0, 1.0)),
+            (_make_record("pattern", "topic:0", "lobster dinners", mention_count=2),
+             _unit(0.5, 0.5)),
+        ])
+        call = t.validate_tool_call({
+            "tool": "search", "lookups": [{"exact_match": ["lobster"]}],
+        })
+        out = chatbot_dispatch.dispatch(call, store=s)
+    assert [r.record.kind for r in out][:3] == ["pattern", "fact", "chunk"]
 
 
 def test_dispatch_filter_only_action_salience_by_index(tmp_path, stub_embed):

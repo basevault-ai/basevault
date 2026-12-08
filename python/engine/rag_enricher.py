@@ -860,7 +860,29 @@ def build_chunk_display(chunk: RagChunk) -> str:
     # Pad to a blank line before the body only when there's no Section line
     # already providing the separator.
     sep = "\n" if chunk.section_path else "\n\n"
-    return f"Source: {chunk.file_id}{sep}" + body
+    return f"Source: {display_file_id(chunk.file_id, chunk.source_path)}{sep}" + body
+
+
+def display_file_id(file_id: str, source_path: str) -> str:
+    """``file_id`` of a record of the file at ``source_path``, as the person
+    knows it. The key a second file with the same name is given
+    (``notes (2).md``, or ``notes.md (2)`` from before keys were per file)
+    is internal: it, an archive member of it (``::``) and a Day One year of
+    it read with the file's own name."""
+    if not source_path:
+        return file_id
+    name = source_path.rsplit("/", 1)[-1]
+    stem, dot, ext = name.rpartition(".")
+    stem, suffix = (stem, dot + ext) if stem else (name, "")
+    s, x, y = re.escape(stem), re.escape(suffix), r"(\d+|undated)"
+    key = rf"(?:{s} \(\d+\){x}|{re.escape(name)} \(\d+\))"
+    if m := re.fullmatch(rf"{key}(::.*)?", file_id, re.S):
+        return name + (m[1] or "")
+    # Day One journals, the only files split by year, are JSON.
+    if suffix.lower() == ".json" and (m := re.fullmatch(
+            rf"{s} \(\d+\)-{y}{x}|{s}-{y}{x} \(\d+\)", file_id)):
+        return f"{stem}-{m[1] or m[2]}{suffix}"
+    return file_id
 
 
 def build_fact_display(
@@ -1137,7 +1159,7 @@ def build_document_text(doc: "Document", view: GraphView, max_chars: int) -> str
     lets a dense query about a file by name or topic land on the document
     record directly."""
     file_id = _document_file_id(doc)
-    head = f"File: {file_id}"
+    head = f"File: {display_file_id(file_id, doc.source_path)}"
     if doc.date:
         head += f" | {doc.date}"
     n_chunks = len(view.rag_chunks_by_file_id.get(file_id, []))
@@ -1174,7 +1196,7 @@ def build_document_display(doc: "Document", view: GraphView, max_chars: int) -> 
     n_chunks = len(view.rag_chunks_by_file_id.get(file_id, []))
 
     def render(title, outline, omitted, summaries) -> str:
-        lines: list[str] = [f"File: {file_id}"]
+        lines: list[str] = [f"File: {display_file_id(file_id, doc.source_path)}"]
         if doc.date:
             lines.append(f"Date: {doc.date}")
         if title:

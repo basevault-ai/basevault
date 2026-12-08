@@ -163,7 +163,21 @@ def run_fast_ingest_segment(paths: list[str], mode: Mode, run_dir,
     _emit({"stage": "ingestion", "job_type": JOB_TYPE, "files": len(paths)})
     docs = []
     for p in paths:
-        docs.extend(ingest(p, vision_mode=mode))
+        # The file's key, allocated with its vault dir before any record
+        # carries it.
+        d = sets_store.file_state_dir(p) if Path(p).is_file() else None
+        file_docs = ingest(p, vision_mode=mode,
+                           file_id=sets_store.file_key(d) if d else None)
+        # Files loaded by an older release can hold keys this file's
+        # records would take: never write over another file's records.
+        others = sets_store.other_keys(d) if d else {}
+        taken = sorted({x.file_id for x in file_docs} & others.keys())
+        if taken:
+            raise ValueError(
+                f"{Path(p).name} would replace the records of "
+                f"{others[taken[0]]}: remove one of the two files and add "
+                f"it again")
+        docs.extend(file_docs)
     # Pre-vision pass: stamps each doc's origin_char (the rag_chunker
     # offset base) BEFORE embedding, and writes the .md bodies. Image
     # docs are still _pending_vision here, so their bodies land EMPTY —
@@ -392,7 +406,7 @@ def staged_files_needing_ingest() -> list[str]:
         job = jobs_tracker.current_job_for_file(x, kind=JOB_TYPE)
         if job is None or not run_dir_for(JOB_TYPE, job).exists():
             return True
-        if sets_store.file_state_dir(x, create=False) is None:
+        if not sets_store.file_published(x):
             # Vault data missing → rebuild, unless the file was read and
             # held nothing: then there never was any (a read that failed
             # fails its job, so it has no completed one and is retried).
@@ -430,14 +444,16 @@ def delete_file(file_ref: str) -> dict:
     membership out of every config set. The files manifest is
     deliberately untouched; job dirs stay on disk (immutable record)."""
     import json
-    from pathlib import Path
 
     from engine import job_ledger as jobs_tracker
     from engine import vault as sets_store
     from engine.common.store_roots import run_dir_for
     from engine.vault import remove_file
 
-    file_ids = {Path(file_ref).name}
+    # Never the bare name: another loaded file may share it.
+    state = sets_store.file_state_dir(file_ref, create=False)
+    file_ids: set[str] = set()
+    named = {sets_store.file_key(state)} if state is not None else set()
     job = jobs_tracker.current_job_for_file(file_ref, kind=JOB_TYPE)
     if job is not None:
         marker = (run_dir_for(JOB_TYPE, job) / "stages" / "00-ingestion"
@@ -445,11 +461,19 @@ def delete_file(file_ref: str) -> dict:
         try:
             docs = json.loads(marker.read_text(encoding="utf-8")) \
                 .get("documents", [])
-            file_ids |= {d["file_id"] for d in docs
-                         if d.get("file_id")
-                         and d.get("source_path") == file_ref}
+            named |= {d["file_id"] for d in docs
+                      if d.get("file_id")
+                      and d.get("source_path") == file_ref}
         except (OSError, json.JSONDecodeError, ValueError, KeyError):
             pass
+    # And the keys its rows carry: a reload under a new key leaves the old
+    # key's rows. A key another loaded file holds (files loaded by an older
+    # release can share one) goes only when this file wrote its rows.
+    named |= sets_store.source_file_ids(file_ref)
+    held = sets_store.held_keys(but=state) if named else set()
+    file_ids |= {f for f in named
+                 if not sets_store.holds(held, f)
+                 or sets_store.row_sources(f) == {file_ref}}
     removed = sum(remove_file(fid) for fid in sorted(file_ids))
     sets_left = sets_store.remove_everywhere(file_ref)
     # Remove the canonical state dir FIRST — a delete must never leave stale

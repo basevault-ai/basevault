@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import pytest
 
-from engine.progress import ProgressTracker
+from engine.progress import ProgressTracker, _dispatch_gap_seconds
 
 
 # ── (i) in-flight stage < 100% ─────────────────────────────────────
@@ -34,7 +34,7 @@ def test_inflight_stage_estimate_grows_past_actuals():
     t.register_stage("entities", "m", 10)
     t.mark_stage_started("extract")
     for _ in range(56):
-        t.record_call("extract", 1.0, completion_tokens=10)
+        t.record_call("extract", 1.0)
         s = t._stages["extract"]
         assert s.est_calls > s.completed_calls, (
             f"in-flight extract est {s.est_calls} <= completed "
@@ -56,7 +56,7 @@ def test_pipeline_total_dominates_completed_through_overrunning_stages():
     for stage, n in actual.items():
         t.mark_stage_started(stage)
         for _ in range(n):
-            t.record_call(stage, 0.5, completion_tokens=1)
+            t.record_call(stage, 0.5)
             snap = t.snapshot()
             assert snap["completed_calls_pipeline"] < snap["total_calls_pipeline"], (
                 f"{stage}: completed {snap['completed_calls_pipeline']} >= "
@@ -728,21 +728,22 @@ def test_every_expected_row_is_one_a_call_credits():
 # ── the time remaining prices only planned work ───────────────────────
 
 
-def test_a_stage_past_its_plan_prices_one_call():
+def test_a_stage_past_its_plan_prices_its_last_round():
     """Extract planned at 8 makes 27 calls (more splits, halve retries).
-    While it runs it has a call left, so it reads one call's time, not
-    0 s, which the row showed as "taking longer than estimated" at once."""
+    While it runs it has a call left, a last round on 16 lanes, so it
+    reads two calls' time, not 0 s, which the row showed as "taking
+    longer than estimated" at once."""
     t = ProgressTracker(
-        historical_durations={("extract", "m"): [(30.0, 0)] * 5})
+        historical_durations={("extract", "m"): [30.0] * 5})
     t.register_stage("extract", "m", 8)
     t.mark_stage_started("extract")
     for _ in range(8):
         t.record_call("extract", 30.0)
-    assert t.compute_total_eta_seconds() == pytest.approx(30.0)
+    assert t.compute_total_eta_seconds() == pytest.approx(60.0)
     for _ in range(19):
         t.record_call("extract", 30.0)
         snap = t.snapshot()
-        assert snap["eta_seconds"] == pytest.approx(30.0)
+        assert snap["eta_seconds"] == pytest.approx(60.0)
         assert snap["completed_calls_pipeline"] < snap["total_calls_pipeline"]
     t.mark_stage_finished("extract")
     assert t.compute_total_eta_seconds() == 0.0
@@ -751,12 +752,14 @@ def test_a_stage_past_its_plan_prices_one_call():
 def test_stage_within_its_plan_prices_the_calls_left():
     t = ProgressTracker(
         parallelism_per_stage={"extract": 1},
-        historical_durations={("extract", "m"): [(30.0, 0)] * 5})
+        historical_durations={("extract", "m"): [30.0] * 5})
     t.register_stage("extract", "m", 8)
     t.mark_stage_started("extract")
     for _ in range(5):
         t.record_call("extract", 30.0)
-    assert t.compute_total_eta_seconds() == pytest.approx(90.0)
+    # Three calls left, one after another, one dispatch gap apart.
+    assert t.compute_total_eta_seconds() == pytest.approx(
+        90.0 + 2 * _dispatch_gap_seconds("m", local=False))
     t.record_call("extract", 30.0)
     t.record_call("extract", 30.0)
     t.record_call("extract", 30.0)
@@ -852,3 +855,44 @@ def test_embeddings_time_uses_the_runs_own_model(tmp_path):
     hooks["on_embed_planned"](_Plan(64))
     assert t._stages["embeddings"].model == local
 
+
+
+def test_entities_are_planned_at_their_packed_batches_plus_dedupe():
+    """At the grouping boundary the packed batches are known: the entities
+    row is one call per batch plus the dedupe call."""
+    from kernel.enums import PhaseName
+
+    from engine.phases.entities import entities_stage_hooks
+
+    planned = []
+
+    class _Ctx:
+        def log_stage(self, *a): pass
+        def emit(self): pass
+        def reemit_total(self, n): planned.append(n)
+
+    hooks = entities_stage_hooks(_Ctx(), get_facts=lambda: {})
+    hooks["on_stage_done"][PhaseName.ENTITY_GROUPING](
+        {"batches": [["a"], ["b", "c"], ["d"]], "facts_by_topic": {"x": [1] * 500}})
+    assert planned == [4]
+
+
+def test_a_splitterless_full_job_plans_timeprop_from_its_splits(monkeypatch, tmp_path):
+    """The app's full job loads its splits driver-side, with no splitter
+    phase: timeprop is replanned there at its packed batches, before its
+    first call. The pre-scan guessed 5; 12 thin splits pack into 3."""
+    from engine.jobs import pipeline_job_driver as drv
+    from engine.schema import Document, SourceType
+
+    splits = [Document(id=f"f::split_{i:02d}", source_path="f", file_id="f",
+                       source_type=SourceType.MD_FILE, content="x")
+              for i in range(12)]
+    monkeypatch.setattr("engine.phases.ingestion_splitter.compute_stage0",
+                        lambda state: {**state, "docs": splits})
+    monkeypatch.setattr("engine.tokens.count_tokens", lambda s: 100)
+    ctx, t = _restricted_ctx(tmp_path, _full_job_stages(monkeypatch, False))
+    t.register_stage("timeprop", "m", 5)
+    initial = {"all_docs": ["raw"]}
+    drv._driver_stage0(ctx, initial)
+    assert initial["docs"] == splits
+    assert t._stages["timeprop"].planned_calls == 3

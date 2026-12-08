@@ -44,6 +44,7 @@ from typing import Any, Callable, override
 from kernel.abstractions import LlmCall, LlmHook, LlmResponse
 from kernel.enums import LlmStatus, PhaseName, RetryType
 
+from engine.common.repeat_guard import stop_status
 from engine.common.dates import (
     now_human_local as _now_human_local,
     now_iso_z_ms as _now_iso_utc,
@@ -814,7 +815,7 @@ def emit_cycle_event(
         "cycle_cancelled", "cycle_error",
         "entities_decision",
         # progress_tick — runner emits one per `_emit()` call (LLM-call
-        # boundaries + stage transitions). Carries bar_position /
+        # boundaries + stage transitions). Carries completed /
         # eta_seconds / total / stage so the Tauri runs-list can
         # surface progress on stages that don't fan out begin/end
         # events fast enough (insights / actions are single-call —
@@ -1558,6 +1559,8 @@ def finalize_stat_record(
     # (non-kernel callers, tests) so those end lines stay unchanged.
     if rec.get("llm_status"):
         end_payload["llm_status"] = rec["llm_status"]
+    if rec.get("repeat_guard"):
+        end_payload["repeat_guard"] = True
     _append_event_jsonl("end", end_payload, state=st)
 
 # The stat-record fields a post-stream failure can stamp. Mirrors
@@ -2391,6 +2394,10 @@ class KernelTelemetryHook(LlmHook):
             # retry.classify_bucket.
             if response.status is not None:
                 rec["llm_status"] = response.status.name
+            # A repeat-guard stop is reported to the kernel as a cap hit;
+            # mark it so a reader can tell the two apart.
+            if stop_status(call) is not None:
+                rec["repeat_guard"] = True
         finalize_stat_record(
             cid, success=success, duration_ms=duration_ms, error=error,
             state=self._log_state,

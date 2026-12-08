@@ -289,8 +289,8 @@ def _raise_if_retired(model_id: str) -> None:
 # source of truth + Settings UI surfaces it).
 _DEFAULT_STAGE_MODELS: dict[str, dict] = {
     # Ship-default routing: extract/entities on deepseek reasoning OFF;
-    # dedupe on gemma reasoning OFF; timeprop on deepseek reasoning OFF;
-    # synthesis tail on glm-5-3 at its reasoning floor.
+    # dedupe on gemma reasoning OFF; timeprop, patterns and actions on
+    # glm-5-3 at its reasoning floor; insights on glm-5-3 reasoning ON.
     # Vision routes through vision._VISION_MODEL[mode] today; the entry
     # here exists so a stage_models map without an explicit "vision"
     # key still resolves to a usable default. The model id matches
@@ -298,11 +298,10 @@ _DEFAULT_STAGE_MODELS: dict[str, dict] = {
     # whether or not config.json carries stage_models.
     #
     "vision":          {"model": TEE_VISION_MODEL, "reasoning": False},
-    # Timeprop: deepseek-v4-1-flash reasoning OFF. Reasoning-on burns the
-    # whole output budget in the thinking channel; deepseek is the measured
-    # clean-off option (glm-5-3, the glm-5-2 successor, cannot turn
-    # reasoning fully off).
-    "timeprop":        {"model": "deepseek-v4-1-flash", "reasoning": False},
+    # Timeprop: glm-5-3 at its floor dates entries from the text's own date
+    # stamp where deepseek-v4-1-flash took a release date or carried a stale
+    # date forward.
+    "timeprop":        {"model": "glm-5-3",      "reasoning": False},
     # Extract + entities: deepseek-v4-1-flash reasoning OFF. Measured
     # against gpt-oss-120b reasoning ON in a blind A/B (judged facts higher
     # on both inputs in every repeat, ~4x the distinct facts on a dense
@@ -312,9 +311,11 @@ _DEFAULT_STAGE_MODELS: dict[str, dict] = {
     "entities":        {"model": "deepseek-v4-1-flash", "reasoning": False},
     "entities_dedupe": {"model": "gemma4-31b",   "reasoning": False},
     # Synthesis tail on glm-5-3. "Reasoning False" here still runs at
-    # reasoning_effort="low" on the wire — glm-5-3's floor.
+    # reasoning_effort="low" on the wire — glm-5-3's floor. Insights is the
+    # one stage on by default (effort "high"): at the floor it drops or
+    # sidelines a pattern that matters; on, that pattern becomes an insight.
     "patterns":        {"model": "glm-5-3",      "reasoning": False},
-    "insights":        {"model": "glm-5-3",      "reasoning": False},
+    "insights":        {"model": "glm-5-3",      "reasoning": True},
     "actions":         {"model": "glm-5-3",      "reasoning": False},
 }
 
@@ -352,8 +353,8 @@ def expand_multi_model_sentinel(model_id: str) -> list[str]:
     return list(_MULTI_MODEL_SENTINELS.get(model_id, (model_id,)))
 
 # Reasoning is eligible only for these (model, stage) pairs; the actual on/off
-# still comes from config (defaults OFF — every reasoning-on run has been
-# slow/expensive, so the operational default stays off unless config opts in).
+# still comes from config, else the ship default (OFF for every stage but
+# insights: reasoning-on is slow, so a stage stays off unless measured better).
 _REASONING_MODELS = {
     "gpt-oss-120b", "gemma4-31b", "glm-5-3", "deepseek-v4-1-flash",
     "kimi-k3-1-pro",
@@ -501,10 +502,13 @@ def stage_reasoning_toggle(stage: str) -> bool:
     return bool(entry.get("reasoning", False)) if entry else False
 
 
-def _stage_reasoning(stage: str) -> bool:
-    """Resolved reasoning flag: whitelisted (model, stage) AND config opts in.
-    Defaults OFF."""
+def _stage_reasoning(stage: str, mode: Mode) -> bool:
+    """Resolved reasoning flag: whitelisted (model, stage) AND the stage's
+    toggle. The ship default's flag was measured on Private Cloud, so in any
+    other mode only a saved entry turns reasoning on."""
     if _stage_model_id(stage) not in _REASONING_MODELS or stage not in _REASONING_STAGES:
+        return False
+    if mode != Mode.TEE and _configured_stage_entry(stage) is None:
         return False
     return stage_reasoning_toggle(stage)
 
@@ -1129,9 +1133,9 @@ def chat_spec_for_mode(mode: Mode) -> ModelSpec:
 #     (`_DEFAULT_STAGE_MODELS`): extract + entities → deepseek-v4-1-flash
 #     reasoning OFF (the bulk of call volume); entities_dedupe → gemma4-31b reasoning OFF (a large-prompt
 #     bench showed reasoning-ON grinds on the big cross-entity merge;
-#     OFF gemma had the best merge correctness); timeprop →
-#     deepseek-v4-1-flash reasoning OFF; patterns / insights / actions →
-#     glm-5-3 at its reasoning floor. Bench refs: the pipeline eval's
+#     OFF gemma had the best merge correctness); timeprop / patterns /
+#     actions → glm-5-3 at its reasoning floor; insights → glm-5-3
+#     reasoning ON. Bench refs: the pipeline eval's
 #     blind arms comparison (extract + entities), testing/eval/query/results-synthesis-tail-cut.md
 #     (synthesis-tail bench, run on the since-retired kimi-k2-6).
 #

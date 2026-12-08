@@ -239,7 +239,7 @@ class TestReasoningFollowsTheNamedModel:
             "extract": "gpt-oss-120b", "entities": "gemma4-31b"}})
         assert model_specs.stage_reasoning_toggle("extract") is False
         assert model_specs.stage_reasoning_toggle("entities") is False
-        assert model_specs._stage_reasoning("extract") is False
+        assert model_specs._stage_reasoning("extract", Mode.TEE) is False
 
     def test_bare_name_and_dict_without_flag_agree(self, monkeypatch):
         _patch_config(monkeypatch, {"stage_models": {
@@ -288,8 +288,8 @@ class TestReasoningFollowsTheNamedModel:
             "BASEVAULT_STAGE_MODELS_OVERRIDE",
             '{"extract": "gpt-oss-120b", "entities": "gpt-oss-120b"}')
         assert model_specs._stage_model_raw("extract") == "gpt-oss-120b"
-        assert model_specs._stage_reasoning("extract") is False
-        assert model_specs._stage_reasoning("entities") is False
+        assert model_specs._stage_reasoning("extract", Mode.TEE) is False
+        assert model_specs._stage_reasoning("entities", Mode.TEE) is False
 
 
 def test_timeprop_reasoning_toggle_reaches_the_bound_phase(monkeypatch):
@@ -333,3 +333,34 @@ def test_timeprop_reasoning_toggle_reaches_the_bound_phase(monkeypatch):
 
     _patch_config(monkeypatch, {})
     assert bound_timeprop().thinking is False
+
+
+
+def test_insights_ships_reasoning_on_only_on_private_cloud(monkeypatch):
+    """The insights default binds glm-5-3 with reasoning on, sent as
+    reasoning_effort "high" (the setting its benchmark row ran). The default
+    was measured on Private Cloud: Local binds it off unless a saved entry
+    turns it on."""
+    from kernel.cancellation_manager import CancellationManager
+    from kernel.enums import PhaseName
+
+    from engine.env import build_env
+
+    class _Insights:
+        def name(self):
+            return PhaseName.INSIGHTS
+
+    def bound(mode):
+        monkeypatch.setattr(model_specs, "_SPEC_CACHE", {})
+        return build_env(mode, caching=False).bind(_Insights(), CancellationManager())
+
+    _patch_config(monkeypatch, {})
+    tee = bound(Mode.TEE)
+    assert tee.model_spec.model() == "glm-5-3"
+    assert tee.thinking is True
+    assert tee.model_spec.thinking_kwarg(tee.thinking) == {"reasoning_effort": "high"}
+    assert bound(Mode.LOCAL).thinking is False
+
+    _patch_config(monkeypatch, {"stage_models": {
+        "insights": {"model": "glm-5-3", "reasoning": True}}})
+    assert bound(Mode.LOCAL).thinking is True

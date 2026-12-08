@@ -116,9 +116,11 @@ def copy_pre_entity_stages(run_dir: Path, sources: list[Path],
     from the member facts sources, so the app loads a set job like any
     other run: 00-ingestion/documents/* copied over (first source wins
     on a name collision), 03-extraction/facts/<topic>.jsonl
-    concatenated across sources — byte-identical to the facts the
-    merge read."""
+    concatenated across sources — the lines the merge read, without
+    those an older vault saved for facts no longer supported."""
     import shutil
+
+    from engine.incremental import no_longer_supported
 
     docs_out = run_dir / "stages" / "00-ingestion" / "documents"
     facts_out = run_dir / "stages" / "03-extraction" / "facts"
@@ -135,11 +137,20 @@ def copy_pre_entity_stages(run_dir: Path, sources: list[Path],
                 continue
             shutil.copy2(f, dest)
         for f in sorted((src / "stages" / "03-extraction" / "facts").glob("*.jsonl")):
-            text = f.read_text(encoding="utf-8")
-            if text and not text.endswith("\n"):
-                text += "\n"
+            keep = []
+            # Records end at "\n" only: splitlines() would also cut a
+            # record at a U+2028 inside one of its strings.
+            for line in f.read_text(encoding="utf-8").split("\n"):
+                if not line.strip():
+                    continue
+                try:
+                    if no_longer_supported(json.loads(line)):
+                        continue
+                except ValueError:
+                    pass  # copied as is; the readers skip it
+                keep.append(line + "\n")
             with (facts_out / f.name).open("a", encoding="utf-8") as out:
-                out.write(text)
+                out.write("".join(keep))
     log_write(f"  >> pre-entity stages copied from {len(sources)} "
               f"source job(s)")
 
@@ -168,7 +179,6 @@ def _register_synthesis_stages(ctx, n_topics: int) -> None:
     for stage, count in est.items():
         ctx.progress_tracker.register_stage(
             stage, smap.get(stage, "?"), count)
-    ctx.emit_total(ctx.progress_tracker.compute_pipeline_total_calls())
 
 
 def run_consolidation_segment(set_id: str, subject: str, sentiment: str,
@@ -192,8 +202,10 @@ def run_consolidation_segment(set_id: str, subject: str, sentiment: str,
     )
     from engine.rag_vector_store import VectorStore
     from engine import vault as sets_store
+    from engine.item_numbers import item_numbers
     from engine.vault import (
-        add_set_records, set_state_dir, wipe_set_kind, wipe_set_provenance,
+        add_set_records, set_state_dir, stamp_set_numbers, wipe_set_kind,
+        wipe_set_provenance,
     )
 
     if seam is None:
@@ -385,7 +397,10 @@ def run_consolidation_segment(set_id: str, subject: str, sentiment: str,
     # their own; this one has no stage hook to do it).
     ctx.log_stage("embeddings")
     _emit({"stage": "embeddings", "job_type": JOB_TYPE, "set": set_id})
+    # The set's pages read this run's stages: number from them.
+    numbers = item_numbers(run_dir / "stages")
     plan = build_embeddings_plan(
+        numbers=numbers,
         docs=[], facts_by_topic=None, entities_output=entities_output,
         patterns_by_topic=patterns_by_topic, insight_output=insight_output,
         action_list=action_list,
@@ -420,6 +435,9 @@ def run_consolidation_segment(set_id: str, subject: str, sentiment: str,
     wiped = wipe_set_kind(set_id, "entity", dim=spec.embedding_dim)
     add_set_records(set_id, [r for r, _ in pairs], [v for _, v in pairs],
                     spec.embedding_dim)
+    # The member files' fact rows take the numbers of the set's pages.
+    renumbered = stamp_set_numbers(set_id, numbers, dim=spec.embedding_dim)
+    log_write(f"set db numbers[{set_id}]: {renumbered} row(s) renumbered")
     ctx.record_embeddings_result(embed_out["embed_not_embedded"])
     log_write(f"set db refresh[{set_id}]: wiped {wiped_stale} stale "
               f"set-wide + {wiped} per-file entity row(s); added "

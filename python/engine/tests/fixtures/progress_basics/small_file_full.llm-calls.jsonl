@@ -1,0 +1,12 @@
+{"event": "begin", "call_id": "0001", "stage": "timeprop", "model": "deepseek-v4-1-flash", "started_at_iso": "2026-12-05T09:38:39.700Z"}
+{"event": "end", "call_id": "0001", "success": true, "duration_ms": 467, "completion_tokens": 84}
+{"event": "begin", "call_id": "0002", "stage": "extract", "model": "deepseek-v4-1-flash", "started_at_iso": "2026-12-05T09:38:57.819Z"}
+{"event": "begin", "call_id": "0003", "stage": "extract", "model": "deepseek-v4-1-flash", "started_at_iso": "2026-12-05T09:38:58.825Z"}
+{"event": "end", "call_id": "0002", "success": true, "duration_ms": 6338, "completion_tokens": 1976}
+{"event": "end", "call_id": "0003", "success": true, "duration_ms": 19993, "completion_tokens": 8144}
+{"event": "begin", "call_id": "0004", "stage": "embeddings", "model": "nomic-embed-text", "started_at_iso": "2026-12-05T09:39:18.876Z"}
+{"event": "begin", "call_id": "0005", "stage": "embeddings", "model": "nomic-embed-text", "started_at_iso": "2026-12-05T09:39:18.984Z"}
+{"event": "begin", "call_id": "0006", "stage": "embeddings", "model": "nomic-embed-text", "started_at_iso": "2026-12-05T09:39:19.093Z"}
+{"event": "end", "call_id": "0004", "success": true, "duration_ms": 474, "completion_tokens": 0}
+{"event": "end", "call_id": "0006", "success": true, "duration_ms": 307, "completion_tokens": 0}
+{"event": "end", "call_id": "0005", "success": true, "duration_ms": 444, "completion_tokens": 0}

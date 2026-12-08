@@ -1735,7 +1735,7 @@ def _parse_zip(path: Path, file_id: str, vision_mode: Mode = Mode.TEE) -> list[D
             source_path=str(path),
             source_type=source_type,
             content="".join(parts),
-            title=Path(file_id).stem,
+            title=path.stem,
             file_id=file_id,
             origin_char=0,
             metadata={
@@ -1865,12 +1865,14 @@ def _ingest_dir(path: Path, vision_mode: Mode = Mode.TEE) -> list[Document]:
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
-def ingest(input_path: str | Path, vision_mode: Mode = Mode.TEE) -> list[Document]:
+def ingest(input_path: str | Path, vision_mode: Mode = Mode.TEE,
+           file_id: str | None = None) -> list[Document]:
     """
     Ingest a file or directory. Returns a list of Document objects.
 
     vision_mode controls which LLM provider transcribes images. Defaults
-    to Mode.TEE (the attested production route).
+    to Mode.TEE (the attested production route). ``file_id`` keys a single
+    file's documents (default: its name).
     """
     path = Path(input_path)
     if not path.exists():
@@ -1879,7 +1881,7 @@ def ingest(input_path: str | Path, vision_mode: Mode = Mode.TEE) -> list[Documen
     if path.is_dir():
         docs = _ingest_dir(path, vision_mode=vision_mode)
     else:
-        docs = _ingest_file(path, vision_mode=vision_mode)
+        docs = _ingest_file(path, vision_mode=vision_mode, file_id=file_id)
 
     _log(f"Ingested {len(docs)} document(s) from {path}")
     return docs
@@ -1936,17 +1938,12 @@ def acquire_documents(ctx, paths, pre_estimate):
                 ctx.extras["stage_model_map"].get(_stage_name, "?"),
                 _est,
             )
-        ctx.emit_total(
-            ctx.progress_tracker.snapshot()["total_calls_pipeline"])
     ctx.log_stage("ingest")
     ctx.emit()
     # Parallel fan-out across the top-level paths so a picker selection
     # of N files doesn't parse one-at-a-time; directories recurse via
     # ingest()'s own pool. Vision ctx.mode MUST match pipeline ctx.mode.
-    from concurrent.futures import (
-        ThreadPoolExecutor as _TPE,
-        as_completed as _as_completed,
-    )
+    from concurrent.futures import ThreadPoolExecutor as _TPE
     from engine.budgets import max_workers as _mw
     if len(paths) == 1:
         all_docs.extend(ingest(paths[0], vision_mode=ctx.mode))
@@ -1957,7 +1954,10 @@ def acquire_documents(ctx, paths, pre_estimate):
                 _ex.submit(ingest, p, vision_mode=ctx.mode)
                 for p in paths
             ]
-            for _f in _as_completed(_futs):
+            # In selection order, not finish order: documents without a
+            # date keep this order into the prompts, so the same selection
+            # must give the same prompts (and cache hits) every run.
+            for _f in _futs:
                 all_docs.extend(_f.result())
     ctx.log_write(f"Ingested {len(all_docs)} document(s)")
 

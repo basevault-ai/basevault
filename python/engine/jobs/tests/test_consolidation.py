@@ -304,8 +304,12 @@ def test_copy_pre_entity_stages(tmp_path):
 
     s1 = _src("j1", {"a.md": "A1", "shared.md": "FIRST"},
               {"work": ['{"f":1}', '{"f":2}'], "travel": ['{"f":3}']})
+    # j2 is from an older vault: it kept a line for a fact its file no
+    # longer supported. The vault's facts leave it out, and keep whole a
+    # record with a U+2028 inside one of its strings.
     s2 = _src("j2", {"b.md": "B", "shared.md": "SECOND"},
-              {"work": ['{"f":4}']})
+              {"work": ['{"f":4,"s":"a\u2028b"}',
+                        '{"f":5,"invalidated_at":"2026-06-01T00:00:00Z"}']})
 
     run_dir = tmp_path / "consol"
     C.copy_pre_entity_stages(run_dir, [s1, s2])
@@ -315,8 +319,8 @@ def test_copy_pre_entity_stages(tmp_path):
     assert (docs / "b.md").read_text() == "B"
     assert (docs / "shared.md").read_text() == "FIRST"
     facts = run_dir / "stages" / "03-extraction" / "facts"
-    assert facts.joinpath("work.jsonl").read_text().splitlines() == [
-        '{"f":1}', '{"f":2}', '{"f":4}']
+    assert facts.joinpath("work.jsonl").read_text().split("\n") == [
+        '{"f":1}', '{"f":2}', '{"f":4,"s":"a\u2028b"}', '']
     assert facts.joinpath("travel.jsonl").read_text().splitlines() == [
         '{"f":3}']
 
@@ -452,7 +456,7 @@ def test_deleted_set_cancels_consolidation_outright(tmp_path, monkeypatch):
     ctx = StageRunContext(
         run_dir=run_dir, mode=None, resume_from="start",
         log_write=lambda *a: None, log_stage=lambda *a: None,
-        emit=lambda *a, **k: None, emit_total=lambda *a: None,
+        emit=lambda *a, **k: None,
         reemit_total=lambda *a: None, progress_tracker=None,
         live_hook=None, mark_run_terminal=lambda *a, **k: None,
         env=_Env(),

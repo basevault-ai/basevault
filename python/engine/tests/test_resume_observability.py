@@ -211,6 +211,22 @@ class TestBootstrapPerStageDedupesCrossCycleRedo:
         out = _bootstrap_per_stage_from_jsonl(p)
         assert out["extract"]["count"] == 2
 
+    def test_a_non_finite_duration_counts_but_does_not_price(self, tmp_path):
+        """A saved `Infinity` duration would make the resumed stage's
+        mean price infinite; the call still counts as done."""
+        p = tmp_path / "llm-calls.jsonl"
+        _write_events(p, [
+            {"event": "cycle_start", "ts": "2026-05-07T12:00:00Z", "cycle_seq": 1},
+            {"event": "begin", "call_id": "0001", "stage": "extract", "model": "m"},
+            {"event": "end",   "call_id": "0001", "success": True,
+             "duration_ms": float("inf")},
+            {"event": "begin", "call_id": "0002", "stage": "extract", "model": "m"},
+            {"event": "end",   "call_id": "0002", "success": True, "duration_ms": 200},
+        ])
+        out = _bootstrap_per_stage_from_jsonl(p)
+        assert out["extract"]["count"] == 2
+        assert out["extract"]["samples"] == [0.2]
+
 
 class TestBootstrapCompleted:
     def test_missing_file_returns_zero(self, tmp_path):
@@ -676,6 +692,16 @@ def test_resume_per_stage_totals_pins_finished_stages_to_actuals():
     assert out["embeddings"] == 1
     # Field regression: 6/10 must not become 6/22 on pause/resume.
     assert sum(out.values()) == 9
+
+
+def test_a_resume_past_timeprop_pins_its_actual_count():
+    """Timeprop runs before extract: a run resumed at extract counts the
+    timeprop calls it made, not the packed estimate."""
+    from engine.phases.extraction import _resume_per_stage_totals
+    out = _resume_per_stage_totals(
+        {"timeprop": 5, "extract": 20}, {"timeprop": 6, "extract": 4},
+        "extract")
+    assert out == {"timeprop": 6, "extract": 20}
 
 
 def test_resume_per_stage_totals_unknown_resume_point_keeps_estimates():
