@@ -572,119 +572,15 @@ class TestEstimatePipeline:
         est = estimate_pipeline(scan).calls_per_stage
         assert est["extract"] == 7  # real wins, not token-based ceiling
 
-    def test_historical_durations_drive_per_stage_seconds(self):
-        """Issue #394 fix: when caller passes historical_durations +
-        stage_model_map, per-stage seconds reflect the same token-aware
-        decomposition the live tracker uses (not FALLBACK constants).
-        Pin the directional invariant: a model with much faster
-        historical pace than FALLBACK produces a smaller preflight
-        eta; a model with much slower pace produces a larger one."""
-        from engine.progress import FALLBACK_SECONDS_PER_CALL
-        stats = {
-            "n_images": 0, "n_text_files": 1,
-            "text_bytes": 50_000,
-            "n_splits": 1,
-            "n_topics": 1,
-        }
-        # Slow-model historical for entities: 200s per call, 5000 tokens.
-        slow_hist = {("entities", "slow-model"): [(200.0, 5000)] * 5}
-        slow_map = {s: "slow-model" for s in (
-            "vision","extract","entities","entities_dedupe",
-            "patterns","insights","actions")}
-        # Fast-model historical for entities: 5s per call, 5000 tokens.
-        fast_hist = {("entities", "fast-model"): [(5.0, 5000)] * 5}
-        fast_map = {s: "fast-model" for s in slow_map}
-
-        baseline = estimate_pipeline(stats, is_local=True)  # FALLBACK
-        slow = estimate_pipeline(
-            stats, is_local=True,
-            historical_durations=slow_hist, stage_model_map=slow_map)
-        fast = estimate_pipeline(
-            stats, is_local=True,
-            historical_durations=fast_hist, stage_model_map=fast_map)
-
-        # Slow-model historical (200s/call) inflates entities seconds
-        # vs FALLBACK-based baseline (22s/call).
-        assert slow.seconds_per_stage["entities"] > baseline.seconds_per_stage["entities"]
-        # Fast-model historical (5s/call) shrinks entities seconds vs
-        # FALLBACK-based baseline.
-        assert fast.seconds_per_stage["entities"] < baseline.seconds_per_stage["entities"]
-        # And stages without matching historicals still use FALLBACK
-        # (legacy preflight behavior unchanged for fresh-install paths).
-        assert slow.seconds_per_stage["extract"] == baseline.seconds_per_stage["extract"]
-        # FALLBACK constant is per-call — silence the unused-import check.
-        assert FALLBACK_SECONDS_PER_CALL["entities"] > 0
-
-    def test_historical_param_optional_preserves_legacy_behavior(self):
-        """Default call site (no historical_durations) gets the exact
-        same numbers it always did. Callers that don't yet wire the
-        historicals through stay on the FALLBACK-based estimate."""
-        stats = {
-            "n_images": 0, "n_text_files": 1,
-            "text_bytes": 30_000,
-            "n_splits": 2,
-            "n_topics": 4,
-        }
-        legacy = estimate_pipeline(stats, is_local=False)
-        explicit_none = estimate_pipeline(
-            stats, is_local=False,
-            historical_durations=None, stage_model_map=None)
-        assert legacy.total_seconds == explicit_none.total_seconds
-        assert legacy.calls_per_stage == explicit_none.calls_per_stage
-
-    # ── Cold-cache ETA + totals + percentage on PipelineEstimate ─────
-
-    def test_estimate_carries_per_stage_seconds_and_totals(self):
-        # For 1-call-per-stage with parallelism=1 (local) and tail=1.0
-        # the per-stage seconds reduces to FALLBACK_SECONDS_PER_CALL.
-        from engine.progress import FALLBACK_SECONDS_PER_CALL
+    def test_total_calls_is_the_sum_of_the_stages(self):
         stats = {
             "n_images": 1, "n_text_files": 1,
             "text_bytes": 11_000,
             "n_splits": 1,
             "n_topics": 1,
         }
-        est = estimate_pipeline(stats, is_local=True)
-        # Vision + extract + entities (≥2) + dedupe + patterns(=1) +
-        # insights + actions. Local parallelism=1 → seconds_per_stage
-        # equals FALLBACK × n_calls per stage.
-        assert est.seconds_per_stage["vision"] == pytest.approx(
-            FALLBACK_SECONDS_PER_CALL["vision"])
-        assert est.seconds_per_stage["actions"] == pytest.approx(
-            FALLBACK_SECONDS_PER_CALL["actions"])
+        est = estimate_pipeline(stats)
         assert est.total_calls == sum(est.calls_per_stage.values())
-        assert est.total_seconds == pytest.approx(
-            sum(est.seconds_per_stage.values()))
-
-    def test_cloud_parallelism_and_tail_shrink_seconds(self):
-        # 16 extract calls at parallelism=16 with tail=2 → 1 batch ×
-        # 68s × 2.0 = 136s. Local mode same calls would be 16 × 68 ×
-        # 1.0 = 1088s. Cloud mode strictly shorter.
-        stats = {
-            "n_images": 0, "n_text_files": 0,
-            "text_bytes": 0,
-            "n_splits": 16,
-        }
-        cloud = estimate_pipeline(stats, is_local=False)
-        local = estimate_pipeline(stats, is_local=True)
-        assert cloud.seconds_per_stage["extract"] < (
-            local.seconds_per_stage["extract"])
-
-    def test_issue_238_repro_eta_clears_5s_floor(self):
-        # Issue #238: 32 calls returned `<5s remaining` because the
-        # preflight emit hardcoded eta_seconds=0. Cold-cache estimate
-        # for the reported shape must be well above the UI's 5-second
-        # bucket so the chip reports a sensible figure.
-        stats = {
-            "n_images": 5, "n_text_files": 5,
-            "text_bytes": 60_000,
-            "n_topics": 6,
-        }
-        est = estimate_pipeline(stats, is_local=False)
-        assert est.total_calls >= 25
-        assert est.total_seconds > 60.0, (
-            f"preflight ETA collapsed to {est.total_seconds:.1f}s")
-
 
     def test_embeddings_est_is_one_collective_unit(self):
         """Issue #581: the embeddings stage's many sub-second batched

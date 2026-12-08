@@ -63,7 +63,7 @@ pub(crate) fn read_run_state(run_dir: &Path) -> Option<serde_json::Value> {
 //     prior app sessions; both are resumable from the latest phase
 //     marker per the spec)
 //
-// Progress (completed / in_flight / eta_seconds / bar_position):
+// Progress (completed / in_flight / eta_seconds / total):
 //   - completed: the latest progress_tick's `completed`. The runner
 //     builds each tick's `completed` and `total` from ONE tracker
 //     snapshot, so the bar's numerator and denominator are the same
@@ -87,12 +87,10 @@ pub(crate) fn read_run_state(run_dir: &Path) -> Option<serde_json::Value> {
 //     are excluded — counting them showed phantom "N calls in progress"
 //     on paused/wound-down runs (issue #581). Mirrors the per-call
 //     pending/aborted split in `materialize_calls_*`.
-//   - eta_seconds + total + bar_position: read from the latest
-//     progress_tick event the runner emits. Drives the elapsed /
-//     remaining line in the UI; on single-call stages (insights /
-//     actions) where the next event is the call's `end`, the JSX
-//     interpolates bar_position via `bar_position_at` so the bar
-//     doesn't freeze for the 30-60s the call takes.
+//   - eta_seconds + total: read from the latest progress_tick event
+//     the runner emits. Drives the elapsed / remaining line in the UI;
+//     the JSX counts eta_seconds down from `bar_position_at` (that
+//     tick's time) so it doesn't freeze between ticks.
 //
 // Cache: derivation result keyed on jsonl mtime. `list_runs` may be
 // called repeatedly across renders; re-walking the jsonl every time
@@ -118,16 +116,12 @@ pub(crate) struct DerivedProgress {
     pub(crate) in_flight_calls: u64,
     pub(crate) total: Option<u64>,
     pub(crate) eta_seconds: Option<f64>,
-    pub(crate) bar_position: Option<f64>,
     /// Wall-clock timestamp of the latest `progress_tick` event (ISO-Z).
-    /// Surfaced to the JSX so it can interpolate `bar_position` over
-    /// elapsed time between ticks — important on single-call stages
-    /// (insights / actions) where the next event is the call's `end`,
-    /// which can be 30-60s away. Without interpolation the bar would
-    /// freeze at the last tick's value for the duration of the call.
+    /// Surfaced to the JSX so it can count `eta_seconds` down between
+    /// ticks — important on single-call stages (insights / actions)
+    /// where the next event is the call's `end`, which can be 30-60s
+    /// away.
     pub(crate) bar_position_at: Option<String>,
-    pub(crate) stage_eta_seconds: Option<f64>,
-    pub(crate) elapsed_in_stage: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -425,17 +419,8 @@ pub(crate) fn derive_run_state_uncached(run_dir: &Path) -> DerivedRunState {
                         state.progress.total = Some(t);
                     }
                     latest_tick_completed = ev.get("completed").and_then(|v| v.as_u64());
-                    if let Some(b) = ev.get("bar_position").and_then(|v| v.as_f64()) {
-                        state.progress.bar_position = Some(b);
-                    }
                     if let Some(eta) = ev.get("eta_seconds").and_then(|v| v.as_f64()) {
                         state.progress.eta_seconds = Some(eta);
-                    }
-                    if let Some(seta) = ev.get("stage_eta_seconds").and_then(|v| v.as_f64()) {
-                        state.progress.stage_eta_seconds = Some(seta);
-                    }
-                    if let Some(eis) = ev.get("elapsed_in_stage").and_then(|v| v.as_f64()) {
-                        state.progress.elapsed_in_stage = Some(eis);
                     }
                     if let Some(ts) = ev.get("ts").and_then(|v| v.as_str()) {
                         state.progress.bar_position_at = Some(ts.to_string());
@@ -3819,7 +3804,7 @@ mod tests {
     fn derive_picks_up_progress_tick_fields() {
         // The runner emits progress_tick events on every LLM-call
         // boundary. Derivation reads the LATEST and surfaces
-        // bar_position / eta_seconds / total / stage to the runs-list,
+        // eta_seconds / total / stage to the runs-list,
         // so single-call stages (insights / actions) don't show 0%
         // while waiting for the call to return.
         clear_derive_cache_for_tests();
@@ -3836,10 +3821,7 @@ mod tests {
                     "ts": "2026-05-07T12:00:10Z",
                     "stage": "extract",
                     "completed": 5, "total": 50,
-                    "bar_position": 0.10,
                     "eta_seconds": 90.0,
-                    "stage_eta_seconds": 30.0,
-                    "elapsed_in_stage": 10.0,
                 }),
                 // Later tick — derivation should pick THIS up, not the first.
                 serde_json::json!({
@@ -3847,19 +3829,14 @@ mod tests {
                     "ts": "2026-05-07T12:01:00Z",
                     "stage": "insights",
                     "completed": 49, "total": 50,
-                    "bar_position": 0.85,
                     "eta_seconds": 12.0,
-                    "stage_eta_seconds": 12.0,
-                    "elapsed_in_stage": 0.0,
                 }),
             ],
         );
         let s = derive_run_state_uncached(&dir);
         assert_eq!(s.progress.stage.as_deref(), Some("insights"));
         assert_eq!(s.progress.total, Some(50));
-        assert!((s.progress.bar_position.unwrap_or(0.0) - 0.85).abs() < 1e-6);
         assert!((s.progress.eta_seconds.unwrap_or(0.0) - 12.0).abs() < 1e-6);
-        assert!((s.progress.stage_eta_seconds.unwrap_or(0.0) - 12.0).abs() < 1e-6);
         assert_eq!(
             s.progress.bar_position_at.as_deref(),
             Some("2026-05-07T12:01:00Z"),
@@ -3945,13 +3922,11 @@ mod tests {
                     "event": "progress_tick",
                     "ts": "2026-05-07T12:00:30Z",
                     "stage": "insights",
-                    "bar_position": 0.85,
                 }),
             ],
         );
         let s = derive_run_state_uncached(&dir);
         assert_eq!(s.progress.stage.as_deref(), Some("insights"));
-        assert!((s.progress.bar_position.unwrap_or(0.0) - 0.85).abs() < 1e-6);
     }
 
     #[test]

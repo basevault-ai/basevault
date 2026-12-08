@@ -87,7 +87,7 @@ pub(crate) use app::*;
 // Registered by path (not glob-imported): their names match the readers'.
 mod read_cmds;
 
-// Dev-only UI driver for scripts/app-harness. Never in release builds:
+// Dev-only UI driver for the dev-test harness. Never in release builds:
 // scripts/trust_gates.py requires this exact gating.
 #[cfg(debug_assertions)]
 mod ui_driver;
@@ -520,6 +520,7 @@ pub fn run() {
             read_cmds::read_source_facts_all,
             read_cmds::read_run_entities,
             read_cmds::read_source_entities,
+            read_cmds::source_availability,
             read_cmds::read_run_entity,
             read_cmds::read_source_entity,
             read_cmds::read_run_patterns_for_topic,

@@ -201,6 +201,13 @@ pub(crate) async fn read_run_entities(run_id: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+pub(crate) async fn source_availability(
+    source: String,
+) -> Result<run_read::SourceAvailability, String> {
+    off_main(move || run_read::source_availability(&source)).await
+}
+
+#[tauri::command]
 pub(crate) async fn read_source_entities(source: String) -> Result<Value, String> {
     off_main(move || run_read::read_source_entities(source)).await
 }

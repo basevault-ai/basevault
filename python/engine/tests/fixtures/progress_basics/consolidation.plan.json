@@ -1,0 +1,21 @@
+{"ops": [
+ [0, "register", "entities", "deepseek-v4-1-flash", 3],
+ [0, "register", "patterns", "glm-5-3", 9],
+ [0, "register", "insights", "glm-5-3", 1],
+ [0, "register", "actions", "glm-5-3", 1],
+ [0, "register", "embeddings", "nomic-embed-text", 1],
+ [0, "register", "entities", "deepseek-v4-1-flash", 10],
+ [0, "start", "entities"],
+ [10, "finish", "entities"],
+ [10, "start", "patterns"],
+ [10, "register", "patterns", "glm-5-3", 8],
+ [18, "finish", "patterns"],
+ [18, "start", "insights"],
+ [19, "finish", "insights"],
+ [19, "start", "actions"],
+ [20, "finish", "actions"],
+ [20, "start", "embeddings"],
+ [20, "register", "embeddings", "nomic-embed-text", 1],
+ [20, "plan_calls_left", "embeddings", 3],
+ [23, "settle"]
+]}

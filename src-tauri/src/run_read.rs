@@ -409,12 +409,19 @@ pub(crate) fn entity_leaf_info(p: &Path, stem: &str) -> (String, String, usize) 
 /// simply absent from the aggregate.
 pub(crate) fn provisional_member_stage_dirs(source: &str) -> Option<Vec<PathBuf>> {
     let id = source.strip_prefix("set:")?;
-    if id.is_empty() || id.contains('/') || id.contains("..") {
-        return None;
-    }
     let set_dir = vault_state_root().join(format!("set-{}", id));
     if set_dir.join("stages").is_dir() || set_dir.join("stages-new").is_dir() {
         return None; // the set has its own data — no provisional view
+    }
+    member_stage_dirs(id)
+}
+
+/// Each member file's promoted-else-overlay stages dir of set `id`, for
+/// the members that have any data yet. `None` for a malformed id or a set
+/// with no members in the config.
+fn member_stage_dirs(id: &str) -> Option<Vec<PathBuf>> {
+    if id.is_empty() || id.contains('/') || id.contains("..") {
+        return None;
     }
     let cfg = get_config();
     let members: Vec<String> = cfg
@@ -455,6 +462,84 @@ pub(crate) fn provisional_member_stage_dirs(source: &str) -> Option<Vec<PathBuf>
         }
     }
     Some(dirs)
+}
+
+/// What a chat source can search right now, by kind of record, plus the
+/// topic most of its searchable facts fall under. Read from the stages the
+/// app already reads, each of which is published only after its rows are
+/// in the source's store (the vault's, for a set), and counting only
+/// output that holds at least one record (a stage can publish empty):
+///   * `text`: a file's `00-ingestion` (its chunks and document);
+///   * `facts` and `topic`: the facts of files whose `08-embeddings` is
+///     published (their facts were embedded and copied); for a set, its
+///     current members';
+///   * `entities`: whether the chat's entity list (`read_source_entities`)
+///     names any: the source's summarized entities, else those its files'
+///     jobs embedded (a file's entity rows are copied into the vault with
+///     its facts, until consolidation replaces them);
+///   * `patterns`, `synthesis` (patterns, insights or actions): the
+///     source's own canonical stages. For a set those are set-wide and
+///     come only with consolidation.
+#[derive(serde::Serialize, Default, Debug, PartialEq, Clone)]
+pub(crate) struct SourceAvailability {
+    pub(crate) text: bool,
+    pub(crate) facts: bool,
+    pub(crate) entities: bool,
+    pub(crate) patterns: bool,
+    pub(crate) synthesis: bool,
+    pub(crate) topic: Option<String>,
+}
+
+pub(crate) fn source_availability(source: &str) -> SourceAvailability {
+    let (files, own) = match source.strip_prefix("set:") {
+        Some(id) => (
+            member_stage_dirs(id).unwrap_or_default(),
+            source_stages_dir_raw(source).filter(|d| d.is_dir()),
+        ),
+        None => {
+            let d = source_stages_dir(source).filter(|d| d.is_dir());
+            (d.iter().cloned().collect(), d)
+        }
+    };
+    let has = |d: &Path, stage: &str| d.join(stage).is_dir();
+    let embedded: Vec<&PathBuf> = files.iter().filter(|d| has(d, stage_layout::EMBEDDINGS)).collect();
+    let mut per_topic: std::collections::BTreeMap<String, usize> = Default::default();
+    for f in embedded.iter().flat_map(|d| facts_at(d)) {
+        *per_topic.entry(f.topic).or_default() += 1;
+    }
+    // Most facts first; ties by name, so the same vault suggests the same.
+    let topic = per_topic
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+        .map(|(t, _)| t.clone());
+    let listed = |doc: serde_json::Value, key: &str| {
+        doc.get(key).and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty())
+    };
+    let (patterns, insights_or_actions) = match own.as_deref() {
+        Some(o) => (
+            root_candidates(o, stage_layout::PATTERNS).any(|p| {
+                std::fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|v| v.as_array().map(|a| !a.is_empty()))
+                    .unwrap_or(false)
+            }),
+            listed(insights_at(o), "cross_domain")
+                || listed(insights_at(o), "critical")
+                || listed(actions_at(o), "actions"),
+        ),
+        None => (false, false),
+    };
+    let own_has = |stage| own.as_ref().is_some_and(|o| has(o, stage));
+    SourceAvailability {
+        text: files.iter().any(|d| has(d, stage_layout::INGESTION)) || own_has(stage_layout::INGESTION),
+        facts: topic.is_some(),
+        // The same list the chat's entity read returns, so the two agree.
+        entities: listed(read_source_entities(source.to_string()), "entities"),
+        patterns,
+        synthesis: patterns || insights_or_actions,
+        topic,
+    }
 }
 
 /// The provisional set tree: facts + entities aggregated across the
@@ -1340,43 +1425,112 @@ pub(crate) fn read_run_entities(run_id: String) -> serde_json::Value {
     }
 }
 
-/// Source-addressed twin of `read_run_entities`. A pre-consolidation
-/// set concatenates the members' per-file entity aggregates —
+/// Source-addressed twin of `read_run_entities`. A set with no published
+/// consolidation concatenates its members' per-file entities —
 /// PRE-dedupe, so the payload is stamped `provisional: true` (the
 /// panel can label it; consolidation's set-wide layer supersedes it).
+/// The chat's availability read counts this same list.
 pub(crate) fn read_source_entities(source: String) -> serde_json::Value {
-    if let Some(dirs) = provisional_member_stage_dirs(&source) {
-        let members: Vec<serde_json::Value> = dirs
-            .iter()
-            .map(|d| entities_at(d))
-            .filter(|v| !v.is_null())
-            .collect();
-        if members.is_empty() {
-            return serde_json::Value::Null;
-        }
-        let mut entities: Vec<serde_json::Value> = Vec::new();
-        let mut relations: Vec<serde_json::Value> = Vec::new();
-        let subject = members[0].get("subject").cloned()
+    // A set: its own entities once a consolidation has published them (and
+    // so put them in the set's store); until then, including while its first
+    // consolidation is still running, the entities its members embedded.
+    if let Some(id) = source.strip_prefix("set:") {
+        let own = source_stages_dir_raw(&source)
+            .map(|d| entities_at(&d))
             .unwrap_or(serde_json::Value::Null);
-        for m in members {
-            if let Some(a) = m.get("entities").and_then(|v| v.as_array()) {
-                entities.extend(a.iter().cloned());
-            }
-            if let Some(a) = m.get("relations").and_then(|v| v.as_array()) {
-                relations.extend(a.iter().cloned());
-            }
+        if !own.is_null() {
+            return own;
         }
-        return serde_json::json!({
-            "subject": subject,
-            "entities": entities,
-            "relations": relations,
-            "provisional": true,
-        });
+        return members_entities(&member_stage_dirs(id).unwrap_or_default());
     }
-    match source_stages_dir_for(&source, stage_layout::ENTITIES) {
+    let own = match source_stages_dir_for(&source, stage_layout::ENTITIES) {
         Some(stages) => entities_at(&stages),
         None => serde_json::Value::Null,
+    };
+    if !own.is_null() {
+        return own;
     }
+    // A file whose job ran no entity summaries: the entities it embedded.
+    source_stages_dir(&source)
+        .map(|d| embedded_file_entities(&d))
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// The members' entities that are in the set's store (`vault_entities`),
+/// concatenated — PRE-dedupe, so the payload is stamped
+/// `provisional: true`. Null when no member has any.
+fn members_entities(dirs: &[PathBuf]) -> serde_json::Value {
+    let members: Vec<serde_json::Value> = dirs
+        .iter()
+        .map(|d| match entities_at(d) {
+            serde_json::Value::Null => embedded_file_entities(d),
+            mut v => {
+                // A summarized member: only its rows the job copied.
+                let ids = vault_entities(d);
+                if let Some(a) = v.get_mut("entities").and_then(|a| a.as_array_mut()) {
+                    a.retain(|e| e["canonical_id"].as_str().is_some_and(|id| ids.contains(id)));
+                }
+                v
+            }
+        })
+        .filter(|v| v["entities"].as_array().is_some_and(|a| !a.is_empty()))
+        .collect();
+    if members.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let mut entities: Vec<serde_json::Value> = Vec::new();
+    let mut relations: Vec<serde_json::Value> = Vec::new();
+    let subject = members[0].get("subject").cloned()
+        .unwrap_or(serde_json::Value::Null);
+    for m in members {
+        if let Some(a) = m.get("entities").and_then(|v| v.as_array()) {
+            entities.extend(a.iter().cloned());
+        }
+        if let Some(a) = m.get("relations").and_then(|v| v.as_array()) {
+            relations.extend(a.iter().cloned());
+        }
+    }
+    serde_json::json!({
+        "subject": subject,
+        "entities": entities,
+        "relations": relations,
+        "provisional": true,
+    })
+}
+
+/// The entities whose rows a file job wrote and copied into the vault, as
+/// its embeddings marker lists them. A job from before file jobs did lists
+/// none, and neither does one whose entities all failed to embed.
+fn vault_entities(stages: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_to_string(stages.join(stage_layout::EMBEDDINGS).join("phase_1_marker.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("vault_entities").and_then(|a| a.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|id| id.as_str().map(str::to_string))
+        .collect()
+}
+
+/// A file's entities in the vault's store, as its tree lists them (one
+/// record per entity file, as `entity_at` reads it), for a file whose job
+/// ran no entity summaries and so wrote no entities marker. Null when
+/// there are none.
+fn embedded_file_entities(stages: &Path) -> serde_json::Value {
+    let ids = vault_entities(stages);
+    if ids.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let entities: Vec<serde_json::Value> = root_candidates(stages, stage_layout::ENTITIES)
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+        .filter(|id| ids.contains(id))
+        .map(|id| entity_at(stages, &id))
+        .filter(|v| !v.is_null())
+        .collect();
+    if entities.is_empty() {
+        return serde_json::Value::Null;
+    }
+    serde_json::json!({ "entities": entities })
 }
 
 pub(crate) fn entities_at(stages: &Path) -> serde_json::Value {
@@ -1423,8 +1577,23 @@ pub(crate) fn read_source_entity(source: String, entity_id: String) -> serde_jso
             .find(|v| !v.is_null())
             .unwrap_or(serde_json::Value::Null);
     }
-    match source_stages_dir_for(&source, stage_layout::ENTITIES) {
+    let found = match source_stages_dir_for(&source, stage_layout::ENTITIES) {
         Some(stages) => entity_at(&stages, &entity_id),
+        None => serde_json::Value::Null,
+    };
+    if !found.is_null() {
+        return found;
+    }
+    // An entity first named by a file that finished after the set's last
+    // consolidation: searchable through that file's rows, not yet in the
+    // set's own. Opened from the member that embedded it.
+    match source.strip_prefix("set:").and_then(member_stage_dirs) {
+        Some(dirs) => dirs
+            .iter()
+            .filter(|d| vault_entities(d).contains(&entity_id))
+            .map(|d| entity_at(d, &entity_id))
+            .find(|v| !v.is_null())
+            .unwrap_or(serde_json::Value::Null),
         None => serde_json::Value::Null,
     }
 }
@@ -1646,7 +1815,12 @@ pub(crate) fn list_vault_inputs() -> Vec<VaultInput> {
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .and_then(|v| v.get("source_path").and_then(|x| x.as_str()).map(|s| s.to_string()))
             {
-                by_source.insert(sp, name);
+                // A file's dir is allocated when its first job starts:
+                // it is ready once something is published in it.
+                let base = e.path();
+                if base.join("stages").is_dir() || base.join("stages-new").is_dir() {
+                    by_source.insert(sp, name);
+                }
             }
         }
     }
@@ -1950,6 +2124,15 @@ mod tests {
             std::fs::write(
                 docs.join("phase_1_marker.json"),
                 serde_json::json!({ "documents": [{"file_id": "a.md"}] }).to_string(),
+            )
+            .unwrap();
+            // The second's dir is allocated (its first job started) but
+            // holds nothing published yet.
+            let bdir = base.join("vault").join("file-b.md");
+            std::fs::create_dir_all(&bdir).unwrap();
+            std::fs::write(
+                bdir.join(".source.json"),
+                serde_json::json!({ "source_path": "/in/b.md" }).to_string(),
             )
             .unwrap();
 
@@ -2300,6 +2483,27 @@ mod tests {
             assert_eq!(out[0]["summary"], "Alice signed");
             assert_eq!(out[1]["type"], "event");
         });
+    }
+
+    /// The facts reader yields the rows the engine numbers: the shared
+    /// item-numbers fixture lists them (python/engine/item_numbers.py
+    /// and the page's ordering are held to the same file).
+    #[test]
+    fn facts_reader_yields_the_shared_fixture_rows() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../python/engine/tests/fixtures/item_numbers");
+        let expected: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture.join("expected.json")).unwrap(),
+        ).unwrap();
+        let rows = expected["fact_rows"].as_object().unwrap();
+        assert!(!rows.is_empty());
+        for (topic, want) in rows {
+            let got: Vec<serde_json::Value> = facts_for_topic_at(&fixture.join("stages"), topic)
+                .iter()
+                .map(|f| f.get("id").cloned().unwrap_or(serde_json::Value::Null))
+                .collect();
+            assert_eq!(&serde_json::Value::Array(got), want, "topic {topic}");
+        }
     }
 
     #[test]
@@ -3164,6 +3368,164 @@ mod tests {
     }
 
     #[test]
+    fn source_availability_counts_only_what_the_store_can_search() {
+        with_home_dir(|home| {
+            let base = home.join(".basevault");
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::write(
+                base.join("config.json"),
+                serde_json::json!({ "sets": { "vault": ["/in/a.md", "/in/b.md"] } }).to_string(),
+            )
+            .unwrap();
+            let fact = |s: &str| {
+                format!(
+                    "{{\"summary\":\"{s}\",\"evidence\":[{{\"file_path\":\"/in/a.md\",\"file_offset\":0,\"file_length\":4}}]}}\n"
+                )
+            };
+            let facts = |stages: &Path, topic: &str, n: usize| {
+                let d = stages.join(stage_layout::EXTRACTION).join("facts");
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join(format!("{topic}.jsonl")), (0..n).map(|i| fact(&format!("f{i}"))).collect::<String>()).unwrap();
+            };
+            let mk = |d: &Path, stage: &str| std::fs::create_dir_all(d.join(stage)).unwrap();
+            // A stage's marker or pattern file, with `n` records.
+            let put = |d: &Path, stage: &str, name: &str, doc: serde_json::Value| {
+                mk(d, stage);
+                std::fs::write(d.join(stage).join(name), doc.to_string()).unwrap();
+            };
+            let ents = |d: &Path, n: usize| {
+                let list: Vec<_> = (0..n).map(|i| serde_json::json!({ "canonical_name": format!("e{i}") })).collect();
+                put(d, stage_layout::ENTITIES, "phase_3_marker.json", serde_json::json!({ "entities": list }));
+            };
+            // A file job's embeddings, listing the entity rows it wrote into
+            // the vault.
+            let embed = |d: &Path, entities: &[&str]| {
+                put(d, stage_layout::EMBEDDINGS, "phase_1_marker.json",
+                    serde_json::json!({ "counts": { "fact": 3 }, "vault_entities": entities }));
+            };
+            // A file job's entities as grouping writes them: one file each.
+            let file_ents = |d: &Path| {
+                mk(&d.join(stage_layout::ENTITIES), "entities");
+                put(d, stage_layout::ENTITIES, "entities/marisol.jsonl", serde_json::json!({
+                    "canonical_id": "marisol", "canonical_name": "Marisol Okafor",
+                    "entity_type": "person", "mention_count": 2,
+                }));
+            };
+            let pats = |d: &Path, n: usize| {
+                let list: Vec<_> = (0..n).map(|i| serde_json::json!({ "name": format!("p{i}") })).collect();
+                mk(&d.join(stage_layout::PATTERNS), "patterns");
+                put(d, stage_layout::PATTERNS, "patterns/work.json", serde_json::json!(list));
+            };
+            let file = |key: &str, src: &str, stages: &str| {
+                let dir = base.join("vault").join(key);
+                std::fs::create_dir_all(dir.join(stages)).unwrap();
+                std::fs::write(dir.join(".source.json"), serde_json::json!({ "source_path": src }).to_string()).unwrap();
+                dir.join(stages)
+            };
+            let vault = || source_availability("set:vault");
+
+            // No member has anything: nothing.
+            assert_eq!(vault(), SourceAvailability::default());
+
+            // a's text is in.
+            let a = file("file-a.md", "/in/a.md", "stages");
+            mk(&a, stage_layout::INGESTION);
+            assert_eq!(vault(), SourceAvailability { text: true, ..Default::default() });
+
+            // a's facts are extracted but not embedded yet: still text only.
+            facts(&a, "logistics", 2);
+            facts(&a, "finance", 1);
+            file_ents(&a);
+            assert_eq!(vault(), SourceAvailability { text: true, ..Default::default() });
+
+            // Embedded by a job from before file jobs built entity rows: its
+            // facts are searchable, its entities are not.
+            embed(&a, &[]);
+            assert_eq!(
+                vault(),
+                SourceAvailability { text: true, facts: true, topic: Some("logistics".into()), ..Default::default() },
+            );
+            assert!(read_source_entities("set:vault".into()).is_null());
+            // The same for a job whose entity rows all failed to embed, or
+            // an old per-file summary its job never copied into the vault.
+            put(&a, stage_layout::EMBEDDINGS, "phase_1_marker.json",
+                serde_json::json!({ "counts": { "fact": 3, "entity": 1 }, "vault_entities": [] }));
+            put(&a, stage_layout::ENTITIES, "phase_3_marker.json",
+                serde_json::json!({ "entities": [{ "canonical_id": "marisol" }] }));
+            assert!(read_source_entities("set:vault".into()).is_null());
+            assert!(!vault().entities);
+            std::fs::remove_file(a.join(stage_layout::ENTITIES).join("phase_3_marker.json")).unwrap();
+            // Embedded with its entities, whose rows the same job copied
+            // into the vault.
+            embed(&a, &["marisol"]);
+            let pre = SourceAvailability {
+                text: true, facts: true, entities: true, topic: Some("logistics".into()), ..Default::default()
+            };
+            assert_eq!(vault(), pre);
+            // b, mid-job with more facts but none embedded, changes nothing.
+            let b = file("file-b.md", "/in/b.md", "stages-new");
+            mk(&b, stage_layout::INGESTION);
+            facts(&b, "admin", 5);
+            file_ents(&b);
+            assert_eq!(vault(), pre);
+            // A file picked by hand: the same, from its own stages, and its
+            // entity list says so too.
+            assert_eq!(source_availability("file:file-a.md"), pre);
+            assert_eq!(read_source_entities("file:file-a.md".into())["entities"][0]["canonical_id"], "marisol");
+            // b's entities, not embedded, count for nothing on their own.
+            std::fs::remove_dir_all(a.join(stage_layout::ENTITIES)).unwrap();
+            assert_eq!(vault(), SourceAvailability { entities: false, ..pre.clone() });
+            file_ents(&a);
+
+            // Consolidation mid-job (its overlay, not promoted yet, and maybe
+            // cancelled): the vault's store has none of it, so nothing changes,
+            // and the entity list is still the members'.
+            let overlay = base.join("vault").join("set-vault").join("stages-new");
+            ents(&overlay, 3);
+            pats(&overlay, 2);
+            assert_eq!(vault(), pre);
+            assert_eq!(read_source_entities("set:vault".into())["entities"][0]["canonical_id"], "marisol");
+            std::fs::remove_dir_all(&overlay).unwrap();
+
+            // Consolidated, but every set-wide stage published empty (a
+            // small vault with nothing to connect): nothing more to claim.
+            let set = base.join("vault").join("set-vault").join("stages");
+            ents(&set, 0);
+            pats(&set, 0);
+            put(&set, stage_layout::INSIGHTS, "phase_1_marker.json", serde_json::json!({ "cross_domain": [], "critical": [] }));
+            put(&set, stage_layout::ACTIONS, "phase_1_marker.json", serde_json::json!({ "actions": [] }));
+            // (Consolidation replaced the files' entity rows with its own:
+            // none.)
+            assert_eq!(vault(), SourceAvailability { entities: false, ..pre.clone() });
+            // With records: entities, patterns, and the set-wide layer.
+            ents(&set, 4);
+            pats(&set, 1);
+            let full = SourceAvailability { entities: true, patterns: true, synthesis: true, ..pre.clone() };
+            assert_eq!(vault(), full);
+            // A citation of an entity the set's own layer doesn't name (a
+            // file that finished after it) opens from the file that
+            // embedded it.
+            assert!(!read_source_entity("set:vault".into(), "marisol".into()).is_null());
+            assert!(read_source_entity("set:vault".into(), "nobody".into()).is_null());
+            // Insights alone are set-wide too, without claiming patterns.
+            pats(&set, 0);
+            put(&set, stage_layout::INSIGHTS, "phase_1_marker.json", serde_json::json!({ "cross_domain": [{}], "critical": [] }));
+            assert_eq!(vault(), SourceAvailability { patterns: false, ..full });
+
+            // Facts and their topic follow current membership: b embedded
+            // outweighs a, until b leaves the vault.
+            mk(&b, stage_layout::EMBEDDINGS);
+            assert_eq!(vault().topic.as_deref(), Some("admin"));
+            std::fs::write(
+                base.join("config.json"),
+                serde_json::json!({ "sets": { "vault": ["/in/a.md"] } }).to_string(),
+            )
+            .unwrap();
+            assert_eq!(vault().topic.as_deref(), Some("logistics"));
+        });
+    }
+
+    #[test]
     fn set_without_own_data_serves_provisional_member_aggregate() {
         with_home_dir(|home| {
             let base = home.join(".basevault");
@@ -3212,6 +3574,16 @@ mod tests {
             assert_eq!(read_source_facts_for_topic("set:vault".into(), "work".into()).len(), 5);
             let ent = read_source_entity("set:vault".into(), "alice".into());
             assert!(!ent.is_null());
+            // The entity list: a file job with no entity summaries wrote no
+            // marker, so its entities are listed from its entity files, once
+            // its embeddings (which copied them into the vault) are out.
+            assert!(read_source_entities("set:vault".into()).is_null());
+            let emb = base.join("vault/file-a.md/stages").join(stage_layout::EMBEDDINGS);
+            std::fs::create_dir_all(&emb).unwrap();
+            std::fs::write(emb.join("phase_1_marker.json"), r#"{"vault_entities":["alice"]}"#).unwrap();
+            let listed = read_source_entities("set:vault".into());
+            assert_eq!(listed["entities"].as_array().map(|a| a.len()), Some(1));
+            assert_eq!(listed["entities"][0], ent);
             // The moment the set has ANY own data, the provisional view
             // yields to the set's real (overlay-paired) tree.
             let set_new = base.join("vault").join("set-vault").join("stages-new")

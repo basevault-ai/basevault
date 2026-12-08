@@ -1,4 +1,4 @@
-//! Dev-only UI driver: lets `scripts/app-harness` drive the real webview of a
+//! Dev-only UI driver: lets the dev-test harness drive the real webview of a
 //! debug build the way a person would — native mouse/keyboard events handed
 //! to this app's own window, page state read back by running JS in it.
 //!
@@ -137,7 +137,7 @@ pub(crate) fn class_of(cmd: &str) -> Option<Class> {
         | "read_run_file" | "read_source_file" | "vault_document_source" | "export_default_dir" | "read_run_facts"
         | "read_source_facts" | "read_run_facts_for_topic" | "read_source_facts_for_topic"
         | "read_run_facts_all" | "read_source_facts_all" | "read_run_entities"
-        | "read_source_entities" | "read_run_entity" | "read_source_entity"
+        | "read_source_entities" | "read_run_entity" | "read_source_entity" | "source_availability"
         | "read_run_patterns_for_topic" | "read_source_patterns_for_topic"
         | "read_run_patterns_all" | "read_source_patterns_all" | "read_run_insights"
         | "read_source_insights" | "read_run_actions" | "read_source_actions"

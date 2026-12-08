@@ -567,6 +567,7 @@ class VectorStore:
         neighbor_ids: set[tuple[str, str]] | None = None,
         exact_match: tuple[str, ...] = (),
         file_ids: tuple[str, ...] = (),
+        items: tuple = (),
         over_fetch: int = 200,
     ) -> list[tuple[StoredRecord, float]]:
         """Distance-ranked top-k constrained by the supplied filters.
@@ -607,6 +608,7 @@ class VectorStore:
             or bool(kinds)
             or bool(exact_match)
             or bool(file_ids)
+            or bool(items)
         )
 
         if has_records_filter:
@@ -619,6 +621,7 @@ class VectorStore:
                 neighbor_ids=neighbor_ids,
                 exact_match=exact_match,
                 file_ids=file_ids,
+                items=items,
             )
             sql = (
                 "SELECT r.kind, r.record_id, r.text, r.file_id, "
@@ -687,6 +690,8 @@ class VectorStore:
         neighbor_ids: set[tuple[str, str]] | None = None,
         exact_match: tuple[str, ...] = (),
         file_ids: tuple[str, ...] = (),
+        items: tuple = (),
+        kind_order: tuple[str, ...] = (),
     ) -> list[StoredRecord]:
         """Filter-only records SELECT (no KNN, no distance). Returns
         the first ``limit`` records matching every supplied filter.
@@ -699,6 +704,11 @@ class VectorStore:
         a per-lookup ``count`` slice that would lock in
         insertion-order top-N before ranking).
 
+        ``kind_order`` puts the matches in that order of kinds (kinds
+        not named last) before the ``LIMIT``, insertion order within a
+        kind, so the cut keeps the kinds a caller ranks first rather
+        than whatever was stored first.
+
         ``neighbor_ids`` is the precomputed neighbor set from
         ``neighbors_of``; an empty set short-circuits to ``[]`` (no
         neighbors known is distinct from "no neighbor filter")."""
@@ -706,15 +716,23 @@ class VectorStore:
             return []
         clause, params = _records_where(
             kinds=kinds, neighbor_ids=neighbor_ids, exact_match=exact_match,
-            file_ids=file_ids,
+            file_ids=file_ids, items=items,
         )
         where = f" WHERE {clause}" if clause else ""
+        params = list(params)
+        order = ""
+        if kind_order:
+            order = (" ORDER BY CASE kind "
+                     + "WHEN ? THEN ? " * len(kind_order)
+                     + "ELSE ? END, rowid")
+            for i, kind in enumerate(kind_order):
+                params += [kind, i]
+            params.append(len(kind_order))
         sql = (
             "SELECT kind, record_id, text, file_id, source_ref, "
             "section_path, topic, char_offset, extra_json, display_text "
-            f"FROM records{where} LIMIT ?"
+            f"FROM records{where}{order} LIMIT ?"
         )
-        params = list(params)
         params.append(int(limit))
         rows = self.conn.execute(sql, params).fetchall()
         import json as _json
@@ -736,6 +754,7 @@ def _records_where(
     neighbor_ids: set[tuple[str, str]] | None = None,
     exact_match: tuple[str, ...] = (),
     file_ids: tuple[str, ...] = (),
+    items: tuple = (),
 ) -> tuple[str, list[object]]:
     """Compile the shared records-table WHERE clause for the filter
     surface — ``kinds`` → ``kind IN (?, ...)``, ``exact_match`` →
@@ -747,9 +766,29 @@ def _records_where(
     ``aurelius-meditations.txt``), ``neighbor_ids`` →
     row-value ``(kind, record_id) IN ((?, ?), ...)``. AND-composed,
     all bound params, in-order. Empty input → empty clause + empty
-    params (caller omits the WHERE)."""
+    params (caller omits the WHERE). ``items`` → the rows numbered as
+    asked (``item_numbers.ItemRef``: kinds, topic slug or "" for any,
+    number), ORed across the list; the number is the page number the
+    record stores in ``extra`` (``number``; for a fact, also ``numbers``,
+    its number on each topic page it is on)."""
     clauses: list[str] = []
     params: list[object] = []
+    if items:
+        ors = []
+        for item_kinds, topic, number in items:
+            ref = "kind IN (" + ",".join(["?"] * len(item_kinds)) + ")"
+            params.extend(item_kinds)
+            if topic:
+                # On the row's own topic page, or (a fact filed under
+                # several topics) on another page it is listed on.
+                ref += (" AND ((LOWER(topic) = ? AND json_extract(extra_json, '$.number') = ?)"
+                        " OR json_extract(extra_json, '$.numbers.' || json_quote(?)) = ?)")
+                params.extend([topic, int(number), topic, int(number)])
+            else:
+                ref += " AND json_extract(extra_json, '$.number') = ?"
+                params.append(int(number))
+            ors.append("(" + ref + ")")
+        clauses.append("(" + " OR ".join(ors) + ")")
     if kinds:
         clauses.append("kind IN (" + ",".join(["?"] * len(kinds)) + ")")
         params.extend(kinds)

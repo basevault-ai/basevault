@@ -55,10 +55,6 @@ pub(crate) struct AppState {
     /// on the same list `chatbot_list_runs` returns, so the UI's bound
     /// highlight always matches the real binding.
     pub(crate) chatbot_selected_run: Arc<Mutex<Option<String>>>,
-    /// The source a conversation was reopened on when that source was
-    /// never picked by hand. It is the default (not a pick) until
-    /// consolidation writes the vault's pages; from then on the vault is.
-    pub(crate) chatbot_reopened_run: Arc<Mutex<Option<String>>>,
     /// The active conversation's IMMUTABLE ISO-Z id (e.g.
     /// `2026-05-02T13-30-11Z`), not the dir name — so it survives a
     /// rename; resolved to the current dir under `chats_root()` via

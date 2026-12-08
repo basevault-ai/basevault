@@ -352,6 +352,8 @@ def _materialize_calls_from_jsonl(
             # as None instead of clobbering the begin-init.
             if ev.get("llm_status") is not None:
                 rec["llm_status"] = ev.get("llm_status")
+            if ev.get("repeat_guard"):
+                rec["repeat_guard"] = True
         elif kind == "counts":
             rec = by_id.get(cid)
             if rec is None:

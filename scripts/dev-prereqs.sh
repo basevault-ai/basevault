@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Make a worktree launchable with `npm run tauri dev`: node_modules and the
 # bundled Python sidecar, symlinked from the main worktree when possible.
-# Shared by restart.sh and scripts/app-harness. Touches nothing outside the
+# Shared by restart.sh and the dev-test harness. Touches nothing outside the
 # worktree and never stops a running app.
 
 set -uo pipefail

@@ -404,6 +404,89 @@ def test_history_strips_citation_brackets_from_assistant():
     assert "pause" in assistant_msg["content"]
 
 
+def test_history_strip_leaves_no_gap_where_a_citation_was():
+    """A citation goes with the space before it. A gap left before the
+    punctuation ("cost .") reads to the model as a citation with no
+    number, and it copies that shape into its next answer instead of
+    citing. A gap already saved in an earlier answer is closed too."""
+    history = [
+        {"role": "user", "content": "what happened?"},
+        {
+            "role": "assistant",
+            "content": "The repair cost $3,940 [3]. Bob joined in "
+                       "February [1][2], then Carol [4]; both stayed "
+                       "(see [5]).\n- the loyalty card [6]\n"
+                       "An answer saved with a gap already .",
+        },
+    ]
+    out = build_chat_prompt("and then?", history)
+    assistant_msg = next(m for m in out if m["role"] == "assistant")
+    assert assistant_msg["content"] == (
+        "The repair cost $3,940. Bob joined in February, then Carol; "
+        "both stayed (see).\n- the loyalty card\n"
+        "An answer saved with a gap already."
+    )
+
+
+def test_history_strip_keeps_code_as_written():
+    """Code in an earlier answer reaches the model as written, in inline
+    code, ``` and ~~~ fences and an indented block, while the prose
+    around it loses its citations without a gap."""
+    answer = (
+        "Stage everything with `git add .` first [2].\n"
+        "```sh\ngit add .\n  echo  done ;\n```\n"
+        "~~~\ngit add .\n~~~\n"
+        "Or:\n\n    git add .\n\n"
+        "Then commit `arr[1]` [3]. A gap saved earlier ."
+    )
+    history = [
+        {"role": "user", "content": "how do I commit?"},
+        {"role": "assistant", "content": answer},
+    ]
+    out = build_chat_prompt("and push?", history)
+    assistant_msg = next(m for m in out if m["role"] == "assistant")
+    assert assistant_msg["content"] == (
+        "Stage everything with `git add .` first.\n"
+        "```sh\ngit add .\n  echo  done ;\n```\n"
+        "~~~\ngit add .\n~~~\n"
+        "Or:\n\n    git add .\n\n"
+        "Then commit `arr[1]`. A gap saved earlier."
+    )
+
+
+def test_history_strip_keeps_code_at_the_start_and_in_nested_fences():
+    """An answer that opens with an indented block, and a ```` fence
+    holding a ``` example: the command stays as written in both."""
+    history = [
+        {"role": "user", "content": "how?"},
+        {"role": "assistant", "content": "    git add .\nThat stages it [1]."},
+        {"role": "user", "content": "show me in markdown"},
+        {"role": "assistant",
+         "content": "Like this [2]:\n````md\n```sh\ngit add .\n```\n"
+                    "git add .\n````\nDone ."},
+    ]
+    out = build_chat_prompt("ok", history)
+    first, second = [m["content"] for m in out if m["role"] == "assistant"]
+    assert first == "git add .\nThat stages it."
+    assert second == (
+        "Like this:\n````md\n```sh\ngit add .\n```\n"
+        "git add .\n````\nDone."
+    )
+
+
+def test_history_strip_removes_a_citation_in_inline_code():
+    """A citation written as inline code (`[10]`) is still a citation:
+    the UI shows it as one, so it is removed like any other, backticks
+    and the space before it included."""
+    history = [
+        {"role": "user", "content": "what did it cost?"},
+        {"role": "assistant", "content": "The repair cost $3,940 `[10]`."},
+    ]
+    out = build_chat_prompt("and then?", history)
+    assistant_msg = next(m for m in out if m["role"] == "assistant")
+    assert assistant_msg["content"] == "The repair cost $3,940."
+
+
 def test_history_strip_leaves_user_brackets_alone():
     """The strip applies only to assistant content — a user who types
     ``[3]`` (the carryover-resolution path: ``tell me about [3]``)
@@ -814,6 +897,45 @@ def test_build_resources_chunk_len_only_on_chunk_kind():
         rerank_score=8.0,
     )
     assert "chunk_len" not in build_resources("[1]", [hit])[0]
+
+
+def _fact_hit(extra: dict) -> RetrievedRecord:
+    return RetrievedRecord(
+        record=StoredRecord(
+            kind="fact", record_id="finance:1", text="x", extra=extra,
+        ),
+        distance=0.5,
+        rerank_score=8.0,
+    )
+
+
+def test_build_resources_emits_fact_id_when_persisted():
+    """A fact record carrying its fact_id surfaces it on the resource,
+    so the UI finds the cited fact on its page by identity."""
+    res = build_resources("[1]", [_fact_hit({"fact_id": "fact-0123abcd4567"})])
+    assert res[0]["fact_id"] == "fact-0123abcd4567"
+
+
+def test_build_resources_emits_pattern_insight_action_ids():
+    """Pattern, insight and action resources carry their item's id under
+    `<kind>_id`, as facts carry fact_id; a record without one omits it."""
+    for kind, rid, key in (("pattern", "health:0", "pattern_id"),
+                           ("insight", "critical:0", "insight_id"),
+                           ("action", "0", "action_id")):
+        def hit(extra):
+            return RetrievedRecord(
+                record=StoredRecord(kind=kind, record_id=rid, text="x", extra=extra),
+                distance=0.5, rerank_score=8.0)
+        res = build_resources("[1][2]", [hit({key: f"{kind}-0123"}), hit({})])
+        assert res[0][key] == f"{kind}-0123"
+        assert key not in res[1]
+
+
+def test_build_resources_omits_fact_id_for_old_embeddings():
+    """Fact records embedded before the id was stored carry none; the
+    resource omits the key."""
+    assert "fact_id" not in build_resources("[1]", [_fact_hit({})])[0]
+    assert "fact_id" not in build_resources("[1]", [_fact_hit({"fact_id": ""})])[0]
 
 
 def test_build_resources_emits_chat_fields():
@@ -2742,6 +2864,128 @@ def test_is_tool_call_attempt_discriminates_open_object_from_prose():
     assert _is_tool_call_attempt("just a normal answer") is False
 
 
+def _run_turn_on(replies, monkeypatch, result=None):
+    """One chat turn whose model returns ``replies`` in order, each a
+    string or a list of streamed chunks; returns the bubble text, the
+    calls dispatched and the prompts sent. ``result``, a list, gets the
+    ``TurnResult`` and the emitted events."""
+    from engine import chatbot_turn
+
+    seq = iter(replies)
+    prompts, dispatched = [], []
+
+    def _complete(messages, *, on_chunk=None, **kwargs):
+        prompts.append(messages)
+        reply = next(seq)
+        chunks = [reply] if isinstance(reply, str) else reply
+        if on_chunk is not None:
+            for c in chunks:
+                on_chunk(c)
+        return _fake_completion(content="".join(chunks))
+
+    def _capture_dispatch(call, **_kw):
+        dispatched.append(call)
+        return []
+
+    ctx, log = _build_turn_ctx(_complete, monkeypatch=monkeypatch)
+    monkeypatch.setattr(chatbot_turn, "dispatch", _capture_dispatch)
+    res = chatbot_turn.run(ctx)
+    if result is not None:
+        result += [res, log]
+    return _bubble_state(log), dispatched, prompts
+
+
+@pytest.mark.parametrize("keyless", [
+    '{"plan":"Looking up the repair cost","lookups":'
+    '[{"query":"What did the oven repair cost?"}]}',
+    '```json\n{"lookups": [{"query": "What did the oven repair cost?"}]}\n```',
+])
+def test_a_search_call_without_its_tool_key_runs_as_the_search(keyless, monkeypatch):
+    """The model sometimes writes a search call with the ``"tool"`` key
+    left out. It says what it wants, so it runs as that search: no
+    retry, no raw JSON shown, and the answer comes after the lookup."""
+    bubble, dispatched, prompts = _run_turn_on(
+        [keyless, "The repair cost $3,940."], monkeypatch)
+    assert bubble == "The repair cost $3,940."
+    [call] = dispatched
+    assert call.tool == "search"
+    [lk] = call.args["lookups"]
+    assert lk.query == "What did the oven repair cost?"
+    assert len(prompts) == 2
+
+
+@pytest.mark.parametrize("keyless", [
+    '{"plan":"Looking up the repair cost","lookups":[]}',
+    '{"plan":"Looking up the repair cost","lookups":[{"query": "x"',
+])
+def test_a_keyless_call_that_is_not_a_valid_search_is_retried(keyless, monkeypatch):
+    """A reply opening like a keyless call that isn't a valid search
+    (an empty lookup list, broken JSON) is retried with the
+    parse-failure note, never shown as the answer."""
+    from engine import chatbot_turn
+
+    bubble, dispatched, prompts = _run_turn_on(
+        [keyless, "The repair cost $3,940."], monkeypatch)
+    assert bubble == "The repair cost $3,940."
+    assert dispatched == []
+    assert chatbot_turn.PARSE_FAILURE_NOTE in str(prompts[1])
+
+
+@pytest.mark.parametrize("answer", [
+    '{"plan":"Study","steps":["Read chapter one"]}',
+    '{"tooling":["whisk"],"steps":["mix"]}',
+])
+def test_a_json_answer_that_is_not_a_lookup_is_shown(answer, monkeypatch):
+    """A complete object is judged by its keys, not how it opens: one
+    with no tool and no ``lookups`` is an answer the user asked for in
+    JSON, even opening on ``plan`` or ``"tool...``. Shown as written, on
+    a decision call and on the forced final call alike (that one after
+    the search on the user's message that two unparseable calls bring)."""
+    bubble, dispatched, prompts = _run_turn_on([answer], monkeypatch)
+    assert bubble == answer
+    assert dispatched == [] and len(prompts) == 1
+
+    broken = '{"plan":"x","lookups":[{"query": "x"'
+    bubble, dispatched, prompts = _run_turn_on(
+        [broken, broken, answer], monkeypatch)
+    assert bubble == answer
+    assert [c.args["lookups"][0].query for c in dispatched] == ["q"]
+    assert len(prompts) == 3
+
+
+@pytest.mark.parametrize("final", [
+    ['{"plan":"Looking up the repair cost","lookups":',
+     '[{"query":"What did the oven repair cost?"}]}'],
+    ['{"tool": "search", "lookups": ', '[{"query": "q"}]}'],
+    ['{"plan":"Find it","tool":"search",', '"query":"repair"}'],
+])
+def test_a_lookup_on_the_forced_final_call_is_never_shown(final, monkeypatch):
+    """Two malformed lookups use up the retries; the forced final call,
+    which has no tool protocol, comes back as a lookup anyway, streamed
+    in two chunks. Nothing runs it (only the search on the user's message
+    that the used-up retries bring), no chunk of it reaches the screen,
+    and the turn's answer is the try-again text, not the JSON."""
+    from engine import chatbot_turn
+
+    broken = '{"plan":"x","lookups":[{"query": "x"'
+    result = []
+    bubble, dispatched, prompts = _run_turn_on(
+        [broken, broken, final], monkeypatch, result)
+    res, log = result
+    assert [c.args["lookups"][0].query for c in dispatched] == ["q"]
+    assert len(prompts) == 3
+    assert [p.get("delta") for ev, p in log if ev == "chatbot_chunk"] == [
+        chatbot_turn.EMPTY_REPLY_TEXT]
+    assert bubble == res.answer == chatbot_turn.EMPTY_REPLY_TEXT
+
+
+def test_keyless_onset_is_anchored_at_the_start():
+    from engine.chatbot_turn import _is_tool_call_attempt
+
+    assert _is_tool_call_attempt('{"plan": "x", "lookups": []}') is True
+    assert _is_tool_call_attempt('The plan was {"plan": "x"}') is False
+
+
 def test_malformed_tool_call_is_not_leaked_and_retries_with_feedback(monkeypatch):
     """First hop emits a malformed tool call (opens ``{"tool`` but invalid
     JSON); second hop answers in prose. The user must NEVER see the raw
@@ -2778,6 +3022,128 @@ def test_malformed_tool_call_is_not_leaked_and_retries_with_feedback(monkeypatch
     # Diagnostics record the malformed hop distinctly (not prose_answer).
     outcomes = [h.get("hop_outcome") for h in ctx.hops_diag]
     assert "malformed_tool_call" in outcomes
+
+
+def test_retry_after_a_malformed_call_says_nothing_has_been_searched(monkeypatch):
+    """A retry after a tool call that didn't parse runs before any search.
+    Its CONTEXT says no lookup has run yet, so the model is not told a
+    search came back empty that never ran (it passed that on as "nothing
+    in your vault")."""
+    from engine import chatbot_turn
+
+    malformed = '{"tool":"search","lookups":[{"query":"q"}]]}'
+    prompts_seen = []
+    seq = iter([malformed, "An answer."])
+
+    def _complete(messages, *, on_chunk=None, **kwargs):
+        prompts_seen.append(messages)
+        content = next(seq)
+        if on_chunk is not None:
+            on_chunk(content)
+        return _fake_completion(content=content)
+
+    ctx, log = _build_turn_ctx(_complete, monkeypatch=monkeypatch)
+    chatbot_turn.run(ctx)
+    retry = prompts_seen[1][-1]["content"]
+    assert "CONTEXT (numbered):\n(no lookup has run yet this turn, so nothing has been searched)" in retry
+
+
+@pytest.mark.parametrize("reply", [
+    '{"tool":" "search","plan":"p","lookups":[{"query":"oven repair","entry_type":["fact"]}]}',
+    '```json\n{"tool": " "search", "lookups": [{"query": "oven repair", "entry_type": ["fact"]}]}\n```',
+])
+def test_a_tool_name_opened_with_a_stray_quote_is_the_same_call(reply):
+    from engine.chatbot_tools import parse_tool_call, validate_tool_call
+    from engine.chatbot_turn import _repaired_tool_call
+
+    clean = '{"tool":"search","lookups":[{"query":"oven repair","entry_type":["fact"]}]}'
+    assert parse_tool_call(reply) is None
+    assert (validate_tool_call(_repaired_tool_call(reply)).args
+            == validate_tool_call(parse_tool_call(clean)).args)
+
+
+@pytest.mark.parametrize("reply", [
+    '{"tool":"search","lookups":[{"query":"q"}]]}',
+    '{"tool":" "search"","lookups":[{"query":"q"}]}',
+    '{"tool":" "nosuch","lookups":[{"query":"q"}]}',
+    'Sure. {"tool":" "search","lookups":[{"query":"q"}]}',
+])
+def test_other_garbles_are_not_repaired(reply):
+    from engine.chatbot_turn import _repaired_tool_call
+
+    assert _repaired_tool_call(reply) is None
+
+
+def test_a_stray_quote_call_runs_the_models_own_lookup(monkeypatch):
+    bubble, dispatched, prompts = _run_turn_on(
+        ['{"tool":" "search","lookups":[{"query":"oven repair"}]}', "It cost $3,940."],
+        monkeypatch)
+    assert [c.args["lookups"][0].query for c in dispatched] == ["oven repair"]
+    assert len(prompts) == 2 and bubble == "It cost $3,940."
+
+
+_UNPARSEABLE = '{"tool":"search","lookups":[{"query":"x"}]]}'
+
+
+def test_two_unparseable_calls_search_the_users_message_before_the_final(monkeypatch):
+    """The model asked to search and every call it wrote failed to parse.
+    The turn searches the user's message, once, and the forced final
+    answers from what that found, never from a search that did not run."""
+    from engine import chatbot_turn
+
+    prompts, dispatched = [], []
+    seq = iter([_UNPARSEABLE, _UNPARSEABLE, "From the hit [1]."])
+
+    def _complete(messages, *, on_chunk=None, **kwargs):
+        prompts.append(messages)
+        content = next(seq)
+        if on_chunk is not None:
+            on_chunk(content)
+        return _fake_completion(content=content)
+
+    def _dispatch(call, **_kw):
+        dispatched.append(call)
+        return [_hit("diary.txt@3", text="The oven repair cost $3,940.")]
+
+    ctx, log = _build_turn_ctx(_complete, query="what did the oven repair cost",
+                               monkeypatch=monkeypatch)
+    monkeypatch.setattr(chatbot_turn, "dispatch", _dispatch)
+    res = chatbot_turn.run(ctx)
+
+    [call] = dispatched
+    assert call.tool == "search"
+    assert [lk.query for lk in call.args["lookups"]] == ["what did the oven repair cost"]
+    assert len(prompts) == 3
+    assert "[1] " in prompts[2][-1]["content"]
+    assert "The oven repair cost $3,940." in prompts[2][-1]["content"]
+    assert [h["hop_outcome"] for h in ctx.hops_diag][:2] == ["malformed_tool_call", "fallback_search"]
+    assert res.lookup_fired and _bubble_state(log) == "From the hit [1]."
+
+
+def test_two_unparseable_calls_with_no_run_bound_refuse(monkeypatch):
+    from engine import chatbot_turn
+
+    seq = iter([_UNPARSEABLE, _UNPARSEABLE])
+
+    def _complete(messages, *, on_chunk=None, **kwargs):
+        content = next(seq)
+        if on_chunk is not None:
+            on_chunk(content)
+        return _fake_completion(content=content)
+
+    ctx, log = _build_turn_ctx(_complete)
+    res = chatbot_turn.run(ctx)
+    assert res.refused and res.answer == chatbot_turn.NO_CORPUS_REFUSAL_TEXT
+
+
+def test_unparseable_calls_after_a_search_do_not_search_again(monkeypatch):
+    """A search already ran this turn, so its CONTEXT is real: two
+    unparseable calls after it end in the forced final as before."""
+    bubble, dispatched, prompts = _run_turn_on(
+        ['{"tool":"search","lookups":[{"query":"oven"}]}',
+         _UNPARSEABLE, _UNPARSEABLE, "Answer."], monkeypatch)
+    assert [c.args["lookups"][0].query for c in dispatched] == ["oven"]
+    assert len(prompts) == 4 and bubble == "Answer."
 
 
 def test_repeated_malformed_tool_calls_bail_to_grounded_final(monkeypatch):
@@ -3255,6 +3621,9 @@ def test_lookup_unbound_session_refuses_with_deterministic_text(
     assert dones[0]["resources"] is None
     assert dones[0]["run"] is None
     assert dones[0].get("refused") is True
+    # Nothing was picked by hand: reopening this conversation later opens
+    # it on the default source, not on a file picked elsewhere since.
+    assert dones[0]["selection"] == "default"
 
     # The retrieving event is suppressed: the UI never shows
     # "searching…" for a refused-because-unbound turn (no dispatch
@@ -3340,3 +3709,54 @@ def test_resolve_bracket_anchors_handles_empty_accumulator():
     ]}
     chatbot_turn._resolve_bracket_anchors(raw, [])
     assert raw["lookups"][0]["has_neighbor"] == []
+
+
+def test_context_lines_start_with_the_app_label_of_a_numbered_item():
+    """A numbered fact, pattern, insight or action is shown to the model
+    under the label the app gives it; anything else, and an item from a
+    db written before numbers, keeps the bare line."""
+    from engine.chatbot import _context_line
+
+    def line(kind, topic="", number=None, text="body"):
+        extra = {} if number is None else {"number": number}
+        rec = StoredRecord(kind=kind, record_id="x", text=text, display_text=text,
+                           topic=topic, extra=extra)
+        return _context_line(4, RetrievedRecord(record=rec, distance=0.0, rerank_score=None))
+    assert line("insight", number=3) == "[4] Insight 3 · body"
+    assert line("action", number=1) == "[4] Action 1 · body"
+    assert line("fact", "mental_health", 12) == "[4] Mental Health fact 12 · body"
+    assert line("pattern", "work", 2) == "[4] Work pattern 2 · body"
+    assert line("fact", "work") == "[4] body"
+    assert line("chunk", number=5) == "[4] body"
+
+
+def test_context_line_of_a_chat_turn_names_its_conversation():
+    """A chat turn reads as a dated turn of a conversation, so the model
+    can tell an earlier exchange from a source file. The date is the
+    local day the turn was answered (the clock the turn's "today" uses),
+    else the conversation's start date."""
+    import time
+    from engine.chatbot import _context_line
+
+    def line(extra):
+        rec = StoredRecord(kind="chat", record_id="chat:2026-11-20T10-00-00Z@1",
+                           text="Type: chat\n\nUser: q\n\nAssistant: a",
+                           display_text="User: q\n\nAssistant: a", extra=extra)
+        return _context_line(2, RetrievedRecord(record=rec, distance=0.0, rerank_score=None))
+    ts = 1795000000000
+    local_day = time.strftime("%Y-%m-%d", time.localtime(ts / 1000))
+    assert line({"title": "kq7d", "chat_date": "2026-11-20", "ts": ts}) == (
+        f"[2] Chat turn · {local_day} · User: q  Assistant: a")
+    assert line({"title": "kq7d", "chat_date": "2026-11-20", "ts": 0}) == (
+        "[2] Chat turn · 2026-11-20 · User: q  Assistant: a")
+    assert line({}) == "[2] Chat turn · User: q  Assistant: a"
+
+
+def test_vault_briefing_describes_every_kind_the_search_tool_accepts():
+    """The model is told what each searchable kind holds: a kind the tool
+    accepts but the briefing never names is one the model has no reason
+    to ask for (earlier conversations' turns went unsearched that way)."""
+    from engine.chatbot import _VAULT_SCHEMA
+    from engine.chatbot_tools import SEARCHABLE_KINDS
+    for kind in sorted(SEARCHABLE_KINDS):
+        assert f"  - {kind} — " in _VAULT_SCHEMA, kind

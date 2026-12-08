@@ -169,6 +169,18 @@ def close_extract_empty(ctx, completed_calls: int) -> None:
     }), flush=True)
 
 
+def _driver_stage0(ctx, initial: dict) -> None:
+    """Stage 0 for a job with no splitter phase: load the splits into
+    ``initial``, then plan timeprop at the batches it will pack from
+    them, before its first call (the pre-scan only guessed from size)."""
+    from engine.phases.extraction import _register_estimates
+    from engine.phases.ingestion_splitter import compute_stage0
+    from engine.phases.timeprop import timeprop_batches
+    initial.update(compute_stage0(initial))
+    _register_estimates(ctx, {"timeprop": max(
+        1, len(timeprop_batches(list(initial.get("docs") or []))))})
+
+
 def run_pipeline_job(
     ctx,
     paths: list[str],
@@ -343,8 +355,7 @@ def run_pipeline_job(
         from kernel.enums import PhaseName as _PN
         if all(n is not _PN.INGESTION_SPLITTER
                for n, _ in job_cls(dict(initial)).phase_specs()):
-            from engine.phases.ingestion_splitter import compute_stage0
-            initial.update(compute_stage0(initial))
+            _driver_stage0(ctx, initial)
 
     # THE run: one job, one env, one Job.run. Resume runs the job's
     # declared order (computed above) from the first still-pending phase.

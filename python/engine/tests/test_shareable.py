@@ -1768,6 +1768,28 @@ def test_invalid_tool_call_carries_no_lookups_block():
     assert m.hops[0].hop_outcome is s.HopOutcome.invalid_tool_call
 
 
+def test_fallback_search_hop_keeps_its_outcome_and_lookups_when_saved():
+    """The search the runtime runs on the user's message after the
+    model's calls never parsed is saved as itself, with its lookups,
+    not as a prose answer."""
+    m = _build(
+        lookup_fired=True, store_bound=True,
+        hops_diag=[
+            _hop_diag(hop_outcome="malformed_tool_call", store_open_ms=None,
+                      dispatch_ms=None, union_after=None),
+            _hop_diag(hop_outcome="fallback_search", union_after=1,
+                      per_lookup=[_lookup_diag()]),
+        ],
+    )
+    hop = m.hops[1]
+    assert hop.hop_outcome is s.HopOutcome.fallback_search
+    assert len(hop.lookups) == 1 and hop.union_size_after == 1
+    s._assert_content_free(m)
+    saved = json.loads(json.dumps(s._to_jsonable(m)))
+    assert [h["hop_outcome"] for h in saved["hops"]] == ["malformed_tool_call", "fallback_search"]
+    assert len(saved["hops"][1]["lookups"]) == 1
+
+
 def test_hop_marker_carries_react_budget_and_attempts():
     m = _build(
         lookup_fired=True, store_bound=True,

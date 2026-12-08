@@ -655,7 +655,7 @@ describe("ChatbotHelper — multi-turn transcript", () => {
     const input = screen.getByTestId("chatbot-helper-input");
     await user.type(input, "first question");
     await user.click(screen.getByTestId("chatbot-helper-send"));
-    act(() => { handler({ payload: { event: "chatbot_chunk", delta: "I don't have a corpus to search yet — finish ingesting a folder, then start a new chat to use it." } }); });
+    act(() => { handler({ payload: { event: "chatbot_chunk", delta: "Nothing is in your vault yet — add a file, and this chat will search it as soon as its text is ready." } }); });
     act(() => { handler({ payload: { event: "chatbot_done", resources: null, run: null, refused: true } }); });
     await user.type(input, "again");
     await user.click(screen.getByTestId("chatbot-helper-send"));
@@ -883,11 +883,14 @@ describe("ChatbotHelper — multi-turn transcript", () => {
     expect(resolveResource).not.toHaveBeenCalled();
     // Label carries the message snippet (the user's question), so two
     // citations to different messages of the same convo aren't identical.
+    // The cited conversation isn't in this list (it holds only the open
+    // one), so its name reads as a plain "Conversation", dated by its id.
     await waitFor(() => {
       const label = screen.getByTestId("chatbot-helper-resource-1").textContent;
-      expect(label).toContain("cli-chat-3");
-      expect(label).toContain("who is Alice");
+      expect(label).toContain("Conversation\u00a0·\u00a0who is Alice");
     });
+    expect(screen.getByTestId("chatbot-helper-resource-date-1").textContent)
+      .toBe(prettyDate("2026-07-20T01:36:34Z"));
     // Clicking cites back to the source conversation — switches to it
     // (loads its turns), doesn't route to the vault file tree.
     await user.click(screen.getByTestId("chatbot-helper-resource-open-1"));
@@ -1020,6 +1023,41 @@ describe("ChatbotHelper — multi-turn transcript", () => {
       expect.anything(),
       "run-B",
     );
+  });
+
+  it("a finished job relabels the open turns, so a renumbered item shows its new number", async () => {
+    // A reconsolidation can move an insight from 1 to 2 on its page.
+    // The label comes from the page, so an open turn re-reads it when
+    // the job ends (`runs-changed`), not on each progress tick.
+    const user = userEvent.setup();
+    let number = 1;
+    const resolveResource = vi.fn(async (r, runId) => ({
+      relPath: "insights", label: `Insight ${number} · Routine @ ${runId}`,
+    }));
+    const on = {};
+    vi.mocked(listen).mockImplementation(async (evt, fn) => {
+      on[evt] = fn;
+      return () => {};
+    });
+    vi.mocked(invoke).mockImplementation(convoMock());
+    render(<ChatbotHelper onOpenResource={vi.fn()} resolveResource={resolveResource} />);
+    openChatPanel();
+    await waitFor(() => expect(on["chatbot-event"]).toBeTruthy());
+    await user.type(screen.getByTestId("chatbot-helper-input"), "what links my routines?");
+    await user.click(screen.getByTestId("chatbot-helper-send"));
+    act(() => {
+      on["chatbot-event"]({ payload: {
+        event: "chatbot_done", run: "set:vault",
+        resources: [{ index: 1, kind: "insight", record_id: "cross_domain:0" }],
+      } });
+    });
+    const row = () => screen.getByTestId("chatbot-helper-resource-open-1").textContent;
+    await waitFor(() => expect(row()).toContain("Insight 1"));
+    number = 2;
+    on["pipeline-progress"]?.({ payload: {} });
+    await act(async () => { on["runs-changed"]({ payload: "job-1" }); });
+    await waitFor(() => expect(row()).toContain("Insight 2"));
+    expect(row()).toContain("@ set:vault");
   });
 
   it("renders the explicit empty state when the tool matched nothing", async () => {
@@ -1367,18 +1405,25 @@ describe("runRefDate / prettyDate — date-only on references", () => {
     expect(mixed).toContain("[2] fact · w · May 1");
   });
 
-  it("buildReplyCopyText labels a chat citation as '<title> · <message snippet>'", () => {
-    // A chat citation cites back to ONE message: the label is the convo's
-    // title + a snippet of that message, so two messages of the same convo
-    // aren't identical rows (#1181). The run date is not appended.
+  it("buildReplyCopyText labels a chat citation as '<conversation> · <message snippet> · <its date>'", () => {
+    // A chat citation cites back to ONE message: the label is the
+    // conversation's name as the picker shows it + a snippet of that
+    // message, so two messages of the same convo aren't identical rows
+    // (#1181). The date is the conversation's, not the run's (#1349).
     const chat = {
       index: 1, kind: "chat", record_id: "chat:2026-07-20T01-36-34Z@2",
-      cid: "2026-07-20T01-36-34Z", title: "cli-chat-3",
+      cid: "2026-07-20T01-36-34Z", title: "kq7d",
       preview: "User: who is Alice\nAssistant: your cousin",
     };
-    const txt = buildReplyCopyText("Body [1]", [chat], "src", "May 1");
-    expect(txt).toContain("[1] cli-chat-3 · who is Alice");
-    expect(txt).not.toContain("who is Alice · May 1");
+    const day = prettyDate("2026-07-20T01:36:34Z");
+    const conv = (alias) => [{ id: "2026-07-20T01-36-34Z", alias, display_label: "Conversation 3", name: "x" }];
+    expect(buildReplyCopyText("Body [1]", [chat], "src", "May 1", conv("")))
+      .toContain(`[1] Conversation 3 · who is Alice · ${day}`);
+    expect(buildReplyCopyText("Body [1]", [chat], "src", "May 1", conv("Alice notes")))
+      .toContain(`[1] Conversation “Alice notes” · who is Alice · ${day}`);
+    // A conversation the list doesn't hold still reads as one.
+    expect(buildReplyCopyText("Body [1]", [chat], "src", "May 1", []))
+      .toContain(`[1] Conversation · who is Alice · ${day}`);
   });
 });
 
@@ -2477,6 +2522,158 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
     });
   });
 
+  it("a label read that lands after a switch never patches the other conversation's turn of the same id", async () => {
+    // Turn ids restart in every conversation. A job ending starts a
+    // relabel of conversation 2's turn 1; the user switches to
+    // conversation 1, whose turn 1 resolves; the late read for 2 must
+    // not replace 1's citation (label, and the anchor a click follows).
+    const turn = (rid) => ({
+      id: 1, q: "q", a: "Per [1]", status: "done", retrieving: false,
+      retrievingQuery: "", runId: "set:vault",
+      resources: [{ index: 1, kind: "insight", record_id: rid }],
+    });
+    vi.mocked(invoke).mockImplementation(multiConvoInvoke({
+      [C1.id]: { open: true, turns: [turn("c1:1")] },
+      [C2.id]: { open: true, turns: [turn("c2:1")] },
+    }));
+    const on = {};
+    vi.mocked(listen).mockImplementation(async (evt, fn) => {
+      on[evt] = fn;
+      return () => {};
+    });
+    let hold = false;
+    let release;
+    const resolveResource = vi.fn((r) => {
+      const res = { relPath: `p/${r.record_id}`, anchor: r.record_id, label: `label ${r.record_id}` };
+      if (hold && r.record_id === "c2:1") {
+        return new Promise((ok) => { release = () => ok(res); });
+      }
+      return Promise.resolve(res);
+    });
+    const onOpenResource = vi.fn();
+    render(<ChatbotHelper resolveResource={resolveResource} onOpenResource={onOpenResource} />);
+    openChatPanel();
+    const row = () => screen.getByTestId("chatbot-helper-resource-open-1").textContent;
+    await waitFor(() => expect(row()).toContain("label c2:1"));
+    hold = true;
+    await act(async () => { on["runs-changed"]({ payload: "job-1" }); });
+    expect(release).toBeTypeOf("function");
+    fireEvent.click(await screen.findByTestId("chatbot-helper-threadtoggle"));
+    fireEvent.click(screen.getByText(C1.label));
+    await waitFor(() => expect(row()).toContain("label c1:1"));
+    await act(async () => { release(); });
+    expect(row()).toContain("label c1:1");
+    fireEvent.click(screen.getByTestId("chatbot-helper-resource-open-1"));
+    expect(onOpenResource).toHaveBeenCalledWith(
+      expect.objectContaining({ record_id: "c1:1", anchor: "c1:1" }), "set:vault");
+  });
+
+  it("no label read that lands while the next conversation loads saves the old transcript under the new id", async () => {
+    // Switching points saves at the new conversation before its
+    // transcript arrives. A label read for the old conversation landing
+    // in that window (started before the switch or during it) must not
+    // change the shown turns, or the persistence effect would write the
+    // old transcript into the new conversation.
+    const turn = (rid) => ({
+      id: 1, q: "q", a: "Per [1]", status: "done", retrieving: false,
+      retrievingQuery: "", runId: "set:vault",
+      resources: [{ index: 1, kind: "insight", record_id: rid }],
+    });
+    let releaseLoad;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "chatbot_list_conversations") return [C2, C1];
+      if (cmd === "chatbot_load_conversation") {
+        if (args.id === C2.id) return { open: true, turns: [turn("c2:1")] };
+        return new Promise((ok) => {
+          releaseLoad = () => ok({ open: true, turns: [turn("c1:1")] });
+        });
+      }
+      return undefined;
+    });
+    const on = {};
+    vi.mocked(listen).mockImplementation(async (evt, fn) => {
+      on[evt] = fn;
+      return () => {};
+    });
+    let hold = false;
+    const releases = [];
+    const resolveResource = vi.fn((r) => {
+      const res = { relPath: `p/${r.record_id}`, anchor: r.record_id, label: `label ${r.record_id} v${releases.length}` };
+      if (hold) return new Promise((ok) => { releases.push(() => ok(res)); });
+      return Promise.resolve(res);
+    });
+    render(<ChatbotHelper resolveResource={resolveResource} onOpenResource={vi.fn()} />);
+    openChatPanel();
+    const row = () => screen.getByTestId("chatbot-helper-resource-open-1").textContent;
+    await waitFor(() => expect(row()).toContain("label c2:1"));
+    hold = true;
+    await act(async () => { on["runs-changed"]({ payload: "job-1" }); });
+    fireEvent.click(await screen.findByTestId("chatbot-helper-threadtoggle"));
+    fireEvent.click(screen.getByText(C1.label));
+    await waitFor(() => expect(releaseLoad).toBeTypeOf("function"));
+    await act(async () => { on["runs-changed"]({ payload: "job-2" }); });
+    expect(releases.length).toBe(2);
+    await act(async () => { releases.forEach((r) => r()); });
+    const savedTo = (id) => vi.mocked(invoke).mock.calls.filter(
+      (c) => c[0] === "chatbot_save_conversation" && c[1].id === id);
+    expect(savedTo(C1.id).filter((c) => JSON.stringify(c[1].state).includes("c2:1"))).toEqual([]);
+    hold = false;
+    await act(async () => { releaseLoad(); });
+    await waitFor(() => expect(row()).toContain("label c1:1"));
+    expect(savedTo(C1.id).filter((c) => JSON.stringify(c[1].state).includes("c2:1"))).toEqual([]);
+  });
+
+  it("a job ending after the next transcript loads but before it renders relabels nothing", async () => {
+    // Between the load landing and the next render, the relabel callback
+    // still holds the old conversation's turns. Its results must not land
+    // on the new conversation's turn of the same id.
+    const turn = (rid) => ({
+      id: 1, q: "q", a: "Per [1]", status: "done", retrieving: false,
+      retrievingQuery: "", runId: "set:vault",
+      resources: [{ index: 1, kind: "insight", record_id: rid }],
+    });
+    const on = {};
+    vi.mocked(invoke).mockImplementation((cmd, args) => {
+      if (cmd === "chatbot_list_conversations") return Promise.resolve([C2, C1]);
+      if (cmd === "chatbot_load_conversation") {
+        const p = Promise.resolve({ open: true, turns: [turn(args.id === C2.id ? "c2:1" : "c1:1")] });
+        if (args.id === C1.id) {
+          // Queued behind the component's own handler for this load:
+          // runs right after the transcript is applied, before React renders.
+          p.then(() => Promise.resolve().then(() => on["runs-changed"]({ payload: "job-1" })));
+        }
+        return p;
+      }
+      return Promise.resolve(undefined);
+    });
+    vi.mocked(listen).mockImplementation(async (evt, fn) => {
+      on[evt] = fn;
+      return () => {};
+    });
+    let hold = false;
+    const releases = [];
+    const resolveResource = vi.fn((r) => {
+      const res = { relPath: `p/${r.record_id}`, anchor: r.record_id, label: `label ${r.record_id}` };
+      if (hold && r.record_id === "c2:1") return new Promise((ok) => { releases.push(() => ok(res)); });
+      return Promise.resolve(res);
+    });
+    const onOpenResource = vi.fn();
+    render(<ChatbotHelper resolveResource={resolveResource} onOpenResource={onOpenResource} />);
+    openChatPanel();
+    const row = () => screen.getByTestId("chatbot-helper-resource-open-1").textContent;
+    await waitFor(() => expect(row()).toContain("label c2:1"));
+    hold = true;
+    fireEvent.click(await screen.findByTestId("chatbot-helper-threadtoggle"));
+    fireEvent.click(screen.getByText(C1.label));
+    await waitFor(() => expect(row()).toContain("label c1:1"));
+    expect(releases.length).toBe(1);
+    await act(async () => { releases.forEach((r) => r()); });
+    expect(row()).toContain("label c1:1");
+    fireEvent.click(screen.getByTestId("chatbot-helper-resource-open-1"));
+    expect(onOpenResource).toHaveBeenCalledWith(
+      expect.objectContaining({ record_id: "c1:1" }), "set:vault");
+  });
+
   it("switching loads that conversation and re-scopes the active conversation", async () => {
     vi.mocked(listen).mockResolvedValue(() => {});
     vi.mocked(invoke).mockImplementation(
@@ -2542,6 +2739,34 @@ describe("ChatbotHelper — conversation/thread picker (#565)", () => {
       expect(lastInvokeArgs("chatbot_set_active_conversation")).toEqual({
         id: C1.id,
         runId: "file:file-a.md",
+        runPicked: false,
+      }),
+    );
+  });
+
+  it("a conversation last answered unpicked before the vault had a source reopens on the default", async () => {
+    vi.mocked(listen).mockResolvedValue(() => {});
+    vi.mocked(invoke).mockImplementation(
+      multiConvoInvoke({
+        [C1.id]: {
+          open: true,
+          turns: [
+            { id: 1, q: "older q", a: "a", status: "done", runId: "file:file-a.md" },
+            { id: 2, q: "before any file", a: "a", status: "done", runId: null, runPicked: false },
+          ],
+        },
+      }),
+    );
+    render(<ChatbotHelper />);
+    openChatPanel();
+    fireEvent.click(
+      await screen.findByTestId("chatbot-helper-threadtoggle"),
+    );
+    fireEvent.click(screen.getByText(C1.label));
+    await waitFor(() =>
+      expect(lastInvokeArgs("chatbot_set_active_conversation")).toEqual({
+        id: C1.id,
+        runId: null,
         runPicked: false,
       }),
     );
@@ -3301,6 +3526,11 @@ describe("ChatbotHelper — attestation is non-blocking for send", () => {
 // WAS the ready-to-chat signal; these pin that it now says so, and says
 // honestly what that tier can and cannot answer.
 describe("ChatbotHelper — first-file readiness beat", () => {
+  // What the chat's source can search, as `source_availability` returns it.
+  const TEXT = { text: true, facts: false, entities: false, synthesis: false, topic: null };
+  const FACTS = { ...TEXT, facts: true, topic: "logistics" };
+  const ALL = { ...FACTS, entities: true, patterns: true, synthesis: true };
+
   it("shows the generic invitation when readiness is unknown", async () => {
     await renderAndGetHandler();
     expect(screen.getByTestId("chatbot-helper-beat-generic")).toBeTruthy();
@@ -3308,7 +3538,7 @@ describe("ChatbotHelper — first-file readiness beat", () => {
 
   it("shows the generic invitation on an empty vault", async () => {
     await renderAndGetHandler({
-      readiness: { tier: "empty", fileName: "", fileCount: 0 },
+      readiness: { availability: null, fileName: "", fileCount: 0 },
     });
     expect(screen.getByTestId("chatbot-helper-beat-generic")).toBeTruthy();
   });
@@ -3316,7 +3546,7 @@ describe("ChatbotHelper — first-file readiness beat", () => {
   it("names the file and scopes the claim to TEXT at the fast tier", async () => {
     await renderAndGetHandler({
       readiness: {
-        tier: "fast", fileName: "notes.md", fileCount: 1,
+        availability: TEXT, fileName: "notes.md", fileCount: 1,
         deepPassRunning: true,
       },
     });
@@ -3332,7 +3562,7 @@ describe("ChatbotHelper — first-file readiness beat", () => {
   it("does not claim extraction is running when nothing is in flight", async () => {
     await renderAndGetHandler({
       readiness: {
-        tier: "fast", fileName: "notes.md", fileCount: 1,
+        availability: TEXT, fileName: "notes.md", fileCount: 1,
         deepPassRunning: false,
       },
     });
@@ -3343,13 +3573,13 @@ describe("ChatbotHelper — first-file readiness beat", () => {
 
   it("pluralizes a multi-file vault without pretending it is one file", async () => {
     const { rerender } = await renderAndGetHandler({
-      readiness: { tier: "fast", fileName: "notes.md", fileCount: 2 },
+      readiness: { availability: TEXT, fileName: "notes.md", fileCount: 2 },
     });
     expect(screen.getByTestId("chatbot-helper-beat-fast").textContent)
       .toContain("notes.md and 1 other are ready.");
     rerender(
       <ChatbotHelper
-        readiness={{ tier: "fast", fileName: "notes.md", fileCount: 3 }}
+        readiness={{ availability: TEXT, fileName: "notes.md", fileCount: 3 }}
       />,
     );
     expect(screen.getByTestId("chatbot-helper-beat-fast").textContent)
@@ -3358,23 +3588,61 @@ describe("ChatbotHelper — first-file readiness beat", () => {
 
   it("upgrades to the consolidated beat once the set-wide layer lands", async () => {
     const { rerender } = await renderAndGetHandler({
-      readiness: { tier: "fast", fileName: "notes.md", fileCount: 1 },
+      readiness: { availability: TEXT, fileName: "notes.md", fileCount: 1 },
     });
     expect(screen.queryByTestId("chatbot-helper-beat-fast")).toBeTruthy();
     rerender(
       <ChatbotHelper
-        readiness={{ tier: "full", fileName: "notes.md", fileCount: 1 }}
+        readiness={{ availability: ALL, fileName: "notes.md", fileCount: 1 }}
       />,
     );
     expect(screen.queryByTestId("chatbot-helper-beat-fast")).toBeNull();
     const beat = screen.getByTestId("chatbot-helper-beat-full");
-    expect(beat.textContent).toContain("Facts, entities and patterns");
+    expect(beat.textContent).toContain("Facts, entities and patterns from across your files");
+    // Consolidation found no pattern: none is promised.
+    rerender(
+      <ChatbotHelper
+        readiness={{
+          availability: { ...ALL, patterns: false }, fileName: "notes.md", fileCount: 1,
+        }}
+      />,
+    );
+    expect(screen.getByTestId("chatbot-helper-beat-full").textContent)
+      .toContain("Facts and entities from across your files");
+  });
+
+  it("says facts are searchable once they are, and what the vault still lacks", async () => {
+    const { rerender } = await renderAndGetHandler({
+      readiness: { availability: FACTS, fileName: "notes", fileCount: 2 },
+    });
+    const beat = screen.getByTestId("chatbot-helper-beat-processed");
+    // Names no file: the other may still be extracting.
+    expect(beat.textContent).toContain("Facts are ready.");
+    expect(beat.textContent).not.toContain("notes");
+    expect(beat.textContent).toContain("The facts of the files processed so far are searchable now");
+    // Promises nothing more: a vault can consolidate to no pattern,
+    // insight or action at all.
+    expect(beat.textContent).not.toContain("consolidating");
+    // A file picked by hand names itself and what it holds, and is not
+    // waiting on the vault.
+    rerender(
+      <ChatbotHelper
+        readiness={{
+          availability: { ...FACTS, entities: true }, fileName: "notes",
+          fileCount: 1, isFile: true,
+        }}
+      />,
+    );
+    const file = screen.getByTestId("chatbot-helper-beat-processed");
+    expect(file.textContent).toContain("notes is processed.");
+    expect(file.textContent).toContain("Its facts and entities are searchable now");
+    expect(file.textContent).not.toContain("consolidating");
   });
 
   it("is onboarding, not chrome — the beat goes once a turn exists", async () => {
     const user = userEvent.setup();
     await renderAndGetHandler({
-      readiness: { tier: "fast", fileName: "notes.md", fileCount: 1 },
+      readiness: { availability: TEXT, fileName: "notes.md", fileCount: 1 },
     });
     expect(screen.queryByTestId("chatbot-helper-beat-fast")).toBeTruthy();
     await user.type(screen.getByTestId("chatbot-helper-input"), "hi");

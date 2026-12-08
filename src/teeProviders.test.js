@@ -143,16 +143,16 @@ describe("defaultStageModels", () => {
     expect(map.entities_dedupe).toEqual({ model: "gemma4-31b", reasoning: false });
   });
 
-  it("ships patterns + insights + actions on glm-5-3 reasoning OFF", () => {
+  it("ships timeprop + patterns + actions on glm-5-3 reasoning OFF", () => {
     const map = defaultStageModels();
-    for (const stage of ["patterns", "insights", "actions"]) {
+    for (const stage of ["timeprop", "patterns", "actions"]) {
       expect(map[stage]).toEqual({ model: "glm-5-3", reasoning: false });
     }
   });
 
-  it("ships timeprop on deepseek-v4-1-flash reasoning OFF", () => {
-    expect(defaultStageModels().timeprop).toEqual({
-      model: "deepseek-v4-1-flash", reasoning: false,
+  it("ships insights on glm-5-3 reasoning ON", () => {
+    expect(defaultStageModels().insights).toEqual({
+      model: "glm-5-3", reasoning: true,
     });
   });
 

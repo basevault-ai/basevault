@@ -110,7 +110,7 @@ def build_env(
                 resolve_chatbot_from_config(_read_config()).get("reasoning")
             )
         else:
-            thinking = _stage_reasoning(_stage_key_for_phase(pn))
+            thinking = _stage_reasoning(_stage_key_for_phase(pn), mode)
         env.register_spec(pn, spec, spec, thinking)
         if pn not in (PhaseName.CHAT, PhaseName.EMBEDDINGS,
                       PhaseName.INGESTION_VISION):

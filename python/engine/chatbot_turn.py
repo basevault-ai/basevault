@@ -30,6 +30,8 @@ the sidecar uses to emit the final ``chatbot_done`` + shareable markers.
 """
 from __future__ import annotations
 
+import copy
+import dataclasses
 import json
 import re
 import time
@@ -44,7 +46,8 @@ from engine.chatbot import (
     build_grounded_prompt,
     neutralize_dead_brackets,
 )
-from engine.chatbot_dispatch import dispatch
+from engine.chatbot_dispatch import dispatch, row_key
+from engine.item_numbers import with_matched_page
 from engine.chatbot_tools import (
     DEFAULT_K,
     LOCAL_DEFAULT_K,
@@ -52,6 +55,7 @@ from engine.chatbot_tools import (
     LOCAL_MAX_LOOKUPS,
     MAX_COUNT,
     MAX_LOOKUPS,
+    TOOLS,
     ToolCall,
     ToolCallError,
     describe,
@@ -105,8 +109,8 @@ PARSE_FAILURE_NOTE = (
 # hallucinate; paired with the still-`boundRun=null` selector state the
 # user has an unambiguous signal that the corpus is empty.
 NO_CORPUS_REFUSAL_TEXT = (
-    "I don't have a corpus to search yet — finish ingesting a folder, "
-    "then start a new chat to use it."
+    "Nothing is in your vault yet — add a file, and this chat will search "
+    "it as soon as its text is ready."
 )
 
 # Shown when every hop this turn came back with no usable text after the
@@ -162,6 +166,18 @@ def _caps_for_mode(mode: Mode) -> tuple[int, int, int, int]:
 # ``{"tool``, ``{ "tool``, ``{\n  "tool``, etc.
 _TOOL_CALL_ONSET_RE = re.compile(r'\{\s*"tool')
 
+# A tool call written without its "tool" key, opening on one of the call's
+# other keys: {"plan": …, "lookups": …}.
+_KEYLESS_CALL_ONSET_RE = re.compile(r'\{\s*"(?:plan|lookups)"')
+
+# A tool name opened with a stray quote: {"tool":" "search", … The one
+# garble the chat model repeats; the rest go to the parse retry.
+_STRAY_TOOL_QUOTE_RE = re.compile(r'(\{\s*"tool"\s*:\s*)"\s*"')
+
+# A broken object that opens on one of the call's own keys, named in full:
+# {"tool": …, {"plan": … or {"lookups": … (not {"tooling": …).
+_CALL_KEY_ONSET_RE = re.compile(r'\{\s*"(?:tool|plan|lookups)"\s*:')
+
 
 def _is_tool_call_attempt(reply: str) -> bool:
     """True when ``reply`` structurally OPENS a ``{"tool": ...}`` object
@@ -176,14 +192,117 @@ def _is_tool_call_attempt(reply: str) -> bool:
     START of the reply (after optional whitespace / a code fence) so
     prose that merely quotes the protocol (``the format is {"tool": …``)
     does not trip it — that genuinely is a prose answer.
+
+    A reply opening on the call's other keys (``{"plan": …, "lookups":
+    …}``) with the ``"tool"`` key left out is an attempt too: shown as
+    the answer, it reads as raw JSON, and later answers in the
+    conversation copy it. One that is a valid search call apart from the
+    key runs as one (``_keyless_search_call``); the rest are retried.
+
+    A complete object is judged by its keys, in any order: a known tool
+    under ``"tool"``, or ``"lookups"`` with no ``"tool"``. Anything else
+    (``{"plan": "Study", "steps": […]}``, ``{"tooling": […]}``) is an
+    answer the user asked for in JSON. Only a broken object is judged by
+    how it opens, and then by a call key named in full.
     """
+    s = _reply_head(reply)
+    if not s.startswith("{"):
+        return False
+    try:
+        obj, _end = json.JSONDecoder().raw_decode(s)
+    except (json.JSONDecodeError, ValueError):
+        return _CALL_KEY_ONSET_RE.match(s) is not None
+    if not isinstance(obj, dict):
+        return False
+    if "tool" in obj:
+        return isinstance(obj["tool"], str) and obj["tool"] in TOOLS
+    return "lookups" in obj
+
+
+def _reply_head(reply: str) -> str:
+    """``reply`` from its first content: leading whitespace and an
+    opening ```json fence skipped."""
     s = reply.lstrip()
     if s.startswith("```"):
         s = s[3:]
         if s[:4].lower() == "json":
             s = s[4:]
         s = s.lstrip()
-    return _TOOL_CALL_ONSET_RE.match(s) is not None
+    return s
+
+
+def _keyless_search_call(
+    reply: str, acc: "list[RetrievedRecord]", mode: Mode,
+) -> dict | None:
+    """The search call ``reply`` makes with its ``"tool"`` key left out,
+    or ``None``.
+
+    The reply must open with ``{"plan"`` or ``{"lookups"``, and that
+    object must carry ``lookups`` and pass the same validation as a
+    search call that named its tool. Only the vault search takes a
+    ``lookups`` array as its own shape, so supplying ``"search"`` asks
+    for nothing the model did not; web search is never supplied. A
+    reply that falls short is left to the malformed-call retry.
+    """
+    s = _reply_head(reply)
+    if not _KEYLESS_CALL_ONSET_RE.match(s):
+        return None
+    try:
+        obj, _end = json.JSONDecoder().raw_decode(s)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(obj, dict) or "tool" in obj or "lookups" not in obj:
+        return None
+    raw_call = {"tool": "search", **obj}
+    probe = copy.deepcopy(raw_call)
+    _resolve_bracket_anchors(probe, acc)
+    default_k, max_count, max_lookups, _cap = _caps_for_mode(mode)
+    try:
+        validate_tool_call(
+            probe, default_k=default_k, max_count=max_count,
+            max_lookups=max_lookups,
+        )
+    except ToolCallError:
+        return None
+    return raw_call
+
+
+def _repaired_tool_call(reply: str) -> dict | None:
+    """The tool call ``reply`` makes with a stray quote opening its tool
+    name (``{"tool":" "search", …``), or ``None``.
+
+    Only that one form, at the head of the reply, and only when the
+    repaired object names a known tool. It then goes through the same
+    anchor resolution and validation as any call the model makes.
+    """
+    s = _reply_head(reply)
+    m = _STRAY_TOOL_QUOTE_RE.match(s)
+    if m is None:
+        return None
+    try:
+        obj, _end = json.JSONDecoder().raw_decode(m.group(1) + '"' + s[m.end():])
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("tool"), str) or obj["tool"] not in TOOLS:
+        return None
+    return obj
+
+
+def _fallback_search_call(query: str, mode: Mode) -> dict | None:
+    """A vault search on the user's own message, or ``None`` when that
+    message is not a valid lookup. Run when the model asked to search but
+    every call it wrote failed to parse, so the turn never answers from a
+    search that did not happen."""
+    raw_call = {"tool": "search", "lookups": [{"query": query}]}
+    default_k, max_count, max_lookups, _cap = _caps_for_mode(mode)
+    try:
+        validate_tool_call(
+            copy.deepcopy(raw_call), default_k=default_k,
+            max_count=max_count, max_lookups=max_lookups,
+        )
+    except ToolCallError:
+        return None
+    return raw_call
 
 
 class _StreamGate:
@@ -214,9 +333,10 @@ class _StreamGate:
     non-streamed response and ``on_chunk`` never fires) still has the
     captured text to fall back on.
 
-    Pass ``gated=False`` to open the gate immediately — the
-    ``grounded_final`` persona is structurally forced to be an answer
-    (no tool-call protocol) and streams from delta one.
+    Pass ``gated=False`` for the ``grounded_final`` persona: it has no
+    tool-call protocol, so the onset probes that cut a reply off are
+    skipped. A reply opening with ``{`` or a fence is still held back
+    until it is complete, like on every call.
     """
 
     __slots__ = (
@@ -226,7 +346,11 @@ class _StreamGate:
 
     def __init__(self, emit: Callable[..., None], *, gated: bool) -> None:
         self._emit = emit
-        self._state = "undecided" if gated else "streaming"
+        # Every call holds back a reply that opens with ``{`` or a fence
+        # until it is complete: even the forced final answer, whose
+        # protocol has no tool call, can come back as one, and that must
+        # never reach the screen.
+        self._state = "undecided"
         self._pending: list[str] = []
         self.parts: list[str] = []
         self._emitted_any = False
@@ -302,7 +426,7 @@ class _StreamGate:
                 # head instead gets zero leak with the same post-parse
                 # dispatch — the wipe trigger keys on ``gate.streamed``
                 # and stays correctly off in this branch.
-                if _TOOL_CALL_ONSET_RE.search(head):
+                if self._gated and _TOOL_CALL_ONSET_RE.search(head):
                     self._state = "buffered_after_leak"
                     self._leak_detected = True
                     return
@@ -422,22 +546,29 @@ class TurnResult:
 def _accumulate(
     acc: list[RetrievedRecord], new: list[RetrievedRecord], cap: int,
 ) -> list[RetrievedRecord]:
-    """Union ``new`` into ``acc`` deduping by ``(kind, record_id)``,
-    preserving the order in which records first appear, capped at
-    ``cap``. The dispatcher's stage-3 union/ordering will replace this
+    """Union ``new`` into ``acc`` deduping by row (``row_key``),
+    preserving the order in which records first appear, admitting new
+    rows only while there are fewer than ``cap``. The dispatcher's stage-3 union/ordering will replace this
     helper when that PR lands — the contract (input lists, deduped
     output, stable order, cap) is forward-compatible.
     """
-    seen = {(r.record.kind, r.record.record_id) for r in acc}
+    seen = {row_key(r.record): i for i, r in enumerate(acc)}
     out = list(acc)
     for r in new:
-        key = (r.record.kind, r.record.record_id)
+        key = row_key(r.record)
         if key in seen:
+            # Already numbered in CONTEXT: keep its bracket, but take the
+            # page a later item lookup found it by.
+            i = seen[key]
+            merged = with_matched_page(out[i].record, r.record)
+            if merged is not out[i].record:
+                out[i] = dataclasses.replace(out[i], record=merged)
             continue
-        seen.add(key)
-        out.append(r)
         if len(out) >= cap:
-            break
+            # Full: no new rows, but later hits may still relabel held ones.
+            continue
+        seen[key] = len(out)
+        out.append(r)
     return out
 
 
@@ -747,11 +878,23 @@ def run(ctx: TurnContext) -> TurnResult:
             # provider returned an empty content blob.
             answer = full_reply or "".join(gate.parts)
             hop_diag["hop_outcome"] = "prose_answer"
+            if _is_tool_call_attempt(answer):
+                # A lookup where only an answer can go: nothing runs it,
+                # and it is never shown or saved. The gate held it back
+                # (it opens with ``{`` or a fence); the empty answer
+                # becomes ``EMPTY_REPLY_TEXT`` below.
+                answer = ""
+                hop_diag["hop_outcome"] = "malformed_tool_call"
             ctx.hops_diag.append(hop_diag)
             break
 
         # Decision-style call: classify the reply.
         raw_call = parse_tool_call(full_reply)
+        if raw_call is None:
+            raw_call = _keyless_search_call(full_reply, acc, ctx.mode)
+        if raw_call is None:
+            raw_call = _repaired_tool_call(full_reply)
+        fallback = False
         if raw_call is None and _is_tool_call_attempt(full_reply):
             # Malformed tool call: the model OPENED a ``{"tool": ...}``
             # object but the JSON didn't parse, so ``parse_tool_call``
@@ -768,9 +911,18 @@ def run(ctx: TurnContext) -> TurnResult:
             if gate.streamed:
                 emit("chatbot_replace", text="")
             previous_attempts.append(PARSE_FAILURE_NOTE)
-            hop_diag["hop_outcome"] = "malformed_tool_call"
-            ctx.hops_diag.append(hop_diag)
-            continue
+            # Out of retries with nothing searched this turn: the model
+            # asked to search, so search the user's message rather than
+            # answer from a search that never ran. Same validate and
+            # dispatch as a call the model wrote.
+            if (parse_failures >= MAX_PARSE_RETRIES
+                    and not vault_searched and not web_searched):
+                raw_call = _fallback_search_call(ctx.query, ctx.mode)
+                fallback = raw_call is not None
+            if not fallback:
+                hop_diag["hop_outcome"] = "malformed_tool_call"
+                ctx.hops_diag.append(hop_diag)
+                continue
 
         if raw_call is None:
             # Voluntary prose finalize (slice-2 design open #4: the
@@ -891,7 +1043,8 @@ def run(ctx: TurnContext) -> TurnResult:
         # actually dispatched against a store or not); ``invalid_tool_call``
         # is the structurally-malformed case.
         hop_diag["hop_outcome"] = (
-            "tool_call" if call is not None else "invalid_tool_call"
+            "invalid_tool_call" if call is None
+            else "fallback_search" if fallback else "tool_call"
         )
         # Strategic ``plan`` from the validated call. Silent-defaults
         # to ``""`` when the model omits it; surfaced verbatim so the
@@ -1040,7 +1193,7 @@ def run(ctx: TurnContext) -> TurnResult:
         # The snapshot is the pre-resolution form (bracket anchors
         # intact) so the model sees what it wrote, not the post-
         # dispatch canonical-id rewrite.
-        if raw_call is not None:
+        if raw_call is not None and not fallback:
             previous_attempts.append(raw_call_snapshot)
 
         acc = _accumulate(acc, retrieved, accumulator_cap)

@@ -2,12 +2,9 @@
 
 Covers the core behaviors that drive the bar in App.jsx:
   - cumulative pipeline-total est_calls (Part 1)
-  - time-based ETA grounded in historical (stage, model) durations
-    via TWO coefficients: sec/call (fixed overhead) + sec/token
-    (variable generation cost). eta_per_call = sec/call_fixed +
-    sec/token × est_tokens.
-  - independent sanity bands per coefficient
-  - bar position is monotonic non-decreasing under ETA growth
+  - time-based ETA: one call is priced at the mean duration of the
+    history's and the run's own calls for the stage, over its
+    parallelism.
 """
 from __future__ import annotations
 
@@ -19,18 +16,9 @@ import pytest
 from engine.progress import (  # noqa: E402
     FALLBACK_SECONDS_PER_CALL,
     ProgressTracker,
-    _decompose_coefficients,
+    _dispatch_gap_seconds,
     load_historical_durations,
-    per_call_seconds_at_preflight,
 )
-
-
-# Test helper: convert a list of plain durations to (dur, tokens=0)
-# tuples — the historical-format the new loader returns. Token=0 means
-# no token data, sec/token coefficient stays at 0, eta falls back to
-# the pure sec/call median (matching the round-1 behavior).
-def _no_tokens(durations: list[float]) -> list[tuple[float, int]]:
-    return [(d, 0) for d in durations]
 
 
 # Default fan-out for these tests forces each stage's parallelism to
@@ -61,7 +49,7 @@ def test_register_stage_does_not_shrink_below_completed():
     t.register_stage("extract", "m", 10)
     t.mark_stage_started("extract")
     for _ in range(7):
-        t.record_call("extract", 60.0, completion_tokens=100)
+        t.record_call("extract", 60.0)
     t.register_stage("extract", "m", 3)  # tries to shrink
     assert t._stages["extract"].est_calls == 8
     t.mark_stage_finished("extract")
@@ -91,7 +79,7 @@ def test_embeddings_one_unit_while_running_real_count_on_finish():
     t.mark_stage_started("embeddings")
     REAL_BATCHES = 7
     for _ in range(REAL_BATCHES):
-        t.record_call("embeddings", 0.3, completion_tokens=0)
+        t.record_call("embeddings", 0.3)
 
     # While running: the unit grew with the batches, one call ahead.
     assert t._stages["embeddings"].completed_calls == REAL_BATCHES
@@ -172,317 +160,188 @@ def test_resume_init_total_must_dominate_prior_cycles_completed():
     )
 
 
-# ── sec/call-only path (token=0) ───────────────────────────────────
+# ── One call's price ───────────────────────────────────────────────
 
 
-def test_estimate_uses_historical_median_at_cold_start_no_tokens():
-    """When no token data exists in the rolling window, fall back to
-    the pure sec/call median × N — matches round-1 behavior."""
-    hist = {("extract", "m"): _no_tokens([50.0, 60.0, 70.0, 80.0, 90.0])}
+def test_a_call_is_priced_at_the_history_s_mean():
+    """Before the run's first call, one call is the mean of the
+    history for (stage, model)."""
+    hist = {("extract", "m"): [50.0, 60.0, 70.0, 80.0, 160.0]}
     t = ProgressTracker(historical_durations=hist, parallelism_per_stage=SERIAL)
     t.register_stage("extract", "m", 4)
-    # No live data, no tokens — eta = median × 4 = 70 × 4 = 280.
-    assert t.estimate_stage_seconds("extract") == pytest.approx(280.0)
+    # No live data: (50 + 60 + 70 + 80 + 160) / 5 = 84.
+    assert t.per_call_seconds("extract") == pytest.approx(84.0)
 
 
 def test_estimate_falls_back_when_history_missing():
+    t = ProgressTracker(parallelism_per_stage=SERIAL)
+    t.register_stage("extract", "m", 2)
+    assert t.per_call_seconds("extract") == pytest.approx(
+        FALLBACK_SECONDS_PER_CALL["extract"])
+
+
+def test_a_fresh_home_s_first_fast_call_does_not_set_the_price_alone():
+    """No history for the stage: the fallback counts as one past call, so
+    one fast live call (10 s) prices a call at the mean of it and the
+    fallback, not at 10 s; the next call can be the long one."""
     from engine.progress import FALLBACK_SECONDS_PER_CALL
     t = ProgressTracker(parallelism_per_stage=SERIAL)
     t.register_stage("extract", "m", 2)
-    eta = t.estimate_stage_seconds("extract")
-    # Falls back to FALLBACK_SECONDS_PER_CALL["extract"] × 2.
-    assert eta == pytest.approx(2 * FALLBACK_SECONDS_PER_CALL["extract"])
-
-
-# ── sec/token path (decomposition) ─────────────────────────────────
-
-
-def test_decompose_coefficients_pure_linear():
-    """When duration = α + β × tokens for known α, β, the
-    decomposition recovers them within rounding."""
-    alpha = 5.0
-    beta = 0.01
-    samples = [(alpha + beta * t, t) for t in (100, 500, 1000, 5000, 10000)]
-    sec_call, sec_token, median_tokens = _decompose_coefficients(samples, 30.0)
-    # sec_token = median(d/t). For our linear model, d/t = α/t + β. As
-    # t grows, this approaches β. Median over the sample is between
-    # α/min_t + β and α/max_t + β — not equal to β exactly, but small.
-    assert 0.005 < sec_token < 0.06
-    # sec_call = median(d - sec_token × t). For samples where d/t
-    # diverges most from sec_token (small t), the residual differs;
-    # for large t it's tiny. Median of residuals should be near α
-    # but skewed downward.
-    assert 0.0 <= sec_call < alpha + 1.0
-    # median_tokens = median of token counts.
-    assert median_tokens == 1000
-
-
-def test_decompose_coefficients_no_token_data_falls_back_to_call():
-    """When all samples have tokens=0 (legacy logs), sec/token=0 and
-    sec/call_fixed = median(duration)."""
-    samples = [(60.0, 0), (70.0, 0), (80.0, 0)]
-    sec_call, sec_token, median_tokens = _decompose_coefficients(samples, 30.0)
-    assert sec_call == pytest.approx(70.0)
-    assert sec_token == 0.0
-    assert median_tokens == 0
-
-
-def test_decompose_coefficients_fallback_when_empty():
-    """Empty sample list → fallback constant for sec/call, 0 token rate."""
-    sec_call, sec_token, _ = _decompose_coefficients([], 99.0)
-    assert sec_call == 99.0
-    assert sec_token == 0.0
-
-
-def test_estimate_two_coefficient_path_uses_tokens():
-    """When historical samples carry tokens, the estimator uses
-    sec/call_fixed + sec/token × tokens. For the typical (median)
-    call this approximates the median total duration."""
-    # Synthetic: every call has duration ≈ 5s overhead + 0.01 × tokens.
-    samples = [(5.0 + 0.01 * t, t) for t in (1000, 2000, 3000, 4000, 5000)]
-    hist = {("extract", "m"): samples}
-    t = ProgressTracker(historical_durations=hist, parallelism_per_stage=SERIAL)
-    # Use the median tokens (3000) as the per-call estimate.
-    t.register_stage("extract", "m", 3, est_tokens_per_call=3000)
-    eta = t.estimate_stage_seconds("extract")
-    # Per-call ≈ 5 + 0.01 × 3000 = 35s. 3 calls × 35 = 105s.
-    assert 90 < eta < 120
-
-
-def test_estimate_scales_with_tokens_per_call():
-    """ETA should grow with est_tokens_per_call when the stage has a
-    non-zero sec/token coefficient. This is the variable-payload
-    behavior the brief required."""
-    samples = [(5.0 + 0.01 * t, t) for t in (1000, 2000, 3000)]
-    hist = {("extract", "m"): samples}
-    t = ProgressTracker(historical_durations=hist, parallelism_per_stage=SERIAL)
-    t.register_stage("extract", "m", 1, est_tokens_per_call=1000)
-    eta_small = t.estimate_stage_seconds("extract")
-    t.register_stage("extract", "m", 1, est_tokens_per_call=10000)
-    eta_large = t.estimate_stage_seconds("extract")
-    # 10× tokens → roughly 3-5× wall-clock (sec/token × tokens
-    # dominates over sec/call). Without sec/token, eta_large would
-    # equal eta_small.
-    assert eta_large > 3 * eta_small
-
-
-def test_live_takeover_per_coefficient_independent():
-    """sec/call coefficient and sec/token coefficient have independent
-    LIVE_TRUST_MIN_SAMPLES gates. Recording 3 calls with token data
-    flips BOTH coefficients to live-median. Recording 3 calls with
-    tokens=0 flips only sec/call.
-
-    Round-4 follow-up rewrite: the LIVE_TRUST_MIN_SAMPLES=3 step has
-    been replaced by a completion-ratio-weighted blend. After 3 of
-    10 calls done, weight_live = 0.3 — so the blend is 30% live + 70%
-    historical (NOT 100% live as the prior step would give). ETA grows
-    proportionally with the live shift but more gradually.
-    """
-    # Historical: linear model, tokens-bearing samples.
-    samples = [(5.0 + 0.01 * t, t) for t in (1000, 2000, 3000, 4000, 5000)]
-    hist = {("extract", "m"): samples}
-    t = ProgressTracker(historical_durations=hist, parallelism_per_stage=SERIAL)
-    t.register_stage("extract", "m", 10, est_tokens_per_call=3000)
     t.mark_stage_started("extract")
-    # Live: 3 calls each at 100s with 3000 tokens (much slower than
-    # historical's ~35s for 3000 tokens).
-    for _ in range(3):
-        t.record_call("extract", 100.0, completion_tokens=3000)
-    eta_after = t.estimate_stage_seconds("extract")
-    # weight_live = 3/10 = 0.3. 7 remaining × per_call.
-    # historical per_call (3000 tokens) ≈ 5 + 0.01×3000 = 35s
-    # live per_call ≈ ~100s (clamped components)
-    # blended ≈ 0.7×35 + 0.3×100 ≈ 54.5s. eta ≈ 7×54.5 = 381s.
-    # Accept a window — exact value depends on clamping internals.
-    assert 300 < eta_after < 500
+    t.record_call("extract", 10.0)
+    fallback = FALLBACK_SECONDS_PER_CALL["extract"]
+    assert t.per_call_seconds("extract") == pytest.approx(
+        (10.0 + fallback) / 2)
 
 
-def test_coefficient_blend_is_smooth_across_completion_ratio():
-    """The completion-ratio blend has NO step function. As completed
-    grows from 0 → est_calls, the per-call coefficient transitions
-    smoothly from historical-only to live-only. No sample-count
-    threshold causes a discontinuous jump in ETA.
-
-    Regression for the user-reported bar 5%→20% + ETA 5m10s→7m
-    simultaneous jump caused by the prior LIVE_TRUST_MIN_SAMPLES=3
-    step.
-    """
-    # Historical median per-call ≈ 30s. Live calls landing at 90s.
-    hist = {("extract", "m"): [(30.0, 1000)] * 5}
+def test_the_run_s_own_calls_join_the_history_in_one_mean():
+    """One call's price is the mean of the history and the run's own
+    calls: five 30 s historical calls and five 90 s live ones price a
+    call at 60 s."""
+    hist = {("extract", "m"): [30.0] * 5}
     t = ProgressTracker(
         historical_durations=hist, parallelism_per_stage=SERIAL)
-    t.register_stage("extract", "m", 10, est_tokens_per_call=1000)
+    t.register_stage("extract", "m", 10)
     t.mark_stage_started("extract")
-    # Record 1 slow live call. weight_live = 1/10 = 0.1. Blend
-    # should be 90% historical + 10% live.
-    t.record_call("extract", 90.0, completion_tokens=1000)
-    eta1 = t.estimate_stage_seconds("extract")
-    # Record 2 more, completed=3. weight_live = 0.3.
-    t.record_call("extract", 90.0, completion_tokens=1000)
-    t.record_call("extract", 90.0, completion_tokens=1000)
-    eta2 = t.estimate_stage_seconds("extract")
-    # Record 4 more, completed=7. weight_live = 0.7.
-    for _ in range(4):
-        t.record_call("extract", 90.0, completion_tokens=1000)
-    eta3 = t.estimate_stage_seconds("extract")
-    # ETAs should grow gradually as live takes over (live is slower
-    # than historical). No single update should cause a 2x jump.
-    # Specifically, the per-call coefficient at 30% (eta2) should be
-    # at most ~2x the per-call at 10% (eta1) — smooth ramp.
-    # Compute per-call by dividing by remaining count.
-    per_call_1 = eta1 / 9   # 9 remaining
-    per_call_2 = eta2 / 7   # 7 remaining
-    per_call_3 = eta3 / 3   # 3 remaining
-    # Each step's per-call grows but not by step-function magnitudes.
-    assert per_call_2 < 1.6 * per_call_1, (
-        f"per-call jumped too fast 0.1→0.3: {per_call_1:.1f}→{per_call_2:.1f}"
-    )
-    assert per_call_3 < 1.6 * per_call_2, (
-        f"per-call jumped too fast 0.3→0.7: {per_call_2:.1f}→{per_call_3:.1f}"
-    )
-    # And per_call_3 (mostly-live) > per_call_1 (mostly-hist).
-    assert per_call_3 > per_call_1
+    for _ in range(5):
+        t.record_call("extract", 90.0)
+    assert t.per_call_seconds("extract") == pytest.approx(60.0)
 
 
-def test_per_token_clamp_pulls_outlier_down():
-    """A single live call with 100x the typical sec/token rate must be
-    clamped to PER_CALL_CEIL × historical_sec_per_token before going
-    into the live blend."""
-    # Historical sec/token rate ≈ 0.01s/token.
-    samples = [(5.0 + 0.01 * t, t) for t in (1000, 2000, 3000, 4000, 5000)]
-    hist = {("extract", "m"): samples}
-    t = ProgressTracker(
-        historical_durations=hist, parallelism_per_stage=SERIAL,
-    )
-    t.register_stage("extract", "m", 5, est_tokens_per_call=3000)
-    t.mark_stage_started("extract")
-    # 1 outlier: 1000s for 1000 tokens → live rate 1.0 s/token (100×
-    # historical 0.01). Clamp ceiling 3.0 × 0.01 = 0.03.
-    t.record_call("extract", 1000.0, completion_tokens=1000)
-    eta = t.estimate_stage_seconds("extract")
-    # If unclamped, live rate would be ~1.0 → per_call = 1.0 × 3000
-    # = 3000s, total > 12000s. With clamp at 0.03 the contribution
-    # is bounded.
-    assert eta < 1500
-
-
-def test_per_call_fixed_clamp_pulls_overhead_outlier_down():
-    """A live call whose residual fixed overhead exceeds historical
-    by 10× must be clamped before it dominates the live median."""
-    samples = [(5.0 + 0.01 * t, t) for t in (1000, 2000, 3000, 4000, 5000)]
-    hist = {("extract", "m"): samples}
-    t = ProgressTracker(
-        historical_durations=hist, parallelism_per_stage=SERIAL,
-    )
-    t.register_stage("extract", "m", 5, est_tokens_per_call=3000)
-    t.mark_stage_started("extract")
-    # 1 call: very high fixed overhead — duration 80s but only 1 token.
-    # Residual fixed = 80 - 0.03 × 1 = ~80s, way more than historical
-    # ~5s; clamped to PER_CALL_CEIL × 5 = 15s.
-    t.record_call("extract", 80.0, completion_tokens=1)
-    eta = t.estimate_stage_seconds("extract")
-    # Per-call estimate would otherwise blow up; the clamp keeps it
-    # bounded.
-    assert eta < 500
-
-
-def test_unknown_model_aggregates_across_models_in_decomposition():
-    """When (stage, model_X) is missing, _hist_lookup aggregates
-    across models for the stage. Decomposition still works on the
-    aggregated population."""
+def test_an_unseen_model_is_priced_from_every_model_s_history():
+    """When (stage, model_X) has no history, the stage's history across
+    models prices it."""
     hist = {
-        ("patterns", "model-a"): [(20.0, 100), (22.0, 100)],
-        ("patterns", "model-b"): [(20.0, 100), (22.0, 100)],
+        ("patterns", "model-a"): [20.0, 22.0],
+        ("patterns", "model-b"): [20.0, 22.0],
     }
     t = ProgressTracker(
         historical_durations=hist,
         parallelism_per_stage={"patterns": 1},
     )
     t.register_stage("patterns", "model-c", 1)  # unseen
-    eta = t.estimate_stage_seconds("patterns")
-    # Aggregated samples = 4 × (~21s, 100 tokens). sec/token ≈ 0.21,
-    # sec/call_fixed ≈ 0. With 100 default tokens: per_call ≈ 21s.
-    assert 15 < eta < 30
+    assert t.estimate_stage_seconds("patterns") == pytest.approx(21.0)
 
 
 # ── Parallelism / batching ─────────────────────────────────────────
 
 
-def test_parallelism_uses_real_division_not_ceil():
-    """Round 4 dropped `ceil(remaining/parallelism)` because it froze
-    the ETA inside the first batch. Real division gives smooth
-    proportional countdown as completed grows. With parallelism=16
-    and per_call=70s, tail=2.0:
-       5 calls remaining → (5/16) × 70 × 2 = 43.75s, floored at one call: 70s
-       130 calls remaining → (130/16) × 70 × 2 = 1137.5s
+def test_a_parallel_stage_is_priced_in_rounds_plus_one_call():
+    """On 16 lanes the calls left run in rounds of 16; the last round
+    waits on its slowest call, counted as one more call, and the calls
+    start one dispatch gap apart:
+        5 left   → (1 + 1) × 70 + 4 × gap
+        130 left → (9 + 1) × 70 + 129 × gap
     """
-    from engine.progress import BATCH_TAIL_FACTOR
-
-    hist = {("extract", "m"): _no_tokens([70.0] * 5)}
+    gap = _dispatch_gap_seconds("m", local=False)
+    hist = {("extract", "m"): [70.0] * 5}
     t = ProgressTracker(
         historical_durations=hist,
         parallelism_per_stage={"extract": 16},
     )
     t.register_stage("extract", "m", 5)
     assert t.estimate_stage_seconds("extract") == pytest.approx(
-        max(70.0, (5 / 16) * 70.0 * BATCH_TAIL_FACTOR)
-    )
+        2 * 70.0 + 4 * gap)
     t.register_stage("extract", "m", 130)
     assert t.estimate_stage_seconds("extract") == pytest.approx(
-        (130 / 16) * 70.0 * BATCH_TAIL_FACTOR
+        10 * 70.0 + 129 * gap)
+
+
+def test_a_serial_stage_is_priced_call_after_call():
+    """On one lane, the calls left take their sum plus the gaps between
+    them: 4 calls at 30 s read 4 × 30 + 3 × gap."""
+    gap = _dispatch_gap_seconds("m", local=False)
+    t = ProgressTracker(
+        historical_durations={("extract", "m"): [30.0] * 5},
+        parallelism_per_stage=SERIAL,
     )
+    t.register_stage("extract", "m", 4)
+    assert t.estimate_stage_seconds("extract") == pytest.approx(
+        4 * 30.0 + 3 * gap)
 
 
-def test_a_stage_with_calls_left_reads_at_least_one_call():
-    """One 30 s call left on a 16-slot stage takes a call's time, not
-    1/16 of it times the tail (3.75 s, "<5s remaining", then "taking
-    longer than estimated" for the rest of the call)."""
-    hist = {("extract", "m"): _no_tokens([30.0] * 5)}
+def test_local_calls_have_no_dispatch_gap():
+    """Local models start calls back to back: 4 serial calls at 30 s
+    read 120 s."""
+    t = ProgressTracker(
+        historical_durations={("extract", "m"): [30.0] * 5},
+        parallelism_per_stage=SERIAL, local=True,
+    )
+    t.register_stage("extract", "m", 4)
+    assert t.estimate_stage_seconds("extract") == pytest.approx(120.0)
+
+
+def test_the_dispatch_gap_is_the_model_s_interval():
+    from engine.models import _interval_for
+    assert _dispatch_gap_seconds("nomic-embed-text", local=False) == (
+        _interval_for("nomic-embed-text"))
+    assert _dispatch_gap_seconds("gpt-oss-120b", local=False) == (
+        _interval_for("gpt-oss-120b"))
+    assert _dispatch_gap_seconds("gpt-oss-120b", local=True) == 0.0
+
+
+def test_the_last_round_counts_two_calls():
+    """One 30 s call left on a 16-lane stage is a last round, which
+    waits on its slowest call: it reads two calls, 60 s."""
+    hist = {("extract", "m"): [30.0] * 5}
     t = ProgressTracker(
         historical_durations=hist,
         parallelism_per_stage={"extract": 16},
     )
     t.register_stage("extract", "m", 1)
-    assert t.estimate_stage_seconds("extract") == pytest.approx(30.0)
+    assert t.estimate_stage_seconds("extract") == pytest.approx(60.0)
 
 
-def test_the_up_front_estimate_prices_a_one_call_stage_at_one_call():
-    """Before the tracker exists the estimate uses the same floor: one
-    extract call on 16 slots reads its 68 s fallback, not 8.5 s."""
-    from engine.progress import FALLBACK_SECONDS_PER_CALL, estimate_pipeline
+def test_the_up_front_estimate_prices_a_one_call_stage_as_a_last_round():
+    """The up-front estimate is priced by a tracker with the same rule:
+    one extract call on 16 lanes is a last round, twice its fallback."""
+    from engine.progress import estimate_pipeline
     est = estimate_pipeline({"n_text_files": 1, "text_bytes": 8000})
     assert est.calls_per_stage["extract"] == 1
-    assert est.seconds_per_stage["extract"] == pytest.approx(
-        FALLBACK_SECONDS_PER_CALL["extract"])
+    t = ProgressTracker(parallelism_per_stage={"extract": 16})
+    t.register_stage("extract", "m", est.calls_per_stage["extract"])
+    assert t.compute_total_eta_seconds() == pytest.approx(
+        2 * FALLBACK_SECONDS_PER_CALL["extract"])
 
 
-def test_eta_decreases_proportionally_as_calls_complete_within_batch():
-    """The freeze-bug regression: with 50 calls, parallelism=16,
-    per_call=20s, tail=2: ETA drops smoothly as completed grows.
-    The orchestrator's specific table:
-       0 done  → ETA ≈ (50/16) × 20 × 2 = 125.0s
-      10 done  → ETA ≈ (40/16) × 20 × 2 = 100.0s
-      30 done  → ETA ≈ (20/16) × 20 × 2 = 50.0s
-      50 done  → one call, 20s: the stage is still unfinished
-    The pre-round-4 ceil() formula stuck at ceil(50/16)=4 batches
-    (160s) for any completed < 50, which is what the user observed
-    as the freeze.
-    """
-    hist = {("extract", "m"): _no_tokens([20.0] * 5)}
+def test_timeprop_is_planned_up_front_from_files_splits_and_tokens():
+    """Before splitting, timeprop's calls are the most of: one per file,
+    the extract calls 5 to a batch, and the tokens 40,000 to a batch."""
+    from engine.progress import estimate_pipeline
+    one_small = estimate_pipeline({"n_text_files": 1, "text_bytes": 8000})
+    assert one_small.calls_per_stage["timeprop"] == 1
+    three_files = estimate_pipeline({"n_text_files": 3, "text_bytes": 30_000})
+    assert three_files.calls_per_stage["timeprop"] == 3
+    # ~166k tokens: 5 batches by tokens, more than ceil(6 extract / 5).
+    big = estimate_pipeline({"n_text_files": 1, "text_bytes": 498_928})
+    assert big.calls_per_stage["timeprop"] == 5
+
+
+def test_the_estimate_falls_as_calls_complete():
+    """50 calls on 16 lanes at 20 s a call, one gap apart:
+       0 done → (4 + 1) × 20 + 49 × gap
+      10 done → (3 + 1) × 20 + 39 × gap
+      30 done → (2 + 1) × 20 + 19 × gap
+      50 done → the stage is still running, so one call is left:
+                (1 + 1) × 20
+    Inside a round the gap term still falls with each call, and the
+    estimate is re-priced at every tick."""
+    gap = _dispatch_gap_seconds("m", local=False)
+    hist = {("extract", "m"): [20.0] * 5}
     t = ProgressTracker(
         historical_durations=hist,
         parallelism_per_stage={"extract": 16},
     )
     t.register_stage("extract", "m", 50)
-    expected_at = {0: 125.0, 10: 100.0, 30: 50.0, 50: 20.0}
+    expected_at = {0: 100 + 49 * gap, 10: 80 + 39 * gap,
+                   30: 60 + 19 * gap, 50: 40.0}
+    prev = None
     for done, want in expected_at.items():
-        # Reset and replay `done` completions.
         t._stages["extract"].completed_calls = done
         eta = t.estimate_stage_seconds("extract")
-        assert eta == pytest.approx(want, abs=0.5), (
-            f"freeze-bug regression: completed={done} expected {want}s "
-            f"got {eta:.1f}s"
-        )
+        assert eta == pytest.approx(want), (done, eta)
+        assert prev is None or eta < prev
+        prev = eta
 
 
 def test_parallelism_per_stage_capped_at_16():
@@ -503,101 +362,6 @@ def test_parallelism_per_stage_capped_at_16():
 # ── Bar behavior ───────────────────────────────────────────────────
 
 
-def test_bar_position_equals_completed_over_total_no_inflight():
-    """Bar is strict `completed / total` with no in-flight terms.
-    1 of 10 done with no in-flight calls → bar = 0.1.
-    """
-    t = ProgressTracker()
-    t.register_stage("extract", "m", 10)
-    t.mark_stage_started("extract")
-    t.record_call("extract", 30.0)  # 1 completed
-    assert t.compute_bar_position() == pytest.approx(0.1, abs=1e-3)
-
-
-def test_bar_position_ignores_in_flight_partial_credit():
-    """In-flight calls do NOT contribute to the bar. The bar must
-    exactly equal `completed_calls / total_estimated_calls` so what
-    the user reads in the parens matches the percentage to the left.
-
-    Issue #68: PR #55's round-4 partial-credit term made the bar
-    diverge from the call ratio (e.g. `99% completed (228/236 calls)`
-    where 228/236 = 96.6%). This test pins the new strict behavior:
-    1 completed of 4, with 1 in-flight halfway through → bar = 0.25,
-    NOT 0.375 as the partial-credit formula would give.
-    """
-    hist = {("extract", "m"): _no_tokens([30.0] * 5)}
-    t = ProgressTracker(historical_durations=hist)
-    t.register_stage("extract", "m", 4)
-    t._stages["extract"].completed_calls = 1
-    t.mark_stage_started("extract")
-    import time as _time
-    started = _time.monotonic() - 15.0  # 15s ago, halfway through 30s
-    t._in_flight_per_stage.setdefault("extract", []).append((started, 30.0))
-    bar = t.compute_bar_position()
-    # Strict: 1 / 4 = 0.25. The in-flight 0.5 partial credit is gone.
-    assert bar == pytest.approx(0.25, abs=1e-3)
-
-
-def test_bar_position_in_flight_does_not_inflate_past_completed():
-    """An in-flight call running past its expected duration must not
-    contribute anything to the bar. Strict completed/total ignores
-    the in-flight set entirely."""
-    t = ProgressTracker()
-    t.register_stage("extract", "m", 2)
-    t.mark_stage_started("extract")
-    import time as _time
-    started = _time.monotonic() - 60.0  # way over expected 30s
-    t._in_flight_per_stage.setdefault("extract", []).append((started, 30.0))
-    bar = t.compute_bar_position()
-    # Strict: 0 completed / 2 total = 0.0. The in-flight call no
-    # longer contributes ~1.0 to the numerator.
-    assert bar == pytest.approx(0.0, abs=1e-3)
-
-
-def test_bar_strictly_equals_completed_over_total_with_many_in_flight():
-    """Issue #68 regression test. Mirror of the screenshot scenario:
-    100 completed + 5 in-flight calls each at 99% expected duration,
-    total = 110. Bar must be 100/110 ≈ 0.909, NOT inflated by the
-    in-flight partial credit.
-
-    Pre-fix: bar = (100 + 5×0.99) / 110 ≈ 0.95 (then capped at 0.99).
-    Post-fix: bar = 100 / 110 ≈ 0.909, exactly matching what the
-    user reads as `(100 / 110 calls)` in the UI.
-    """
-    t = ProgressTracker()
-    t.register_stage("extract", "m", 110)
-    t.mark_stage_started("extract")
-    t._stages["extract"].completed_calls = 100
-    import time as _time
-    now = _time.monotonic()
-    # 5 in-flight calls, each at 99% of their expected 30s (29.7s
-    # elapsed of 30s expected). Pre-fix this would add ~4.95 to the
-    # numerator.
-    for _ in range(5):
-        t._in_flight_per_stage.setdefault("extract", []).append(
-            (now - 29.7, 30.0))
-    bar = t.compute_bar_position()
-    # Strict: 100 / 110 = 0.9090...
-    assert bar == pytest.approx(100 / 110, abs=1e-6)
-    # And explicitly NOT inflated past the call ratio.
-    assert bar < 0.92, (
-        f"in-flight partial credit leaked into bar: got {bar:.4f}, "
-        f"expected ~0.909"
-    )
-
-
-def test_bar_capped_at_99_with_999_of_1000_calls():
-    """Even at 999/1000 the bar must stay ≤ 0.99 — only the runner's
-    explicit done-event flips to 1.0. Catches the case where one
-    stuck call makes the bar peg at 1.0 and look done."""
-    t = ProgressTracker()
-    t.register_stage("extract", "m", 1000)
-    t._stages["extract"].completed_calls = 999
-    bar = t.compute_bar_position()
-    assert bar == pytest.approx(0.99, abs=1e-3)
-    assert bar <= 0.99
-
-
 def test_stage_transition_releases_only_the_pending_unit():
     """A running stage that has completed its whole estimate still
     holds one pending unit — until its terminal marker it cannot be
@@ -615,15 +379,14 @@ def test_stage_transition_releases_only_the_pending_unit():
     for _ in range(5):
         t.record_call("extract", 10.0)
     assert t.compute_pipeline_total_calls() == 11
-    bar_running = t.compute_bar_position()
-    assert bar_running == pytest.approx(5 / 11, abs=1e-6)
+    assert t.snapshot()["completed_calls_pipeline"] == 5
     # Terminal marker: the pending unit goes, nothing else moves.
     t.mark_stage_finished("extract")
     assert t.compute_pipeline_total_calls() == 10
-    bar_finished = t.compute_bar_position()
+    assert t.snapshot()["completed_calls_pipeline"] == 5
     t.mark_stage_started("entities")
-    assert t.compute_bar_position() == pytest.approx(bar_finished, abs=1e-6)
-    assert bar_finished == pytest.approx(0.5, abs=1e-3)
+    assert t.compute_pipeline_total_calls() == 10
+    assert t.snapshot()["completed_calls_pipeline"] == 5
 
 
 def test_finished_stage_drops_to_actual_completed_count():
@@ -811,13 +574,9 @@ def test_full_lifecycle_overestimating_then_underestimating_stages():
     for _ in range(2):
         t.record_call("c", 1.0)
     t.mark_stage_finished("c")
-    # All stages done. Total = completed = 10. Bar caps at 0.99.
+    # All stages done. Total = completed = 10.
     assert t.compute_pipeline_total_calls() == 10
     assert sum(s.completed_calls for s in t._stages.values()) == 10
-    bar = t.compute_bar_position()
-    # 10/10 = 1.0 raw → capped to 0.99 (only the runner's done emit
-    # flips to 1.0).
-    assert bar == pytest.approx(0.99, abs=1e-3)
 
 
 def test_finished_stage_with_zero_completions_drops_to_zero():
@@ -837,48 +596,11 @@ def test_finished_stage_with_zero_completions_drops_to_zero():
     assert t.compute_pipeline_total_calls() == 5
 
 
-def test_bar_can_decrease_when_total_grows():
-    """If a later stage's est_calls is refined upward mid-run, the
-    denominator grows and the bar drops. Round 4 PIVOT: no monotonic
-    ratchet — the bar reflects the current best estimate honestly.
-    """
-    t = ProgressTracker()
-    t.register_stage("extract", "m", 5)
-    t.register_stage("entities", "m", 5)
-    t.mark_stage_started("extract")
-    for _ in range(3):
-        t.record_call("extract", 10.0)
-    bar1 = t.compute_bar_position()
-    # 3/10 = 0.30
-    assert bar1 == pytest.approx(0.30, abs=1e-3)
-    # entities estimate revised upward to 15.
-    t.register_stage("entities", "m", 15)
-    bar2 = t.compute_bar_position()
-    # 3 / (5 + 15) = 0.15
-    assert bar2 == pytest.approx(0.15, abs=1e-3)
-    assert bar2 < bar1
-
-
-def test_bar_position_capped_at_99_until_explicit_finish():
-    """Single-call stage, all done — bar caps at 0.99 not 1.0. The
-    runner's explicit done-event flips to 1.0; until then the UI stays
-    just under the rail."""
-    t = ProgressTracker()
-    t.register_stage("extract", "m", 1)
-    t.mark_stage_started("extract")
-    t.record_call("extract", 60.0)
-    t.mark_stage_finished("extract")
-    pos = t.compute_bar_position()
-    assert pos == pytest.approx(0.99, abs=1e-3)
-    assert pos <= 0.99
-
-
 # ── Historical loader ──────────────────────────────────────────────
 
 
-def test_load_historical_durations_returns_dur_token_tuples(tmp_path):
-    """Loader returns (duration_s, completion_tokens) tuples per
-    (stage, model). Tokens default to 0 when the field is absent."""
+def test_load_historical_durations_returns_durations(tmp_path):
+    """Loader returns call durations in seconds per (stage, model)."""
     jsonl = tmp_path / "llm-calls.jsonl"
     events = [
         {"event": "begin", "call_id": "0001",
@@ -892,7 +614,7 @@ def test_load_historical_durations_returns_dur_token_tuples(tmp_path):
     ]
     jsonl.write_text("\n".join(json.dumps(e) for e in events) + "\n")
     out = load_historical_durations(root=tmp_path)
-    assert out == {("extract", "m"): [(60.0, 1500), (80.0, 2500)]}
+    assert out == {("extract", "m"): [60.0, 80.0]}
 
 
 def test_load_historical_durations_skips_failed_calls(tmp_path):
@@ -914,7 +636,30 @@ def test_load_historical_durations_skips_failed_calls(tmp_path):
     ]
     jsonl.write_text("\n".join(json.dumps(e) for e in events) + "\n")
     out = load_historical_durations(root=tmp_path)
-    assert out == {("extract", "m"): [(60.0, 1000), (70.0, 1200)]}
+    assert out == {("extract", "m"): [60.0, 70.0]}
+
+
+def test_load_historical_durations_skips_non_finite_durations(tmp_path):
+    """A saved `Infinity` or `NaN` duration would make every later
+    estimate for the stage infinite or NaN through the mean."""
+    jsonl = tmp_path / "llm-calls.jsonl"
+    events = [
+        {"event": "begin", "call_id": "0001",
+         "stage": "extract", "model": "m"},
+        {"event": "end", "call_id": "0001", "success": True,
+         "duration_ms": float("inf")},
+        {"event": "begin", "call_id": "0002",
+         "stage": "extract", "model": "m"},
+        {"event": "end", "call_id": "0002", "success": True,
+         "duration_ms": float("nan")},
+        {"event": "begin", "call_id": "0003",
+         "stage": "extract", "model": "m"},
+        {"event": "end", "call_id": "0003", "success": True,
+         "duration_ms": 60_000},
+    ]
+    jsonl.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+    out = load_historical_durations(root=tmp_path)
+    assert out == {("extract", "m"): [60.0]}
 
 
 def test_load_historical_durations_skips_in_flight_begin(tmp_path):
@@ -929,7 +674,7 @@ def test_load_historical_durations_skips_in_flight_begin(tmp_path):
     ]
     jsonl.write_text("\n".join(json.dumps(e) for e in events) + "\n")
     out = load_historical_durations(root=tmp_path)
-    assert out == {("extract", "m"): [(60.0, 1000)]}
+    assert out == {("extract", "m"): [60.0]}
 
 
 def test_load_historical_durations_respects_window(tmp_path):
@@ -950,24 +695,7 @@ def test_load_historical_durations_respects_window(tmp_path):
 
     out = load_historical_durations(root=tmp_path, window_runs=2)
     samples = sorted(out[("extract", "m")])
-    assert samples == [(2.0, 200), (3.0, 300)]
-
-
-def test_load_historical_durations_handles_missing_completion_tokens(tmp_path):
-    """Older logs (pre PR #36) may omit completion_tokens. Loader
-    treats them as 0 — still loaded, just contributes nothing to
-    the sec/token coefficient."""
-    jsonl = tmp_path / "llm-calls.jsonl"
-    events = [
-        {"event": "begin", "call_id": "0001",
-         "stage": "extract", "model": "m"},
-        {"event": "end", "call_id": "0001", "success": True,
-         "duration_ms": 60_000},
-        # No completion_tokens.
-    ]
-    jsonl.write_text("\n".join(json.dumps(e) for e in events) + "\n")
-    out = load_historical_durations(root=tmp_path)
-    assert out == {("extract", "m"): [(60.0, 0)]}
+    assert samples == [2.0, 3.0]
 
 
 def test_snapshot_picks_user_visible_stage_via_runner():
@@ -981,7 +709,7 @@ def test_snapshot_picks_user_visible_stage_via_runner():
 
 
 def test_total_eta_drops_as_calls_complete():
-    hist = {("extract", "m"): _no_tokens([60.0] * 5)}
+    hist = {("extract", "m"): [60.0] * 5}
     t = ProgressTracker(historical_durations=hist, parallelism_per_stage=SERIAL)
     t.register_stage("extract", "m", 4)
     eta_initial = t.compute_total_eta_seconds()
@@ -1076,61 +804,13 @@ def test_unstarted_overestimated_stage_tightens_to_zero():
         f"leaked into pipeline total")
 
 
-def test_per_call_seconds_at_preflight_falls_back_when_no_history():
-    """No historicals → returns the FALLBACK constant. Same behavior
-    as the legacy preflight computation for fresh installs."""
-    assert per_call_seconds_at_preflight(
-        "extract", "any-model", None,
-    ) == FALLBACK_SECONDS_PER_CALL["extract"]
-    assert per_call_seconds_at_preflight(
-        "extract", "any-model", {},
-    ) == FALLBACK_SECONDS_PER_CALL["extract"]
-
-
-def test_per_call_seconds_at_preflight_uses_historical_decomposition():
-    """With historicals, the preflight per-call value matches the live
-    tracker's first-emit computation: hist_call_fixed +
-    hist_per_token × hist_tokens. Issue #394: pre-fix preflight read
-    a token-blind FALLBACK and the tracker read this token-aware
-    formula — the two diverged by 7× on TEE-mix kimi-k2-6 runs."""
-    # Synthetic historical: every call takes ~20s and produces 1000
-    # tokens. Pure-rate decomposition: rate ≈ 0.02 s/token, fixed ≈ 0.
-    # Predicted per_call = 0 + 0.02 × 1000 = 20s — matches median dur.
-    hist = {("extract", "m"): [(20.0, 1000)] * 5}
-    per_call = per_call_seconds_at_preflight("extract", "m", hist)
-    assert 19.0 < per_call < 21.0, per_call
-
-    # And the same number the tracker would compute at first emit.
-    t = ProgressTracker(historical_durations=hist)
-    t.register_stage("extract", "m", 1)
-    tracker_per_call = t._per_call_seconds_locked(
-        "extract", "m", [], None)
-    assert abs(per_call - tracker_per_call) < 0.01
-
-
-def test_per_call_seconds_at_preflight_diverges_from_fallback_for_token_heavy_models():
-    """The bug shape from #394: a model with historical that produces
-    much more (or less) per-call work than FALLBACK encodes — the
-    preflight value via this helper reflects reality, while the
-    legacy FALLBACK-only value misses by a wide margin."""
-    # Heavy-output historical (kimi-k2-6 style: ~5000 tokens per dense
-    # extract call). Rate ≈ 0.02 s/tok → per_call ≈ 100s. FALLBACK is
-    # 68s. Helper picks 100s; legacy preflight would have said 68s.
-    heavy = {("extract", "kimi"): [(100.0, 5000)] * 5}
-    helper_value = per_call_seconds_at_preflight("extract", "kimi", heavy)
-    fallback_value = FALLBACK_SECONDS_PER_CALL["extract"]
-    assert helper_value > fallback_value, (
-        f"heavy-output model should produce a HIGHER preflight per-call "
-        f"than FALLBACK; got helper={helper_value}, fallback={fallback_value}")
-
-
 def test_vision_recording_path_does_not_double_count():
     """Issue #244 root cause: pre-#216 vision bypassed the chat
     wrapper, so the runner had a post-ingest sweep that retroactively
     fed each successful vision stat record into the tracker via
     `record_call("vision", ...)`. Post-#216 vision routes through
-    `complete()` and the wrapper already calls `record_call_begin/end`
-    in real time. Re-applying the sweep on top of the wrapper's
+    `complete()` and the wrapper already calls `record_call` in real
+    time. Re-applying the sweep on top of the wrapper's
     real-time bookkeeping double-counted vision: 5 actual calls
     landed `completed_calls=10`, then `mark_stage_finished` froze
     `est_calls=10`, leaking 5 calls into the chip's denominator
@@ -1140,11 +820,10 @@ def test_vision_recording_path_does_not_double_count():
     t = ProgressTracker(parallelism_per_stage=SERIAL)
     t.register_stage("vision", "m", 5)
     t.mark_stage_started("vision")
-    # Real-time bookkeeping: wrapper calls record_call_begin/end on
-    # each vision success.
+    # Real-time bookkeeping: the wrapper calls record_call on each
+    # vision success.
     for _ in range(5):
-        tk = t.record_call_begin("vision")
-        t.record_call_end("vision", tk, 1.0, 100, success=True)
+        t.record_call("vision", 1.0)
     assert t._stages["vision"].completed_calls == 5
     # Mark finished — est_calls should tighten to the real-time
     # completed count, NOT the doubled count from a redundant sweep.

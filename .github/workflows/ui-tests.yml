@@ -1,0 +1,213 @@
+name: UI tests
+
+# Runs the UI scenarios in python/testing/ui/scenarios/ (every one marked
+# NIGHTLY, unless names are given) against a fresh debug build, live in
+# Private Cloud, on the self-hosted Mac mini. Each scenario runs in its own
+# isolated home; the real ~/.basevault is never touched. A run's own files
+# stay in the runner's work folder; like any build on the machine, it also
+# fills the account's download caches (cargo's registry, npm's and pip's
+# caches). The harness reports the night as not run while a local model is
+# loaded; builds, test suites and Private Cloud runs may overlap with it.
+#
+# What reaches GitHub is only python/testing/ui/nightly_report.py's text: the
+# run's summary table (fixed words and check labels) or a fixed line. The
+# output of every step that runs code from this repo, the scenario logs and
+# the app's diagnostics stay on the mini, in _work/ui-tests-data/.
+#
+# Triggers: the nightly schedule and a manual run only. Never push or
+# pull_request: no branch's code runs on that machine unasked.
+
+on:
+  schedule:
+    - cron: "0 12 * * *"  # 04:00 Pacific in winter, 05:00 in summer: cron is UTC and does not follow daylight saving
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: "Scenario names, space-separated (empty: every nightly scenario)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: write  # the nightly table goes onto the standing issue
+
+concurrency:
+  group: ui-tests
+  cancel-in-progress: false
+
+jobs:
+  scenarios:
+    runs-on: [self-hosted, macOS, ARM64]
+    # The build has its own 45 min cap; the scenarios' limits add up to about
+    # an hour.
+    timeout-minutes: 150
+    env:
+      ISSUE_TITLE: Nightly UI tests
+      SCENARIOS: ${{ inputs.scenarios }}
+      # Each step that runs a tool sets PATH to this, plus ~/.cargo/bin, so
+      # nothing from the runner's own PATH reaches a build tool: a folder
+      # the runner may not read (one under Desktop or Documents) makes
+      # cmake's open() wait on a consent prompt nobody answers.
+      SAFE_PATH: /opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false  # keep node_modules and the bundled Python between runs
+
+      - name: Preflight
+        id: preflight
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$SAFE_PATH"
+          # A run's own files stay in the runner's own work folder:
+          # - ui-tests-data/: run folders (summaries, results, scenario logs,
+          #   screenshots) and each night's step output, in a local-only git
+          #   repo with no remote;
+          # - ui-tests-work/<run>/: the build and the scenarios' isolated
+          #   homes, deleted at the end unless an app or build wasn't
+          #   confirmed stopped. Not RUNNER_TEMP: the runner empties that
+          #   itself, and a folder a process may still use must stay.
+          base="$(dirname "$RUNNER_TEMP")"
+          inv="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          data="$base/ui-tests-data"
+          work="$base/ui-tests-work/$inv"
+          mkdir -p "$data/nights/$inv" "$work/target" "$work/tmp"
+          [ -d "$data/.git" ] || git -C "$data" init -q
+          {
+            echo "BASEVAULT_DATA_DIR=$data"
+            echo "NIGHT_DIR=$data/nights/$inv"   # this night's step output and record
+            echo "WORK_DIR=$work"
+            echo "CARGO_TARGET_DIR=$work/target"
+            echo "TMPDIR=$work/tmp"                # the isolated homes
+          } >> "$GITHUB_ENV"
+          held=$(find "$base/ui-tests-work" -mindepth 1 -maxdepth 1 -type d ! -name "$inv" | wc -l | tr -d ' ')
+          echo "held=$held" >> "$GITHUB_OUTPUT"
+          missing=()
+          need() { command -v "$1" >/dev/null 2>&1 || missing+=("$2"); }
+          need git "git"
+          need python3 "Python 3.9 or later (brew install python)"
+          need node "Node.js 20 or later (brew install node)"
+          need npm "npm (comes with Node.js)"
+          need cargo "Rust (rustup: https://rustup.rs, then rustup default stable)"
+          need rustc "Rust (rustup: https://rustup.rs, then rustup default stable)"
+          need curl "curl"
+          need gh "GitHub CLI (brew install gh)"
+          xcode-select -p >/dev/null 2>&1 || missing+=("Xcode command line tools (xcode-select --install)")
+          launchctl print "gui/$(id -u)" >/dev/null 2>&1 \
+            || missing+=("a logged-in desktop session for the runner's user (the app opens a window)")
+          if [ ${#missing[@]} -gt 0 ]; then
+            printf '::error::Missing on this runner: %s\n' "${missing[@]}"
+            echo "Install the above on the Mac mini, then run this workflow again."
+            exit 1
+          fi
+          echo "macOS $(sw_vers -productVersion) $(uname -m)"
+          echo "git $(git --version | awk '{print $3}'), node $(node --version), npm $(npm --version)"
+          echo "$(rustc --version), $(cargo --version)"
+          free_gb=$(df -g "$base" | awk 'NR==2 {print $4}')
+          echo "free disk: ${free_gb} GB; earlier runs with kept work folders: $held"
+          if [ "$free_gb" -lt 9 ]; then
+            # The harness won't build under 9 GB and reports the night as not run.
+            echo "::warning::only ${free_gb} GB free; a build needs 9 GB"
+          fi
+
+      - name: Prerequisites (node_modules, bundled Python)
+        id: prereqs
+        run: |
+          export PATH="$HOME/.cargo/bin:$SAFE_PATH"
+          if ! scripts/dev-prereqs.sh > "$NIGHT_DIR/prerequisites.log" 2>&1; then
+            echo "::error::the prerequisites failed; their output is on the mini, in _work/ui-tests-data/nights/"
+            exit 1
+          fi
+
+      - name: Scenarios
+        id: run
+        env:
+          # Private Cloud: the bundled key is baked in at build time (src-tauri/build.rs).
+          BUNDLED_TINFOIL_KEY: ${{ secrets.BUNDLED_TINFOIL_KEY }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$SAFE_PATH"
+          set +e
+          # Names only (file stems), passed after `--` so none is read as an option.
+          if ! [[ "$SCENARIOS" =~ ^[[:space:]]*([a-z0-9_]+[[:space:]]*)*$ ]]; then
+            echo "::error::scenario names are lowercase letters, digits and underscores, space-separated"
+            echo "code=64" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # shellcheck disable=SC2086  # names are space-separated on purpose
+          src-tauri/binaries/python/bin/python3 -u python/testing/ui/app-harness scenarios \
+            --record "$NIGHT_DIR/record.json" -- $SCENARIOS > "$NIGHT_DIR/scenarios.log" 2>&1
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "the scenarios command exited $code; its output is on the mini, in _work/ui-tests-data/nights/"
+
+      - name: Report
+        id: report
+        if: always()
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CODE: ${{ steps.run.outputs.code }}
+          HELD: ${{ steps.preflight.outputs.held }}
+          FAILED_STEP: >-
+            ${{ steps.preflight.outcome == 'failure' && 'preflight'
+                || steps.prereqs.outcome == 'failure' && 'prerequisites' || '' }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$SAFE_PATH"
+          set -euo pipefail
+          out="${NIGHT_DIR:-$RUNNER_TEMP}"
+          python3 python/testing/ui/nightly_report.py --record "$out/record.json" --code "$CODE" \
+            --failed-step "$FAILED_STEP" --held-earlier "${HELD:-0}" \
+            --commit "$(git rev-parse --short HEAD)" --out "$RUNNER_TEMP/public.md" >> "$GITHUB_OUTPUT"
+          echo "[Run]($RUN_URL)" >> "$RUNNER_TEMP/public.md"
+          cat "$RUNNER_TEMP/public.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/public.md"  # the same safe text, in the log
+
+      - name: Post to the standing issue
+        if: always() && github.event_name == 'schedule' && steps.report.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$SAFE_PATH"
+          set -euo pipefail
+          n=$(gh issue list --state open --search "\"$ISSUE_TITLE\" in:title" --json number,title \
+                --jq '[.[] | select(.title == env.ISSUE_TITLE)][0].number // empty')
+          if [ -z "$n" ]; then
+            url=$(gh issue create --title "$ISSUE_TITLE" \
+                    --body "Each night's UI test results, posted by the UI tests workflow.")
+            n=${url##*/}
+          fi
+          gh issue comment "$n" --body-file "$RUNNER_TEMP/public.md"
+
+      - name: Clean up
+        if: always()
+        env:
+          # No report (it failed) counts as a hold: delete nothing unconfirmed.
+          HOLD: ${{ steps.report.outputs.hold || 'true' }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$SAFE_PATH"
+          if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
+            if [ "$HOLD" = "false" ]; then
+              rm -rf "$WORK_DIR"
+            else
+              echo "::warning::kept this run's work folder: an app or build wasn't confirmed stopped"
+            fi
+          fi
+          # Run folders and nights' output older than two weeks.
+          if [ -n "${BASEVAULT_DATA_DIR:-}" ]; then
+            for d in "$BASEVAULT_DATA_DIR/harness-runs" "$BASEVAULT_DATA_DIR/nights"; do
+              [ -d "$d" ] && find "$d" -mindepth 1 -maxdepth 2 -type d -name '[0-9]*' -mtime +14 -prune -exec rm -rf {} +
+            done
+          fi
+          df -g "$(dirname "$RUNNER_TEMP")" | awk 'NR==2 {print "free disk after: " $4 " GB"}'
+
+      - name: Result
+        if: steps.run.outputs.code != '0'
+        env:
+          CODE: ${{ steps.run.outputs.code }}
+        run: |
+          case "$CODE" in
+            1) echo "::error::a scenario failed (see the summary)";;
+            2) echo "::error::not run (see the summary)";;
+            "") echo "::error::the scenarios didn't run (see the summary)";;
+            *) echo "::error::the scenarios command exited $CODE (see the summary)";;
+          esac
+          exit 1

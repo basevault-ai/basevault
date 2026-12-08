@@ -163,7 +163,7 @@ class TestReloadFrom:
         target.write_text("old-content", encoding="utf-8")
         # register the target as an already-loaded file (same resolved path
         # reload_from checks against)
-        vault.file_state_dir(str(target.resolve()))
+        (vault.file_state_dir(str(target.resolve())) / "stages").mkdir()
         loaded = {}
         monkeypatch.setattr(
             verbs, "load",

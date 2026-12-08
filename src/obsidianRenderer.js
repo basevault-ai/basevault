@@ -29,6 +29,8 @@
  *     hallucinated_ref_count}]}
  */
 
+import { displayFileId } from "./fileNames";
+
 const STAGE_DIRS = { 2: "1-facts", 3: "2-entities", 4: "3-patterns" };
 
 // Privacy slider order (left → right = increasingly raw / less private).
@@ -425,10 +427,10 @@ class Renderer {
           let target, display;
           if (ev.file_offset != null && ev.file_length != null) {
             target = this.inputTarget(ev.file_path, `^offset-${ev.file_offset}`);
-            display = `${ev.file_path} @ ${ev.file_offset}:${ev.file_length}`;
+            display = `${displayFileId(ev.file_path)} @ ${ev.file_offset}:${ev.file_length}`;
           } else {
             target = this.inputTarget(ev.file_path);
-            display = ev.file_path;
+            display = displayFileId(ev.file_path);
           }
           lines.push(`- ${prefix}${link(target, display)}`);
           lines.push(`  > ${quote}`);
@@ -1171,7 +1173,7 @@ async function renderSource({ invoke, source, runName, privacyLevel }) {
  * The consolidated view (`source` — the promoted `set:vault`, or a single
  * file's own state below the consolidation gate) lands at the tree root.
  * Each per-file source in `perFileSources` (each a `{ key }` — the vault
- * file dir name, e.g. `file-README.md` / `file-README.md (2)`) is rendered
+ * file dir name, e.g. `file-README.md` / `file-README (2).md`) is rendered
  * UNDER `0-inputs/<key-without-file->/`, mirroring the in-app tree where a
  * vault input expands to that file's own facts/entities/patterns. The dir
  * is keyed off `file_key` (unique on disk, so two same-basename inputs get
@@ -1204,7 +1206,7 @@ export async function renderVaultFiles({
 
   for (const { key } of perFileSources) {
     // `file_key` is unique on disk (the vault dedups same-basename inputs as
-    // `file-README.md`, `file-README.md (2)`), so its `file-`-stripped form
+    // `file-README.md`, `file-README (2).md`), so its `file-`-stripped form
     // gives a stable, collision-free, user-facing subtree name.
     const base = key.replace(/^file-/, "");
     const dirName = rawInputNames.has(base) ? `${base} (records)` : base;

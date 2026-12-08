@@ -46,9 +46,8 @@ class StageRunContext:
     # to each stage env's hooks when present.
     live_hook: Any = None
     # Cross-segment run facilities (promoted from extras the moment a
-    # second segment needed them): pipeline-wide progress re-totaling,
-    # the ETA tracker, and the terminal-failure marker.
-    emit_total: Callable[[int], Any] = _noop
+    # second segment needed them): the ETA tracker and the
+    # terminal-failure marker.
     progress_tracker: Any = None
     mark_run_terminal: Callable[..., Any] = _noop
     # A completed embeddings pass and the records it could not embed:

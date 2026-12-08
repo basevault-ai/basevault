@@ -204,18 +204,18 @@ export const TEE_VISION_MODEL = "deepseek-v4-1-flash";
 // models._DEFAULT_STAGE_MODELS: extract + entities on deepseek-v4-1-flash
 // reasoning OFF (the bulk of call volume);
 // entities_dedupe on gemma4-31b reasoning OFF (a large-prompt bench showed
-// reasoning-ON grinds on the big cross-entity merge); timeprop on
-// deepseek-v4-1-flash reasoning OFF; patterns / insights / actions on
-// glm-5-3, whose "reasoning off" is its reasoning_effort=low floor.
+// reasoning-ON grinds on the big cross-entity merge); timeprop / patterns /
+// actions on glm-5-3, whose "reasoning off" is its reasoning_effort=low
+// floor; insights on glm-5-3 reasoning ON.
 export function defaultStageModels() {
   return {
     vision:          { model: TEE_VISION_MODEL, reasoning: false },
-    timeprop:        { model: "deepseek-v4-1-flash", reasoning: false },
+    timeprop:        { model: "glm-5-3",      reasoning: false },
     extract:         { model: "deepseek-v4-1-flash", reasoning: false },
     entities:        { model: "deepseek-v4-1-flash", reasoning: false },
     entities_dedupe: { model: "gemma4-31b",   reasoning: false },
     patterns:        { model: "glm-5-3",      reasoning: false },
-    insights:        { model: "glm-5-3",      reasoning: false },
+    insights:        { model: "glm-5-3",      reasoning: true },
     actions:         { model: "glm-5-3",      reasoning: false },
   };
 }

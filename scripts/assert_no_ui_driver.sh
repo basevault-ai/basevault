@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Release gate: fail if a built BaseVault binary contains the dev UI driver
 # (src-tauri/src/ui_driver.rs), the debug-only remote-control path that
-# scripts/app-harness uses. Run by the release flows on the shipped binary.
+# the dev-test harness uses. Run by the release flows on the shipped binary.
 #
 #   scripts/assert_no_ui_driver.sh <path/to/Contents/MacOS/basevault>
 #

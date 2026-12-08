@@ -1410,8 +1410,11 @@ def _run(query: str, history: list[dict], cancel_token=None,
         # next turn — without that, the deterministic refusal chunk
         # round-trips back through the prompt and teaches the model to
         # parrot it as prose on subsequent turns even after a corpus
-        # is bound.
-        _emit("chatbot_done", resources=None, run=None, refused=True)
+        # is bound. ``selection`` still says whether the (empty) source was
+        # picked by hand, so reopening the conversation restores the default
+        # rather than whatever another conversation picked since.
+        _emit("chatbot_done", resources=None, run=None, refused=True,
+              selection=_SESSION_BOUND_SELECTION)
         return 0
     _emit(
         "chatbot_done",

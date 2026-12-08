@@ -389,6 +389,7 @@ _HOP_OUTCOME_FROM_STR: dict[str, HopOutcome] = {
     "prose_answer": HopOutcome.prose_answer,
     "invalid_tool_call": HopOutcome.invalid_tool_call,
     "malformed_tool_call": HopOutcome.malformed_tool_call,
+    "fallback_search": HopOutcome.fallback_search,
 }
 
 
@@ -511,7 +512,8 @@ def _build_hop_marker(hop: dict, call_id: str | None) -> HopMarker:
     )
     lookups_raw = hop.get("per_lookup")
     lookups: tuple[LookupShape, ...] = ()
-    if outcome is HopOutcome.tool_call and isinstance(lookups_raw, list):
+    if (outcome in (HopOutcome.tool_call, HopOutcome.fallback_search)
+            and isinstance(lookups_raw, list)):
         lookups = tuple(_build_lookup_shape(l) for l in lookups_raw)
     return HopMarker(
         call_id=call_id or "0000",

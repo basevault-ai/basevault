@@ -864,7 +864,8 @@ pub(crate) struct ChatbotRunOption {
     /// time is NOT here — surfaces render it client-side from
     /// `created_at` in local tz (a server-side date would be UTC-skewed).
     label: String,
-    /// The non-empty vectors.db this run binds.
+    /// The non-empty vectors.db this run binds; empty for the vault
+    /// before its first file lands.
     store_path: String,
     /// Whether this is the run the next message will answer from (the
     /// explicit pick if still valid, else the default).
@@ -888,7 +889,9 @@ pub(crate) struct ChatbotRunOption {
 /// token the binding path + sidecar recognise. Existence = has been
 /// propagated to at least once (set dbs are created on first write),
 /// and the same non-empty predicate the run stores use guards
-/// zero-byte files.
+/// zero-byte files. The exception is the vault: it is always listed,
+/// because a chat nobody pointed anywhere is always on it. Until its
+/// first file lands it has an empty `store_path`, which binds nothing.
 pub(crate) fn enumerate_chatbot_sets() -> Vec<ChatbotRunOption> {
     let vault = state_root().join("vault");
     let mut found: std::collections::BTreeMap<String, PathBuf> =
@@ -915,6 +918,9 @@ pub(crate) fn enumerate_chatbot_sets() -> Vec<ChatbotRunOption> {
             ids.push(id.clone());
             paths.insert(id, p);
         }
+    }
+    if !ids.iter().any(|id| id == "vault") {
+        ids.push("vault".to_string());
     }
     ids.sort_by_key(|id| match id.as_str() {
         "vault" => (0, String::new()),
@@ -1084,11 +1090,12 @@ fn enumerate_chatbot_files() -> Vec<ChatbotRunOption> {
         .collect()
 }
 
-/// After a job finishes, move a chat that has no hand-picked source to
-/// "Vault - everything" once consolidation has written the vault's pages:
-/// the same moment the export and the suggested questions switch to the
-/// vault (`vault_export_source`). Before that the chat stays on the file
-/// it was given. A hand pick is never moved.
+/// After a job finishes, put a chat that has no hand-picked source on
+/// "Vault - everything" as soon as the vault's store has records. A host
+/// that has bound nothing yet gets the vault's store here, and a host
+/// still on a file (from before this rule, or a pick since removed) moves.
+/// A hand pick is never moved. Runs before the job's `run_available`
+/// push, so the file a first job produced is never bound on the way.
 ///
 /// The move is an in-place `rebind`, which the host queues behind any
 /// answer in progress: that answer finishes from the old source and the
@@ -1111,39 +1118,36 @@ pub(crate) fn follow_vault_after_job(state: &AppState) {
     let pick = selected
         .as_deref()
         .filter(|id| sources.iter().any(|r| r.run_id == *id));
-    let Some(frame) = vault_follow_frame(
-        pick,
-        applied.as_deref(),
-        vault_export_source().as_deref(),
-        &sources,
-    ) else {
+    let Some(frame) = vault_follow_frame(pick, applied.as_deref(), &sources) else {
         return;
     };
     match write_frame_to_chatbot(state, &frame) {
-        Ok(()) => info!("chat source follows the consolidated vault: in-place rebind"),
+        Ok(()) => info!("chat source follows the vault: in-place rebind"),
         Err(e) => warn!("chat source follow-vault rebind failed: {}", e),
     }
 }
 
 /// Pure half of `follow_vault_after_job`: the rebind frame to send, or
-/// `None` when the chat stays where it is (a hand pick, the vault not
-/// consolidated yet, or already on the vault).
+/// `None` when the chat stays where it is (a hand pick of another source,
+/// a vault with no records yet, or already on the vault). A hand pick of
+/// the vault made before it had records still gets its records here.
 pub(crate) fn vault_follow_frame(
     selected: Option<&str>,
     applied: Option<&str>,
-    vault_source: Option<&str>,
     sources: &[ChatbotRunOption],
 ) -> Option<serde_json::Value> {
     const VAULT: &str = "set:vault";
-    if selected.is_some() || vault_source != Some(VAULT) || applied == Some(VAULT) {
+    if selected.is_some_and(|s| s != VAULT) || applied == Some(VAULT) {
         return None;
     }
-    let row = sources.iter().find(|r| r.run_id == VAULT)?;
+    let row = sources
+        .iter()
+        .find(|r| r.run_id == VAULT && !r.store_path.is_empty())?;
     Some(serde_json::json!({
         "kind": "rebind",
         "store_path": row.store_path,
         "run_id": row.run_id,
-        "selection": "default",
+        "selection": if selected.is_some() { "user" } else { "default" },
     }))
 }
 
@@ -1198,29 +1202,23 @@ pub(crate) fn resolve_chatbot_binding(
     // them honest.
     let rows = enumerate_chatbot_sources();
     let selected = state.chatbot_selected_run.lock().unwrap().clone();
-    if let Some(id) = selected {
-        if let Some(row) = rows.iter().find(|r| r.run_id == id) {
-            return Some((PathBuf::from(&row.store_path), id, "user"));
-        }
-        // Stale pick (run deleted, store emptied, OR aged out of the
-        // top-10 active list) — fall through to the default below.
-    }
-    default_source(state, &rows)
-        .map(|r| (PathBuf::from(&r.store_path), r.run_id.clone(), "default"))
+    let (row, source) = match selected
+        .and_then(|id| rows.iter().find(|r| r.run_id == id))
+    {
+        Some(row) => (row, "user"),
+        // No pick, or a stale one (run deleted, store emptied, OR aged
+        // out of the top-10 active list): the default.
+        None => (default_source(&rows)?, "default"),
+    };
+    // The vault before its first file has no store: nothing to bind.
+    (!row.store_path.is_empty())
+        .then(|| (PathBuf::from(&row.store_path), row.run_id.clone(), source))
 }
 
-/// The source a chat with no hand pick answers from: the source an
-/// unpicked conversation was reopened on, until consolidation has written
-/// the vault's pages; otherwise the list's first row.
-fn default_source<'a>(
-    state: &AppState,
-    rows: &'a [ChatbotRunOption],
-) -> Option<&'a ChatbotRunOption> {
-    let reopened = state.chatbot_reopened_run.lock().unwrap().clone();
-    reopened
-        .filter(|_| vault_export_source().as_deref() != Some("set:vault"))
-        .and_then(|id| rows.iter().find(|r| r.run_id == id))
-        .or_else(|| rows.first())
+/// The source a chat with no hand pick answers from: "Vault - everything",
+/// which the list always has, first.
+fn default_source(rows: &[ChatbotRunOption]) -> Option<&ChatbotRunOption> {
+    rows.first()
 }
 
 /// The 10 most-recent non-empty runs for the selector, with `bound`
@@ -1238,7 +1236,7 @@ pub(crate) fn chatbot_list_runs_for(state: &AppState) -> Vec<ChatbotRunOption> {
         // `resolve_chatbot_binding` anchors on the same list, so a
         // pick that aged out also stops binding — the UI's highlight
         // and the real spawn binding agree by construction.
-        _ => default_source(state, &rows).map(|r| r.run_id.clone()),
+        _ => default_source(&rows).map(|r| r.run_id.clone()),
     };
     for r in &mut rows {
         r.bound = effective.as_deref() == Some(r.run_id.as_str());
@@ -1392,6 +1390,13 @@ mod tests {
         serde_json::json!({"kind": "rebind", "store_path": "/s.db", "run_id": run})
     }
 
+    /// The vault's store, as a file's ingestion leaves it.
+    fn make_vault_store(home: &std::path::Path) {
+        let set_dir = home.join(".basevault/vault/set-vault");
+        std::fs::create_dir_all(&set_dir).unwrap();
+        std::fs::write(set_dir.join("vectors.db"), b"not empty").unwrap();
+    }
+
     fn vault_row() -> ChatbotRunOption {
         ChatbotRunOption {
             run_id: "set:vault".into(),
@@ -1404,31 +1409,28 @@ mod tests {
     }
 
     #[test]
-    fn vault_follow_moves_only_an_unpicked_chat_once_the_vault_is_consolidated() {
+    fn vault_follow_moves_an_unpicked_chat_once_the_vault_has_a_store() {
         let sets = [vault_row()];
-        let vault = Some("set:vault");
-        let f = vault_follow_frame(None, Some("file:file-a.md"), vault, &sets)
-            .expect("a chat left on the file follows the consolidated vault");
+        let f = vault_follow_frame(None, Some("file:file-a.md"), &sets)
+            .expect("a chat left on the file follows the vault");
         assert_eq!(f["kind"], "rebind");
         assert_eq!(f["run_id"], "set:vault");
         assert_eq!(f["store_path"], "/v/set-vault/vectors.db");
         assert_eq!(f["selection"], "default");
         // An unbound host follows too.
-        assert!(vault_follow_frame(None, None, vault, &sets).is_some());
-        // A hand pick stays, whatever it is.
-        assert!(
-            vault_follow_frame(Some("file:file-a.md"), Some("file:file-a.md"), vault, &sets)
-                .is_none()
-        );
-        // Before consolidation the vault source is the file (or nothing): stay.
-        assert!(
-            vault_follow_frame(None, Some("file:file-a.md"), Some("file:file-a.md"), &sets)
-                .is_none()
-        );
-        assert!(vault_follow_frame(None, Some("file:file-a.md"), None, &sets).is_none());
-        // Already on the vault, or no vault row to bind: nothing to send.
-        assert!(vault_follow_frame(None, Some("set:vault"), vault, &sets).is_none());
-        assert!(vault_follow_frame(None, Some("file:file-a.md"), vault, &[]).is_none());
+        assert!(vault_follow_frame(None, None, &sets).is_some());
+        // A hand pick of another source stays.
+        assert!(vault_follow_frame(Some("file:file-a.md"), Some("file:file-a.md"), &sets).is_none());
+        // The vault picked by hand while it had no records (the host unbound)
+        // gets them, as the user's pick.
+        let picked = vault_follow_frame(Some("set:vault"), None, &sets)
+            .expect("a vault picked before its first record still binds it");
+        assert_eq!(picked["run_id"], "set:vault");
+        assert_eq!(picked["selection"], "user");
+        // Already on the vault, or a vault with no records yet: nothing to send.
+        assert!(vault_follow_frame(None, Some("set:vault"), &sets).is_none());
+        let empty = [ChatbotRunOption { store_path: String::new(), ..vault_row() }];
+        assert!(vault_follow_frame(None, None, &empty).is_none());
     }
 
     #[test]
@@ -1453,11 +1455,10 @@ mod tests {
             std::fs::create_dir_all(&set_dir).unwrap();
             std::fs::write(set_dir.join("vectors.db"), b"not empty").unwrap();
 
-            // The vault store exists but consolidation has not written the
-            // vault's pages yet: the chat stays on the file.
+            // The vault store has records and consolidation has not run:
+            // a chat nobody pointed anywhere moves to the vault already.
             follow_vault_after_job(&state);
-            // Consolidated, but the file was picked by hand: it stays.
-            std::fs::create_dir_all(set_dir.join("stages")).unwrap();
+            // Picked by hand: it stays.
             *state.chatbot_selected_run.lock().unwrap() = Some("file:file-a.md".into());
             follow_vault_after_job(&state);
             // A pick of a file since removed has already fallen back to
@@ -1465,20 +1466,20 @@ mod tests {
             *state.chatbot_selected_run.lock().unwrap() = Some("file:file-gone.md".into());
             follow_vault_after_job(&state);
             // Not picked by hand: moves (the host has not acknowledged the
-            // first move, so it is sent again).
+            // earlier moves, so it is sent again).
             *state.chatbot_selected_run.lock().unwrap() = None;
             follow_vault_after_job(&state);
 
             std::thread::sleep(std::time::Duration::from_millis(100));
-            let wire = std::fs::read_to_string(&out).unwrap();
+            let wire = std::fs::read_to_string(&out).unwrap_or_default();
             let frames: Vec<serde_json::Value> = wire
                 .lines()
                 .map(|l| serde_json::from_str(l).unwrap())
                 .collect();
             assert_eq!(
                 frames.len(),
-                2,
-                "only the stale-pick and unpicked cases write: {wire}"
+                3,
+                "every case but the hand pick writes: {wire}"
             );
             for (i, f) in frames.iter().enumerate() {
                 assert_eq!(f["kind"], "rebind");
@@ -1494,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reopened_unpicked_source_is_the_default_until_the_vault_is_consolidated() {
+    fn a_reopened_unpicked_conversation_is_on_the_vault() {
         with_home_dir(|home| {
             make_file_source(
                 home,
@@ -1503,50 +1504,53 @@ mod tests {
                 "ingestion-full",
                 "file-notes.md",
             );
-            let set_dir = home.join(".basevault/vault/set-vault");
-            std::fs::create_dir_all(&set_dir).unwrap();
-            std::fs::write(set_dir.join("vectors.db"), b"not empty").unwrap();
             let state = AppState::default();
             let restore = |s: &AppState, picked| {
                 crate::convos::restore_source(s, Some("file:file-notes.md".into()), picked)
             };
-            let binding = |s: &AppState| {
-                let (_, run, src) = resolve_chatbot_binding(s).unwrap();
-                let marked: Vec<String> = chatbot_list_runs_for(s)
+            let marked = |s: &AppState| -> Vec<String> {
+                chatbot_list_runs_for(s)
                     .into_iter()
                     .filter(|r| r.bound)
                     .map(|r| r.run_id)
-                    .collect();
-                assert_eq!(marked, vec![run.clone()], "list mark = binding");
+                    .collect()
+            };
+            let binding = |s: &AppState| {
+                let (_, run, src) = resolve_chatbot_binding(s).unwrap();
+                assert_eq!(marked(s), vec![run.clone()], "list mark = binding");
                 (run, src)
             };
 
-            // Reopened on a file that was never picked by hand: that file,
-            // as the default, while the vault has no pages yet.
-            assert!(restore(&state, false));
+            // Reopened on a file that was never picked by hand: the vault,
+            // which before its first records binds nothing.
+            assert!(!restore(&state, false));
             assert_eq!(*state.chatbot_selected_run.lock().unwrap(), None);
-            assert_eq!(binding(&state), ("file:file-notes.md".into(), "default"));
-            // Not a pick, so a live chat moves when consolidation lands.
-            let selected = state.chatbot_selected_run.lock().unwrap().clone();
-            let frame = vault_follow_frame(
-                selected.as_deref(),
-                Some("file:file-notes.md"),
-                Some("set:vault"),
-                &[vault_row()],
-            );
-            assert!(frame.is_some());
-            // Once consolidation has written the pages, the vault.
-            std::fs::create_dir_all(set_dir.join("stages")).unwrap();
+            assert!(resolve_chatbot_binding(&state).is_none());
+            assert_eq!(marked(&state), vec!["set:vault".to_string()]);
+            // Once the vault's store has records (no consolidation yet), it
+            // binds the vault.
+            let set_dir = home.join(".basevault/vault/set-vault");
+            std::fs::create_dir_all(&set_dir).unwrap();
+            std::fs::write(set_dir.join("vectors.db"), b"not empty").unwrap();
+            assert!(!set_dir.join("stages").exists());
             assert_eq!(binding(&state), ("set:vault".into(), "default"));
 
             // A hand pick (or a turn from before picks were recorded) is
             // restored as the pick, and stays put.
             assert!(restore(&state, true));
-            assert_eq!(*state.chatbot_reopened_run.lock().unwrap(), None);
             assert_eq!(binding(&state), ("file:file-notes.md".into(), "user"));
             assert!(!restore(&state, true));
-            assert!(!crate::convos::restore_source(&state, None, false));
+            // A scope-only call (no source) leaves it.
+            assert!(!crate::convos::restore_source(&state, None, true));
             assert_eq!(binding(&state), ("file:file-notes.md".into(), "user"));
+            // Reopening an unpicked conversation drops the pick: the vault.
+            assert!(restore(&state, false));
+            assert_eq!(binding(&state), ("set:vault".into(), "default"));
+            // So does one whose last turn was answered unpicked before
+            // the vault had any source.
+            assert!(restore(&state, true));
+            assert!(crate::convos::restore_source(&state, None, false));
+            assert_eq!(binding(&state), ("set:vault".into(), "default"));
         });
     }
 
@@ -1947,9 +1951,8 @@ mod tests {
     #[test]
     fn resolve_binding_user_pick_then_stale_fallback_to_default() {
         with_home_dir(|home| {
-            // Two vault files, each backed by a full-ingest run + store.
-            // The source list is sets+files; with no sets it's the two
-            // files, newest backing-run first.
+            // Two vault files, each backed by a full-ingest run + store,
+            // and the vault's store they were propagated into.
             make_file_source(
                 home,
                 "2026-05-16T01-14-42Z-f66s",
@@ -1964,11 +1967,12 @@ mod tests {
                 "ingestion-full",
                 "file-beta.txt",
             );
+            make_vault_store(home);
             let state = AppState::default();
 
-            // No pick → newest file source, source "default".
+            // No pick → the vault, source "default".
             let (_, run, src) = resolve_chatbot_binding(&state).unwrap();
-            assert_eq!(run, "file:file-beta.txt");
+            assert_eq!(run, "set:vault");
             assert_eq!(src, "default");
 
             // Explicit pick honoured even though it's the older file.
@@ -1983,7 +1987,7 @@ mod tests {
             *state.chatbot_selected_run.lock().unwrap() =
                 Some("file:file-deleted.txt".into());
             let (_, run, src) = resolve_chatbot_binding(&state).unwrap();
-            assert_eq!(run, "file:file-beta.txt");
+            assert_eq!(run, "set:vault");
             assert_eq!(src, "default");
         });
     }
@@ -2007,6 +2011,7 @@ mod tests {
                 "ingestion-full",
                 "file-live.txt",
             );
+            make_vault_store(home);
             // An ingestion run whose store is still on disk but whose
             // vault file has been deleted — no `file-*` dir / marker.
             make_run(&jobs.join("ingestion-full"), "2026-05-16T06-00-00Z-gone", 16);
@@ -2039,7 +2044,7 @@ mod tests {
             // The default = first row of the list = whichever row the
             // dropdown highlights as bound. UI and binding agree.
             assert_eq!(run, rows[0].run_id);
-            assert_eq!(run, "file:file-live.txt");
+            assert_eq!(run, "set:vault");
         });
     }
 

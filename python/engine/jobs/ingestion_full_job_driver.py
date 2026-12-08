@@ -180,8 +180,6 @@ def acquire_full_documents(ctx, paths: list[str], pre_estimate) -> list | None:
                 ctx.extras["stage_model_map"].get(_stage_name, "?"),
                 _est,
             )
-        ctx.emit_total(
-            ctx.progress_tracker.snapshot()["total_calls_pipeline"])
     ctx.emit()
     ctx.log_write(
         f"Reusing {len(all_docs)} fast-transcribed document(s); "
