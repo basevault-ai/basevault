@@ -1,0 +1,13 @@
+{"ops": [
+ [0, "register", "timeprop", "deepseek-v4-1-flash", 2],
+ [0, "register", "extract", "deepseek-v4-1-flash", 6],
+ [0, "register", "embeddings", "nomic-embed-text", 1],
+ [0, "start", "timeprop"],
+ [2, "finish", "timeprop"],
+ [2, "start", "extract"],
+ [8, "finish", "extract"],
+ [8, "register", "embeddings", "nomic-embed-text", 1],
+ [8, "plan_calls_left", "embeddings", 10],
+ [8, "start", "embeddings"],
+ [18, "settle"]
+]}

@@ -47,6 +47,7 @@ from kernel.abstractions import Job, LlmCall, Phase, PhaseResult
 from kernel.enums import LlmStatus, PhaseName
 from kernel.execution_env import BoundExecutionEnv
 
+from engine.item_numbers import fact_pages, item_numbers, record_number_key
 from engine.llm_cache import load_embedding, save_embedding
 from engine.phases.stage_run import fire_stage_done
 from engine.tokens import CHARS_PER_TOKEN
@@ -185,10 +186,14 @@ class EmbeddingsPhase(Phase):
             # plan from the accumulated upstream artifacts (the runner's
             # build_embeddings_plan), reused verbatim. The plan rides the
             # output state ("embed_plan") for the root's store writes.
+            run_dir = self._state.get("run_dir")
             self._plan = build_embeddings_plan(
+                numbers=(item_numbers(Path(run_dir) / "stages")
+                         if run_dir else None),
                 docs=self._state.get("all_docs", []),
                 facts_by_topic=self._state.get("facts_by_topic"),
                 entities_output=self._state.get("entities_output"),
+                entity_groups=self._state.get("groups"),
                 patterns_by_topic=self._state.get("patterns_by_topic"),
                 insight_output=self._state.get("insight_output"),
                 action_list=self._state.get("action_list"),
@@ -490,6 +495,7 @@ def persist_embeddings(
 
     edges_inserted = 0
     persisted: set[tuple[str, str]] = set()
+    vault_entities: list[str] = []
     with VectorStore(store_path, dim=spec.embedding_dim) as store:
         if pairs:
             records_in = [r for r, _ in pairs]
@@ -504,6 +510,8 @@ def persist_embeddings(
             for r in records_in:
                 persisted.add((r.kind, r.record_id))
             _propagate_to_set_dbs(records_in, vectors_in, spec.embedding_dim)
+            vault_entities = sorted({r.record_id for r in records_in
+                                     if r.kind == "entity" and r.file_id and not r.set_id})
         live_edges = [
             e for e in plan.edges
             if (e[0], e[1]) in persisted and (e[2], e[3]) in persisted
@@ -519,6 +527,7 @@ def persist_embeddings(
         entity_alias_drift_count=len(plan.entity_alias_drift),
         model=spec.model_id, dim=spec.embedding_dim,
         store_path=str(store_path), batch_size=plan.batch_size,
+        vault_entities=vault_entities,
     )
 
 
@@ -873,6 +882,60 @@ class EmbeddingsStageResult:
     edges_count: int = 0
     dead_end_anchors: dict[str, int] = field(default_factory=dict)
     entity_alias_drift_count: int = 0
+    # The entities whose rows were written and copied into the vault with
+    # their file's (embedded, and owned by one file); what the app may
+    # offer as searchable there.
+    vault_entities: list[str] = field(default_factory=list)
+
+
+def _entities_from_groups(groups: list) -> "EntitiesOutput":
+    """The entities a grouping-only run shows in its tree (one per
+    canonical id), as records with no LLM description."""
+    from engine.phases.entities import _slugify
+    from engine.schema import EntitiesOutput, EntityRecord
+
+    out: dict[str, EntityRecord] = {}
+    for g in groups:
+        cid = _slugify(g.canonical_name)
+        if cid and cid not in out:
+            out[cid] = EntityRecord(
+                canonical_id=cid,
+                canonical_name=g.canonical_name,
+                entity_type=g.entity_type,
+                # Grouping counts the name itself among its aliases.
+                aliases=sorted(a for a in g.aliases
+                               if a.casefold() != g.canonical_name.casefold()),
+                mention_count=g.mention_count,
+                topics=sorted(g.topics),
+                evidence_fact_refs=list(g.evidence_fact_refs),
+            )
+    return EntitiesOutput(entities=list(out.values()))
+
+
+def _entity_file_id(ent, facts_by_topic, docs) -> str:
+    """The file an entity's facts all quote, named as their fact rows name
+    it, or "" when they quote several input files (or none). One input
+    split into several documents (a journal by year) is still one file:
+    its document keys share a source path, and the entity takes the
+    smallest, which that input's reload and Remove clear with the rest. A
+    file's entity goes into the vault with that file's rows; one spanning
+    files stays with its job."""
+    source_of: dict[str, str] = {}
+    for d in docs or []:
+        src = getattr(d, "source_path", "") or ""
+        for key in (getattr(d, "file_id", "") or "", src):
+            if key:
+                source_of[key] = src or key
+    keys: set[str] = set()
+    for topic, idx in getattr(ent, "evidence_fact_refs", None) or []:
+        items = (facts_by_topic or {}).get(topic) or []
+        if 0 <= idx < len(items):
+            ev = next((e for e in getattr(items[idx], "evidence", None) or []
+                       if getattr(e, "file_path", "")), None)
+            if ev is not None:
+                keys.add(ev.file_path)
+    sources = {source_of.get(k, k) for k in keys}
+    return min(keys) if len(sources) == 1 else ""
 
 
 def build_embeddings_plan(
@@ -886,6 +949,8 @@ def build_embeddings_plan(
     extract_calls: "list[dict] | None" = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
     card_chars: int,
+    numbers: "dict | None" = None,
+    entity_groups: "list | None" = None,
 ) -> EmbeddingsBatchPlan:
     """Walk upstream artifacts and materialize one StoredRecord per
     embed target. Chunks come from the RAG chunker over the ingested
@@ -903,6 +968,15 @@ def build_embeddings_plan(
     The graph view and the per-kind builders are deterministic given
     identical upstream artifacts, so identical input produces
     identical embed input (cache-stable).
+
+    ``numbers`` (``item_numbers.item_numbers`` of the run's stages) puts
+    each item's on-screen number in its record's ``extra``. Metadata
+    only: neither the embed text nor the display text carries it.
+
+    ``entity_groups`` is the entity grouping a file job ran when it ran no
+    entity summaries (``entities_output`` None): its entities still get
+    rows, so the vault can search what the file's Entities tree shows.
+    Only those rows see them: every other kind's text stays as it was.
     """
     view = build_graph_view(
         docs=docs,
@@ -1014,6 +1088,18 @@ def build_embeddings_plan(
                     d = doc_date_lookup.get(fp, "")
                     if d and d > fact_date:
                         fact_date = d
+                extra = {
+                    "item_type": getattr(fact, "item_type", ""),
+                    "file_date": fact_date,
+                }
+                # The fact's own identity, for the UI to find the cited
+                # fact on its page. `i` indexes this sorted list, while
+                # the page renders facts/<topic>.jsonl in the order the
+                # extraction calls returned, so an index can name a
+                # different row there; the fact_id cannot.
+                fact_id = getattr(fact, "fact_id", None)
+                if fact_id:
+                    extra["fact_id"] = fact_id
                 records.append(StoredRecord(
                     kind="fact",
                     record_id=f"{topic}:{i}",
@@ -1021,15 +1107,24 @@ def build_embeddings_plan(
                     display_text=build_fact_display(fact, view),
                     file_id=fact_file_id,
                     topic=topic,
-                    extra={
-                        "item_type": getattr(fact, "item_type", ""),
-                        "file_date": fact_date,
-                    },
+                    extra=extra,
                 ))
 
+    entity_view = view
+    if entities_output is None and entity_groups:
+        entities_output = _entities_from_groups(entity_groups)
+        entity_view = build_graph_view(
+            docs=docs,
+            facts_by_topic=facts_by_topic,
+            entities_output=entities_output,
+            patterns_by_topic=patterns_by_topic,
+            insight_output=insight_output,
+            action_list=action_list,
+            extract_calls=extract_calls,
+        )
     if entities_output is not None:
         for ent in entities_output.entities:
-            txt = build_entity_text(ent, view)
+            txt = build_entity_text(ent, entity_view)
             if not txt.strip():
                 continue
             # `mention_count` is the salience signal the dispatcher
@@ -1046,6 +1141,7 @@ def build_embeddings_plan(
                 record_id=ent.canonical_id,
                 text=txt,
                 display_text=build_entity_display(ent),
+                file_id=_entity_file_id(ent, facts_by_topic, docs),
                 extra={
                     "entity_type": ent.entity_type,
                     "role": ent.role,
@@ -1053,24 +1149,29 @@ def build_embeddings_plan(
                 },
             ))
 
+    # Patterns, insights and actions carry their id the same way facts do:
+    # a citation scrolls to it, and `i` counts this list, not the page's.
     if patterns_by_topic:
         for topic in sorted(patterns_by_topic.keys()):
             for i, pat in enumerate(patterns_by_topic[topic]):
                 txt = build_pattern_text(topic, i, pat, view)
                 if not txt.strip():
                     continue
+                extra = {
+                    "kind": pat.kind or "",
+                    "mention_count": len(
+                        getattr(pat, "source_facts", []) or []
+                    ),
+                }
+                if pat.id:
+                    extra["pattern_id"] = pat.id
                 records.append(StoredRecord(
                     kind="pattern",
                     record_id=f"{topic}:{i}",
                     text=txt,
                     display_text=build_pattern_display(pat),
                     topic=topic,
-                    extra={
-                        "kind": pat.kind or "",
-                        "mention_count": len(
-                            getattr(pat, "source_facts", []) or []
-                        ),
-                    },
+                    extra=extra,
                 ))
 
     if insight_output is not None:
@@ -1082,12 +1183,15 @@ def build_embeddings_plan(
                 txt = build_insight_text(scope, i, ins, view)
                 if not txt.strip():
                     continue
+                extra = {"scope": scope, "kind": ins.kind or ""}
+                if ins.id:
+                    extra["insight_id"] = ins.id
                 records.append(StoredRecord(
                     kind="insight",
                     record_id=f"{scope}:{i}",
                     text=txt,
                     display_text=build_insight_display(ins),
-                    extra={"scope": scope, "kind": ins.kind or ""},
+                    extra=extra,
                 ))
 
     if action_list:
@@ -1095,13 +1199,26 @@ def build_embeddings_plan(
             txt = build_action_text(i, act, view)
             if not txt.strip():
                 continue
+            extra = {"kind": act.kind or "", "horizon": act.horizon}
+            if act.id:
+                extra["action_id"] = act.id
             records.append(StoredRecord(
                 kind="action",
                 record_id=str(i),
                 text=txt,
                 display_text=build_action_display(act, view),
-                extra={"kind": act.kind or "", "horizon": act.horizon},
+                extra=extra,
             ))
+
+    if numbers:
+        pages = fact_pages(numbers)
+        for r in records:
+            key = record_number_key(r)
+            n = numbers.get(key)
+            if n is not None:
+                r.extra["number"] = n
+            if key and r.kind == "fact" and key[2] in pages:
+                r.extra["numbers"] = dict(pages[key[2]])
 
     edges = build_edges(view)
     dead_ends = count_dead_end_anchors(edges, view)
@@ -1176,8 +1293,6 @@ def embeddings_stage_hooks(ctx, result_holder: dict) -> dict:
                 ctx.extras.get("stage_model_map", {}).get(
                     STAGE_NAME, TINFOIL_NOMIC_MODEL_ID),
                 1)
-            ctx.emit_total(
-                ctx.progress_tracker.snapshot()["total_calls_pipeline"])
         ctx.emit()
         # The phase writes the COMPLETE plan and VectorStore.add is
         # INSERT-only — drop any stale store so each pass is idempotent.
@@ -1212,6 +1327,7 @@ def embeddings_stage_hooks(ctx, result_holder: dict) -> dict:
             "store_path": str(_embed_store_path.relative_to(ctx.run_dir)),
             "batch_size": res.batch_size,
             "not_embedded": out_state["embed_not_embedded"],
+            "vault_entities": res.vault_entities,
         })
 
     from kernel.enums import PhaseName as _PhaseName

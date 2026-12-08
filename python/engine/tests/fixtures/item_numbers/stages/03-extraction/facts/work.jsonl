@@ -1,0 +1,16 @@
+{"id": "f-a1", "file_id": "file-a", "occurred_at": "2025-03-01", "summary": "a1"}
+{"id": "f-b1", "file_id": "file-b", "occurred_at": "2025-05-10", "summary": "b1"}
+   
+{"id": "f-a2", "file_id": "file-a", "occurred_at": "2025-03-01", "summary": "a2, same date as a1"}
+{"id": "f-b2", "file_id": "file-b", "summary": "b2, no date"}
+{"id": "f-a3", "file_id": "file-a", "occurred_at": "   ", "summary": "a3, blank date"}
+{"id": "f-broken", "occurred_at": 
+{"id": "f-b3", "file_id": "file-b", "occurred_at": " 2025-05-10 ", "summary": "b3, replaced, padded date ties b1", "invalidated_at": "2025-06-01T00:00:00Z", "invalidated_by": "f-b4"}
+{"file_id": "file-a", "occurred_at": "2025-09-09", "summary": "no id: takes a place, has no number key"}
+{"id": "f-b4", "file_id": "file-b", "occurred_at": "2025-04-20", "summary": "b4 has a raw line separator   inside its text"}
+{"id": "f-nan", "occurred_at": "2025-01-01", "confidence": NaN}
+{"id": "f-a4", "file_id": "file-a", "occurred_at": "2025-04-20T10:00:00", "summary": "a4, date-time sorts above the bare date"}
+{"id": "f-cr1", "occurred_at": "2025-02-01"}{"id": "f-cr2"}
+{"id": "f-shared", "file_id": "file-a", "occurred_at": "2025-02-15", "summary": "filed under work and health"}
+{"id": "f-a2", "file_id": "file-a", "occurred_at": "2025-12-01", "summary": "repeats a2's id; first on the page"}
+{"id": "f-crlf", "file_id": "file-b", "occurred_at": "2025-06-15", "summary": "ends in CRLF"}

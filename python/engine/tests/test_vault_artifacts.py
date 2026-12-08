@@ -23,16 +23,37 @@ def test_file_dir_allocation_and_collision(tmp_path):
     assert d1.name == "file-notes.md"
     # Same source → same dir (marker-keyed, not name-keyed).
     assert A.file_state_dir("/in/a/notes.md") == d1
-    # Different source, same basename → " (2)", then " (3)".
+    # Different source, same basename → " (2)", then " (3)", before the
+    # suffix; the dir's name is the key its records carry.
     d2 = A.file_state_dir("/in/b/notes.md")
-    assert d2.name == "file-notes.md (2)"
+    assert d2.name == "file-notes (2).md"
     d3 = A.file_state_dir("/in/c/notes.md")
-    assert d3.name == "file-notes.md (3)"
+    assert d3.name == "file-notes (3).md"
     assert A.file_state_dir("/in/b/notes.md") == d2
     marker = json.loads((d2 / ".source.json").read_text())
     assert marker == {"source_path": "/in/b/notes.md"}
+    assert [A.file_key(d) for d in (d1, d2, d3)] == [
+        "notes.md", "notes (2).md", "notes (3).md"]
     # Lookup without create.
     assert A.file_state_dir("/in/nope.md", create=False) is None
+
+
+def test_a_numbered_key_skips_keys_another_file_could_clash_with():
+    # A file literally named like the Day One year a "journal (2).json"
+    # would split into: the second journal.json takes "(3)" instead.
+    A.file_state_dir("/in/a/journal.json")
+    A.file_state_dir("/in/c/journal (2)-2024.json")
+    d = A.file_state_dir("/in/b/journal.json")
+    assert A.file_key(d) == "journal (3).json"
+
+
+def test_a_name_another_file_could_derive_is_not_taken_as_a_key():
+    # The other order: the second journal.json already holds "journal (2)",
+    # so a file literally named like one of its Day One years is numbered.
+    A.file_state_dir("/in/a/journal.json")
+    A.file_state_dir("/in/b/journal.json")
+    d = A.file_state_dir("/in/c/journal (2)-2024.json")
+    assert A.file_key(d) == "journal (2)-2024 (2).json"
 
 
 def _job_dir(tmp_path, name="job"):

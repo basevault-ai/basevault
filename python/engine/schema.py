@@ -138,18 +138,10 @@ class ExtractedItem:
     #   extracted_at  — transaction start (ISO Z, mint time): powers
     #                   point-in-time queries + audit, and the
     #                   occurred_at tiebreak above.
-    #   invalidated_at — transaction end: set when a newer fact
-    #                   supersedes this one (coherence steps SUPERSEDE,
-    #                   never delete — history stays queryable). None
-    #                   while current.
-    #   invalidated_by — the superseding fact's fact_id: supersession
-    #                   carries its evidence (the diff UX renders the
-    #                   link; audits get the why, not just the when).
-    # All None on legacy items that predate identity minting.
+    # Both None on legacy items that predate identity minting. A fact the
+    # source no longer supports is deleted, not kept with an end time.
     fact_id: str | None = None
     extracted_at: str | None = None
-    invalidated_at: str | None = None
-    invalidated_by: str | None = None
     # Per-run incremental lineage: how this fact entered THIS run's set —
     # "new" (freshly extracted), "same" (a prior fact carried unchanged),
     # or "altered" (a prior fact whose evidence changed, re-grounded/

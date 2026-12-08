@@ -88,12 +88,15 @@ class _StreamingProvider(InferenceProvider):
         return []
 
 
-def _extract(doc: Document, provider: _StreamingProvider, cache=None) -> list:
+def _extract(doc: Document, provider: _StreamingProvider, cache=None,
+             hooks=()) -> list:
     spec = PipelineModelSpec(provider, "deepseek-v4-1-flash", 256_000,
                              max_parallelism=4, output_window=500_000)
     env = ExecutionEnv()
     env.register_spec(PhaseName.EXTRACTION_LLM, spec, spec, thinking=False)
     env.register_llm_hook(StreamGuardHook())
+    for hook in hooks:
+        env.register_llm_hook(hook)
     if cache is not None:
         env.register_caching_hook(cache)
     job = PipelineJob({"docs": [doc], "mode": Mode.TEE},
@@ -132,6 +135,28 @@ def test_loop_is_stopped_as_a_cap_hit_and_halved():
     assert provider.statuses[0] == LlmStatus.CAP_HIT
     assert len(provider.prompts) == 3           # stopped call + two halves
     _assert_every_line_once(items)
+
+
+def test_the_call_log_marks_the_stopped_call_as_a_repeat_guard_stop(tmp_path):
+    """The stop is a cap hit to the kernel; the call log says which cap hits
+    were repeat-guard stops, so reports can count loops apart from long
+    answers."""
+    from engine import llm_log
+    from engine.llm_log import KernelTelemetryHook
+    from engine.run_stats import _classify_outcome, _materialize_calls_from_jsonl
+
+    jsonl = tmp_path / "llm-calls.jsonl"
+    llm_log.reset_stat_records()
+    llm_log.set_calls_jsonl_path(jsonl)
+    try:
+        provider = _StreamingProvider([_looping(_LINES[:13], _LINES[6]), "LINES"])
+        _extract(_DOC, provider, hooks=[KernelTelemetryHook()])
+    finally:
+        llm_log.set_calls_jsonl_path(None)
+
+    recs = _materialize_calls_from_jsonl(jsonl, "2026-12-05T00:00:00Z")
+    assert [bool(r.get("repeat_guard")) for r in recs] == [True, False, False]
+    assert _classify_outcome(recs[0]).startswith("cap_hit")
 
 
 def test_salience_ordered_answer_loses_no_lines():

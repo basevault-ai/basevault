@@ -196,6 +196,11 @@ class HopOutcome(str, Enum):
     # the next hop (bounded by ``MAX_PARSE_RETRIES``) instead of
     # surfacing the raw unparseable JSON to the user as the answer.
     malformed_tool_call = "malformed_tool_call"
+    # The model's calls never parsed and nothing was searched this turn,
+    # so the runtime searched the user's own message before the forced
+    # final answer. A real search, with lookups, that the model did not
+    # write.
+    fallback_search = "fallback_search"
 
 
 _CATEGORY_NAMES = frozenset(
@@ -627,7 +632,8 @@ class HopMarker:
     # will enumerate as ``[1]..[N]``. ``None`` when the hop didn't
     # dispatch (decision, prose-answer hops, grounded_final).
     union_size_after: int | None
-    # Populated only when ``hop_outcome == tool_call`` AND the call
+    # Populated only when ``hop_outcome`` is ``tool_call`` or
+    # ``fallback_search`` AND the call
     # validated cleanly. Length 1..MAX_LOOKUPS (=5). One entry per
     # lookup in the model's array — even when the model emitted the
     # slice-1 single-lookup shape, the validator coerces it to a

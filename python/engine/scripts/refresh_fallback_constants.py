@@ -1,27 +1,25 @@
 """Recompute `progress.FALLBACK_SECONDS_PER_CALL` from the current
 historical pool of `llm-calls.jsonl` files.
 
-Walks every run's `llm-calls.jsonl` under `~/.basevault/jobs/<type>/` (default
-— the root from `progress._jobs_root()`, where all pipeline runs land). Pairs begin/end
-events per
-call_id, drops failures + in-flight pairs, and prints the per-stage
-aggregate median (across all models) of `duration_ms / 1000`. The
-aggregate is the right baseline for FALLBACK because fallback only
-fires when there's no historical data for a (stage, model) — i.e.
-a freshly-introduced model variant. The cross-model median is what
-"a typical call for this stage" looks like across every model we've
-seen so far.
+Reads the same pool the estimator does: `load_historical_durations()`,
+the newest `HIST_WINDOW_RUNS` runs' `llm-calls.jsonl` under the jobs
+root (`progress._jobs_root()`), successful calls only. It prints the
+per-stage mean across all models of `duration_ms / 1000`: a call is
+priced at the mean, so its fallback is one too. The fallback only
+prices a stage with no history for any model (the estimator uses
+another model's history for the stage before it), so the cross-model
+mean is the right baseline.
 
-Usage (from engine/):
+Usage (from python/):
 
-    python -m scripts.refresh_fallback_constants
+    python -m engine.scripts.refresh_fallback_constants
 
-Prints a recommended dict to paste into progress.py. Round to whole
-seconds — sub-second precision is noise; this is cold-start, not a
-live coefficient.
+Prints a recommended dict to paste into progress.py: whole seconds,
+one decimal for stages whose calls take under a second.
 """
 from __future__ import annotations
 
+import statistics
 from collections import defaultdict
 
 
@@ -36,27 +34,26 @@ def main() -> None:
     hist = load_historical_durations()
     by_stage: dict[str, list[float]] = defaultdict(list)
     for (stage, _model), samples in hist.items():
-        for dur, _tokens in samples:
-            by_stage[stage].append(dur)
+        by_stage[stage].extend(samples)
 
     print(f"Pool: {len(hist)} (stage, model) keys, "
           f"{sum(len(v) for v in by_stage.values())} successful calls")
     print()
-    print(f"{'stage':<18} {'n':>5} {'median':>9} {'prior':>9} {'delta':>9} "
+    print(f"{'stage':<18} {'n':>5} {'mean':>9} {'prior':>9} {'delta':>9} "
           f"{'recommended':>13}")
     print("-" * 68)
     for stage in PIPELINE_STAGES:
-        durs = sorted(by_stage.get(stage, []))
+        durs = by_stage.get(stage, [])
         n = len(durs)
         if n == 0:
             continue
-        med = durs[n // 2]
+        mean = statistics.fmean(durs)
         prior = FALLBACK_SECONDS_PER_CALL.get(stage, 30.0)
-        rec = round(med)
-        delta = med - prior
+        rec = round(mean, 1) if mean < 1 else round(mean)
+        delta = mean - prior
         flag = "  ← drift" if abs(delta) >= 5 else ""
-        print(f"{stage:<18} {n:>5} {med:>8.1f}s {prior:>8.1f}s "
-              f"{delta:>+8.1f}s {rec:>12.0f}s{flag}")
+        print(f"{stage:<18} {n:>5} {mean:>8.2f}s {prior:>8.1f}s "
+              f"{delta:>+8.1f}s {rec:>12}s{flag}")
     print()
     print("Paste into FALLBACK_SECONDS_PER_CALL after rounding "
           "and updating the snapshot date / pool size in the docstring.")

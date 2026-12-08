@@ -55,7 +55,7 @@ inspected. Each check fails the build (nonzero exit) printing the offending
       shim it through process-global names.
 
   (h) The dev UI driver (``src-tauri/src/ui_driver.rs``) — the debug-only
-      remote-control path ``scripts/app-harness`` uses to click through the
+      remote-control path the dev-test harness uses to click through the
       real app — can never ship. Its ``mod`` line and every call into it must
       carry exactly ``#[cfg(debug_assertions)]``; no Cargo profile may turn
       debug assertions on; the release flows (``release.yml``,

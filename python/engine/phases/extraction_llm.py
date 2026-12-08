@@ -309,33 +309,32 @@ class ExtractionPhase(Phase):
 
     def _apply_verdicts(self, doc: Document, new_items: list,
                         verdicts: dict, payload: dict | None
-                        ) -> tuple[list, list, list[str]]:
+                        ) -> tuple[list, list[str], list[str]]:
         """Apply the LLM's per-fact verdicts and dedup the new facts
-        (spec § Incremental Updates). Returns ``(live, ghosts,
-        missing)``:
+        (spec § Incremental Updates). Returns ``(live, missing,
+        from_removed)``:
 
         - UNCHANGED (SAME) prior facts: kept by default (triage already
           rewrote their offsets); the model may correct (partially
           valid) or invalidate one it now finds contradicted.
         - ALTERED prior facts: fully_valid / partially_valid keep the
-          id (re-grounded to the current text); invalid → ghost; an
-          altered fact with NO verdict is flagged ``missing`` and kept
-          re-grounded (nothing is dropped by omission).
+          id (re-grounded to the current text); invalid → deleted; an
+          altered fact with NO verdict is flagged ``missing`` and
+          deleted (fail closed).
         - NEW facts: kept only when their quote OVERLAPS a changed
           region — a fact grounded purely in unchanged text is a
-          re-derivation of a kept fact and is dropped.
+          re-derivation of a kept fact and is dropped. A new fact quoting
+          text the diff removed is dropped too; its quote is returned in
+          ``from_removed``.
 
-        Ghosts carry ``invalidated_at`` (this job) and reach persistence
-        as history only; ``run_main`` keeps them out of the live set."""
+        A deleted fact is simply not returned: it is not written, and
+        nothing downstream sees it."""
         if not payload:
             return list(new_items), [], []
-        from engine.common.dates import now_iso_z
         content = doc.content or ""
         origin = doc.origin_char or 0
         fid = doc.file_id or doc.id
-        stamp = now_iso_z()
         live: list = []
-        ghosts: list = []
         missing: list[str] = []
 
         def _ground(item, quote):
@@ -345,11 +344,6 @@ class ExtractionPhase(Phase):
                 file_offset=(origin + idx) if idx != -1 else None,
                 file_length=len(quote or ""), approximate=(idx == -1))]
             return item
-
-        def _ghost(obj):
-            g = _item_from_dict(obj)
-            g.invalidated_at, g.invalidated_by = stamp, None
-            ghosts.append(g)
 
         def _keep(it, lineage):
             it.lineage = lineage
@@ -372,9 +366,7 @@ class ExtractionPhase(Phase):
             obj = rec["record"]
             if v is None or v["verdict"] == VERDICT_FULLY_VALID:
                 _keep(_item_from_dict(obj), "same")
-            elif v["verdict"] == VERDICT_INVALID:
-                _ghost(obj)
-            else:
+            elif v["verdict"] != VERDICT_INVALID:
                 _partial(obj, v, "same")
 
         for rec in payload.get("altered", []):
@@ -385,42 +377,59 @@ class ExtractionPhase(Phase):
                 # FAIL CLOSED: the prompt REQUIRES a verdict for every
                 # altered fact (evidence changed). An omitted verdict must
                 # NOT keep the fact live with its now-stale summary against
-                # the changed quote — ghost it (history preserved) and
-                # flag it. (The completeness re-fire is a later refinement;
-                # dropping-live-by-omission is the unsafe state.)
+                # the changed quote — delete it and flag it. (The
+                # completeness re-fire is a later refinement; keeping it
+                # live by omission is the unsafe state.)
                 missing.append(rec["fact_id"])
-                _ghost(obj)
             elif v["verdict"] == VERDICT_INVALID:
-                _ghost(obj)
+                pass  # no longer supported: deleted
             elif v["verdict"] == VERDICT_FULLY_VALID:
                 _keep(_ground(_item_from_dict(obj), after), "altered")
             else:
                 _partial(obj, v, "altered")
 
-        for it in self._dedup_new(
-                new_items, payload.get("changed_ranges") or [], content):
+        kept_new, from_removed = self._dedup_new(
+            new_items, payload.get("changed_ranges") or [], content,
+            payload.get("old_window") or "")
+        for it in kept_new:
             _keep(it, "new")
-        return live, ghosts, missing
+        return live, missing, from_removed
 
-    def _dedup_new(self, items: list, changed_ranges: list, content: str
-                   ) -> list:
-        """Keep a new fact only if its quote OVERLAPS a changed region
-        (inserted / edited text). A fact grounded entirely in unchanged
-        text re-derives a fact we already keep → dropped. A quote that
-        cannot be located is kept (never silently dropped)."""
-        if not changed_ranges:
-            return list(items)
+    def _dedup_new(self, items: list, changed_ranges: list, content: str,
+                   old_window: str = "") -> tuple[list, list[str]]:
+        """Keep a new fact only if one of its quotes OVERLAPS a changed
+        region (inserted / edited text; a split with no old match is one
+        region). A fact grounded entirely in unchanged text re-derives a
+        fact we already keep → dropped, so with no changed region (the
+        edit only removed text) no located quote is new. A fact with a
+        quote not in the new text but found in ``old_window`` overlapping
+        text the diff removed (DELETED, or the OLD side of an edit) →
+        dropped, that quote returned second. A fact with any other
+        unlocatable quote is kept (never silently dropped)."""
+        from engine.incremental import removed_old_ranges
+        removed = removed_old_ranges(old_window, content) if old_window else []
         out: list = []
+        from_removed: list[str] = []
         for it in items:
-            quote = it.evidence[0].text if it.evidence else ""
-            idx = content.find(quote) if quote else -1
-            if idx == -1:
+            gone = None
+            keep = not it.evidence
+            for quote in (ev.text or "" for ev in it.evidence):
+                idx = content.find(quote) if quote else -1
+                if idx == -1:
+                    at = old_window.find(quote) if quote and removed else -1
+                    if at != -1 and any(at < b and a < at + len(quote)
+                                        for a, b in removed):
+                        gone = quote
+                        break
+                    keep = True
+                elif any(idx < ce and cs < idx + len(quote)
+                         for cs, ce in changed_ranges):
+                    keep = True
+            if gone is not None:
+                from_removed.append(gone)
+            elif keep:
                 out.append(it)
-                continue
-            s, e = idx, idx + len(quote)
-            if any(not (e <= cs or s >= ce) for cs, ce in changed_ranges):
-                out.append(it)
-        return out
+        return out, from_removed
 
     @override
     def checkpoint(self) -> None:
@@ -484,7 +493,24 @@ class ExtractionPhase(Phase):
 
         on_split_complete = self._on_split_complete
 
+        # Both consumers (the stream callback, on an executor thread, and
+        # the state assembly below) share ONE parse per split. A new fact
+        # gets its id at that parse, so the jsonl line and every later
+        # stage (embeddings included) carry the same id.
+        import threading
+        from uuid import uuid4
+
+        from engine.common.dates import now_iso_z
+        parse_lock = threading.Lock()
+        parsed_by_doc: dict = {}
+
         def _parse_doc(doc, responses):
+            with parse_lock:
+                if doc.id not in parsed_by_doc:
+                    parsed_by_doc[doc.id] = _parse_doc_once(doc, responses)
+                return parsed_by_doc[doc.id]
+
+        def _parse_doc_once(doc, responses):
             new_items: list[ExtractedItem] = []
             verdicts: dict = {}
             doc_summaries: dict = {}
@@ -498,39 +524,43 @@ class ExtractionPhase(Phase):
                 verdicts.update(_parse_verdicts(stripped))
                 if summaries:
                     doc_summaries.update(summaries)
+            for it in new_items:
+                if it.fact_id is None:
+                    it.fact_id = f"fact-{uuid4().hex[:12]}"
+                    it.extracted_at = now_iso_z()
             # Verdicts apply at parse time so BOTH consumers (stream
-            # persistence and state assembly) see the same live facts +
-            # invalidated ghosts. Idempotent — safe to run twice.
-            live, ghosts, missing = self._apply_verdicts(
+            # persistence and state assembly) see the same facts.
+            live, missing, from_removed = self._apply_verdicts(
                 doc, new_items, verdicts, reval.get(doc.id))
-            return live, ghosts, missing, doc_summaries, verdicts
+            return live, missing, from_removed, doc_summaries, verdicts
 
         # STREAM persistence per split: fire each doc's call-chain, then attach
         # a done-callback that parses + persists THAT doc as soon as it
         # resolves — so facts / entity mentions land on disk live (the run-tree
         # populates mid-stage) instead of in a burst after the whole stage.
-        # The callback is fire-and-forget: a Future done-callback that raised
-        # would be swallowed by the stdlib and orphan the run, so it never lets
-        # an exception escape. Ordered item collection happens below off the
-        # blocking results (results, not callback state, avoids the
-        # set_result-notifies-before-callbacks race).
-        def _stream_persist(doc, fut):
-            if on_split_complete is None:
-                return
+        # A Future done-callback that raised would be swallowed by the stdlib
+        # and orphan the run, so the callback never lets an exception escape;
+        # the phase waits for it before returning (below). Ordered item
+        # collection happens below off the blocking results (results, not
+        # callback state, avoids the set_result-notifies-before-callbacks
+        # race).
+        def _stream_persist(doc, fut, done):
             try:
-                live, ghosts, _missing, doc_summaries, _v = _parse_doc(
+                if on_split_complete is None:
+                    return
+                live, _missing, _removed, doc_summaries, _v = _parse_doc(
                     doc, fut.result())
-                # Ghosts ride into persistence as history (bucket line,
-                # no entity mentions — _persist_split skips invalidated);
-                # live facts are the current world.
-                on_split_complete(doc, live + ghosts, doc_summaries)
+                on_split_complete(doc, live, doc_summaries)
             except Exception:
                 pass
+            finally:
+                done.set()
 
         futures = [execution_env.run(c) for c in calls]
-        for doc, fut in zip(docs, futures):
+        persisted = [threading.Event() for _ in futures]
+        for doc, fut, done in zip(docs, futures, persisted):
             fut.add_done_callback(
-                lambda f, d=doc: _stream_persist(d, f)
+                lambda f, d=doc, e=done: _stream_persist(d, f, e)
             )
 
         # Block for all leaves, in input order, and assemble the return items
@@ -560,8 +590,11 @@ class ExtractionPhase(Phase):
             return "partial"
 
         for call, doc, responses in zip(calls, docs, results):
-            live, _ghosts, missing, doc_summaries, verdicts = _parse_doc(
+            live, missing, from_removed, doc_summaries, verdicts = _parse_doc(
                 doc, responses)
+            for quote in from_removed:
+                self._log(f"  [revalidation] split {doc.id}: new fact "
+                          f"quoting removed text dropped: {quote[:80]!r}")
             payload = reval.get(doc.id)
             if payload:
                 for rec in payload.get("unchanged", []):
@@ -570,16 +603,14 @@ class ExtractionPhase(Phase):
                 for rec in payload.get("altered", []):
                     reval_counts["edited"][
                         _verdict_bucket(verdicts.get(rec["fact_id"]))] += 1
-            # Ghosts persisted via the stream (history only); only live
-            # facts enter the state the downstream stages summarize.
             if missing:
                 # Fail closed — an altered fact the model left
-                # unadjudicated is GHOSTED (never kept live with a stale
+                # unadjudicated is deleted (never kept live with a stale
                 # summary). Surfaced, not silent, so a truncating model is
                 # visible in the log.
                 _log_info(f"  [revalidation] split {doc.id} left "
                           f"{len(missing)} altered fact(s) unadjudicated; "
-                          f"ghosted (fail closed)")
+                          f"deleted (fail closed)")
             items.extend(live)
             extract_calls.append({
                 # The extraction unit is a SPLIT (doc.id is "<file>::split_NN")
@@ -604,6 +635,15 @@ class ExtractionPhase(Phase):
             record_call_counts(
                 execution_env, call, {"chunks": 1}, {"facts": len(live)},
             )
+
+        # A future hands its result to .result() before its done-callbacks
+        # run, so a split's stream write can still be appending to its topic
+        # files here. Completion reads, sorts and replaces those files as
+        # soon as this phase returns: a line landing during that would be
+        # lost, one landing after it left unsorted. No timeout: a write that
+        # never finishes should hold the stage, not leave a short file.
+        for done in persisted:
+            done.wait()
 
         self.items = items
         out_state = {**self._state, "items": items,

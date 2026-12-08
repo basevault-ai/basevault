@@ -16,7 +16,7 @@ run's own data into its own coefficient.
 
 Outputs:
   - per-call CSV (call_idx, stage, completed, total, eta_seconds,
-    actual_remaining_seconds, bar_position)
+    actual_remaining_seconds, rel_err)
   - human-readable summary table per stage with median/p10/p90 of
     relative ETA error AT EVERY STAGE TRANSITION.
 
@@ -237,31 +237,14 @@ def replay(
                 continue
             ss.mark_started(s_offset)
             seen_stages.append(stage)
-        # Record this call AT END-TIME (mirrors the wrapper's order:
-        # finalize_stat_record then _record_call_duration). Token count
-        # comes from the end event's completion_tokens field.
-        tokens = e.get("completion_tokens") or 0
-        tracker.record_call(stage, dur_s, completion_tokens=int(tokens))
+        # Record this call AT END-TIME (mirrors the live hook's order).
+        tracker.record_call(stage, dur_s)
         # Snapshot the tracker AT END-TIME of this call.
-        snap = tracker.snapshot(now=end_offset)
-        bar = tracker.compute_bar_position(now=end_offset)
+        snap = tracker.snapshot()
         actual_remaining = max(0.0, total_runtime - end_offset)
         eta = snap["eta_seconds"]
         # Avoid divide-by-zero at the very last call.
         rel_err = (eta - actual_remaining) / max(1.0, actual_remaining)
-        # Bar invariant (issue #68): bar = completed_pipeline /
-        # total_pipeline, capped at [0, 0.99]. No in-flight term —
-        # the bar must equal the call ratio the user reads in the
-        # UI. ETA still tracks in-flight calls; bar does not.
-        completed_pipeline = sum(
-            st.completed_calls for st in tracker._stages.values())
-        total_pipeline = sum(
-            st.est_calls for st in tracker._stages.values())
-        if total_pipeline > 0:
-            expected_bar = min(0.99, max(0.0,
-                completed_pipeline / total_pipeline))
-        else:
-            expected_bar = 0.0
         rows.append({
             "call_idx": len(rows) + 1,
             "stage": stage,
@@ -271,9 +254,6 @@ def replay(
             "eta_seconds": round(eta, 1),
             "actual_remaining_seconds": round(actual_remaining, 1),
             "rel_err": round(rel_err, 3),
-            "bar_position": round(bar, 3),
-            "expected_bar": round(expected_bar, 3),
-            "bar_eq_expected": abs(bar - expected_bar) < 0.001,
             "elapsed_offset": round(end_offset, 1),
         })
         last_now = end_offset
@@ -299,7 +279,6 @@ def replay(
         transitions.append(rows[-1])
 
     rel_errs = [r["rel_err"] for r in rows]
-    bar_at_transition = [r["bar_position"] for r in transitions]
 
     summary["total_calls"] = len(rows)
     summary["total_runtime_seconds"] = round(total_runtime, 1)
@@ -309,9 +288,8 @@ def replay(
     summary["rel_err_p90"] = (
         statistics.quantiles(rel_errs, n=10)[8] if len(rel_errs) >= 10 else max(rel_errs))
     summary["rel_err_max"] = max(rel_errs, key=abs)
-    summary["bar_at_transition"] = bar_at_transition
     summary["transitions"] = [
-        {"stage": t["stage"], "bar": t["bar_position"],
+        {"stage": t["stage"],
          "eta_s": t["eta_seconds"], "actual_remaining_s": t["actual_remaining_seconds"],
          "rel_err": t["rel_err"]}
         for t in transitions
@@ -326,17 +304,134 @@ def replay(
     summary["transitions_outside_band"] = len(failures)
     summary["pass"] = len(failures) == 0
 
-    # Round 3 invariant: bar = elapsed / (elapsed + eta) at every call,
-    # no ratchet. Should always hold mathematically (it's how the bar
-    # is computed). Sanity-check across all rows; any False here is a
-    # bug, not a tolerance miss.
-    bar_consistency_failures = [
-        r for r in rows if not r["bar_eq_expected"]
-    ]
-    summary["bar_eq_expected_failures"] = len(bar_consistency_failures)
-    if bar_consistency_failures:
-        summary["pass"] = False
     return summary
+
+
+def _credited_calls(events: list[dict]) -> list[tuple[dict, dict]]:
+    """(begin, end) of every successful call, in the order the run
+    credited them: the order of their end events in the log."""
+    begins: dict[str, dict] = {}
+    calls = []
+    for ev in events:
+        cid = ev.get("call_id")
+        if ev.get("event") == "begin" and cid:
+            begins[cid] = ev
+        elif ev.get("event") == "end" and ev.get("success") and cid in begins:
+            calls.append((begins[cid], ev))
+    return calls
+
+
+def replay_ticks(events: list[dict], plan: dict) -> list[dict]:
+    """Replay a recorded call log through a fresh tracker that follows
+    the stage plan the run registered, and return every tick: one after
+    each credited call and one after each plan step.
+
+    `plan["ops"]` lists `[after_calls, op, *args]`, applied in order once
+    `after_calls` calls are credited (0: before the first):
+      register(stage, model, est_calls[, planned_calls]), start(stage),
+      finish(stage), plan_calls_left(stage, n), settle().
+    The runner closes the open stage when the next one starts; a plan
+    lists that close as its own `finish` step.
+
+    Only the tracker's public API is used. It starts with no history, as
+    in a fresh home. Each tick carries what the app reads (completed,
+    total, eta_seconds, stage, status) plus `one_call_seconds`: the price
+    of one call of the stage in flight or, between stages, of the first
+    unfinished one (`per_call_seconds`, the price the time remaining is
+    built from); None once nothing is left."""
+    calls = _credited_calls(events)
+    if not calls:
+        raise SystemExit("no successful calls in the log")
+    ops: dict[int, list[list]] = defaultdict(list)
+    for step in plan["ops"]:
+        ops[int(step[0])].append(step[1:])
+    tracker = ProgressTracker()
+    order: list[str] = []
+    ticks: list[dict] = []
+
+    def tick(after: int, status: str = "running") -> None:
+        snap = tracker.snapshot()
+        priced = snap["stage"] or next(
+            (st for st in order if tracker.estimate_stage_seconds(st) > 0),
+            None)
+        one_call = None if priced is None else tracker.per_call_seconds(priced)
+        ticks.append({
+            "after_calls": after,
+            "completed": snap["completed_calls_pipeline"],
+            "total": snap["total_calls_pipeline"],
+            "eta_seconds": round(snap["eta_seconds"], 3),
+            "stage": snap["stage"],
+            "status": status,
+            "one_call_seconds": None if one_call is None else round(one_call, 3),
+        })
+
+    def apply(after: int) -> None:
+        for op, *args in ops.pop(after, []):
+            if op == "register":
+                stage, model, est = args[:3]
+                tracker.register_stage(
+                    stage, model, est,
+                    planned_calls=args[3] if len(args) > 3 else None)
+                if stage not in order:
+                    order.append(stage)
+            elif op == "start":
+                tracker.mark_stage_started(args[0])
+            elif op == "finish":
+                tracker.mark_stage_finished(args[0])
+            elif op == "plan_calls_left":
+                tracker.plan_calls_left(args[0], args[1])
+            elif op == "settle":
+                tracker.settle()
+                tick(after, "completed")
+                continue
+            else:
+                raise ValueError(f"unknown plan op {op!r}")
+            tick(after)
+
+    apply(0)
+    for i, (b, e) in enumerate(calls, start=1):
+        tracker.record_call(b["stage"], e["duration_ms"] / 1000.0)
+        tick(i)
+        apply(i)
+    if ops:
+        raise ValueError(f"plan steps after the last call: {sorted(ops)}")
+    return ticks
+
+
+def _iso_seconds(iso: str) -> float:
+    from datetime import datetime
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
+def compare_with_recorded(events: list[dict], ticks: list[dict]) -> list[str]:
+    """Where the replayed totals differ from the totals the run itself
+    ticked, at every call boundary: the first tick after each credited
+    call and the last tick before the next one (before the first call,
+    only the last). Empty when the plan reproduces the run."""
+    recorded: dict[int, list[int]] = defaultdict(list)
+    n = 0
+    for ev in events:
+        if ev.get("event") == "end" and ev.get("success"):
+            n += 1
+        elif ev.get("event") == "progress_tick" and "completed" in ev:
+            recorded[n].append(ev["total"])
+    replayed: dict[int, list[int]] = defaultdict(list)
+    for t in ticks:
+        replayed[t["after_calls"]].append(t["total"])
+    diffs = []
+    for k in sorted(set(recorded) | set(replayed)):
+        rec, rep = recorded.get(k, []), replayed.get(k, [])
+        if not rec or not rep:
+            diffs.append(f"after {k} calls: recorded {rec}, replayed {rep}")
+            continue
+        pairs = [("last", rec[-1], rep[-1])]
+        if k > 0:
+            pairs.insert(0, ("first", rec[0], rep[0]))
+        for which, r, p in pairs:
+            if r != p:
+                diffs.append(
+                    f"after {k} calls, {which} tick: recorded {r}, replayed {p}")
+    return diffs
 
 
 def main():
@@ -346,7 +441,25 @@ def main():
                     help="Override ~/.basevault/jobs (test fixtures).")
     ap.add_argument("--csv", type=Path, default=None,
                     help="Per-call replay CSV output path.")
+    ap.add_argument("--plans", type=Path, default=None,
+                    help="Replay with the stage plan the run registered "
+                         "(JSON, see `replay_ticks`) and print every tick.")
+    ap.add_argument("--compare", action="store_true",
+                    help="With --plans: check the replayed totals against "
+                         "the run's own progress_tick events.")
     args = ap.parse_args()
+    if args.plans is not None:
+        events = [json.loads(line) for line in
+                  args.target_jsonl.read_text(encoding="utf-8").splitlines()
+                  if line.strip()]
+        ticks = replay_ticks(events, json.loads(args.plans.read_text()))
+        if args.compare:
+            diffs = compare_with_recorded(events, ticks)
+            print("\n".join(diffs) or "totals match the recorded run "
+                  "at every call boundary")
+            sys.exit(1 if diffs else 0)
+        print(json.dumps(ticks, indent=1))
+        return
     summary = replay(
         args.target_jsonl,
         root=args.jobs_root,

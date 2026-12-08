@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { CopyButton, copyToClipboard } from "./CopyButton";
 import { prettyDateTime, prettyDate } from "./dateFormat";
+import { COPY, readinessMessage } from "./chatReadiness";
 import baseVaultLogo from "./assets/basevault-logo.svg";
 
 // ── chatbot helper — floating bottom-right conversational assistant ──────────────
@@ -57,8 +58,8 @@ const STATUS = {
 // across a reference list and always present (a per-fact `occurred_at`
 // is mostly null and patterns/insights/actions carry no date, so a
 // mixed list would be inconsistent). "" → the line is omitted.
-function ResourceItem({ resource, onOpen, date }) {
-  const rawLabel = resourceLabel(resource);
+function ResourceItem({ resource, onOpen, date, conversations }) {
+  const rawLabel = resourceLabel(resource, conversations);
   // Replace ' · ' with NBSP·NBSP so the middot never leads or trails a
   // wrapped line. The copy text (buildReplyCopyText) reads resourceLabel
   // directly and keeps plain spaces — only the rendered label uses NBSP.
@@ -422,7 +423,9 @@ export function renderAnswerWithRefs(answer, resources, onRef, refDate) {
       const inexact = Array.isArray(res.inexact_quotes)
         ? res.inexact_quotes.find((q) => q && q.at === at)
         : undefined;
-      const open = refDate ? `Open source · ${refDate}` : "Open source";
+      const open = res.kind === "chat"
+        ? (chatRefDate(res) ? `Open conversation · ${chatRefDate(res)}` : "Open conversation")
+        : refDate ? `Open source · ${refDate}` : "Open source";
       out.push(
         <button
           type="button"
@@ -466,7 +469,7 @@ export function inexactQuoteNote(mark) {
 // renders on screen, so a copied citation reads exactly like the one
 // the user clicked. A web citation labels as `title · host` (falling
 // back to the bare URL) — its identity is the page, not a vault record.
-function resourceLabel(r) {
+function resourceLabel(r, conversations) {
   if (r.kind === "web") {
     const host = (() => {
       try {
@@ -479,14 +482,13 @@ function resourceLabel(r) {
     return host && r.title ? `${title} · ${host}` : title;
   }
   // A chat citation points at ONE message in the source conversation, not
-  // a vault record. Label as `<title> · <message snippet>` — the snippet
-  // (a bit of that message) is what distinguishes two citations to
-  // DIFFERENT messages of the SAME conversation, which otherwise render as
-  // identical `<title>` rows.
+  // a vault record. Label as `<conversation> · <message snippet>` — the
+  // snippet (a bit of that message) is what distinguishes two citations
+  // to DIFFERENT messages of the SAME conversation.
   if (r.kind === "chat") {
-    const title = r.title || "chat";
+    const name = chatConvoName(r, conversations);
     const snippet = chatSnippet(r.preview);
-    return snippet ? `${title} · ${snippet}` : title;
+    return snippet ? `${name} · ${snippet}` : name;
   }
   return r.label || `${r.kind} ${r.record_id}`;
 }
@@ -504,6 +506,45 @@ export function chatSnippet(preview, max = 64) {
   const matches = [...text.matchAll(/User:\s*(.+?)(?=\s+(?:User|Assistant):|$)/gi)];
   const s = (matches.length ? matches[matches.length - 1][1] : text).trim();
   return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
+}
+
+// A conversation's name as the conversation list shows it: its alias
+// when renamed, else its derived label (`Conversation N`).
+export function convoTitle(c) {
+  return c.alias || c.display_label || c.name;
+}
+
+// The conversation a chat citation points at: the immutable 20-char
+// ISO-Z id the engine stamped, else parsed from `chat:<cid>@<turn>`.
+export function chatCid(resource) {
+  if (resource?.cid) return resource.cid;
+  return typeof resource?.record_id === "string"
+    ? resource.record_id.replace(/^chat:/, "").split("@")[0]
+    : "";
+}
+
+// The name of a chat citation's conversation, taken from the list the
+// picker shows (`conversations`), so it reads like the picker: a renamed
+// conversation in quotes after "Conversation", an unrenamed one as its
+// `Conversation N`. Never the stored title, which is the 4-letter id
+// unless renamed and keeps the old name after a rename; a conversation
+// the list doesn't hold reads as just "Conversation".
+export function chatConvoName(resource, conversations) {
+  const cid = chatCid(resource);
+  const c = (Array.isArray(conversations) ? conversations : []).find(
+    (x) => x.id === cid,
+  );
+  if (!c) return "Conversation";
+  return c.alias ? `Conversation “${c.alias}”` : convoTitle(c);
+}
+
+// The date of a chat citation's conversation (the day it was started),
+// in the local timezone, from its ISO-Z id. "" when the id isn't one.
+export function chatRefDate(resource) {
+  const m = chatCid(resource).match(
+    /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})Z$/,
+  );
+  return m ? prettyDate(`${m[1]}T${m[2]}:${m[3]}:${m[4]}Z`) : "";
 }
 
 // The turn id a chat citation points at: `chat:<cid>@<turn>` (a `#<n>`
@@ -525,7 +566,7 @@ export function chatTurnId(resource) {
 // source (may be "" → omitted, same as on screen). `refDate` is the
 // date-only on each reference (same string shown on screen), appended
 // so a copied reference carries its date too; "" → omitted.
-export function buildReplyCopyText(answer, resources, sourceLabel, refDate) {
+export function buildReplyCopyText(answer, resources, sourceLabel, refDate, conversations) {
   const body = (answer || "").trimEnd();
   const list = Array.isArray(resources) ? resources : [];
   if (list.length === 0) return body;
@@ -544,10 +585,11 @@ export function buildReplyCopyText(answer, resources, sourceLabel, refDate) {
   const lines = [body, "", heading];
   if (sourceLabel && !allWeb) lines.push(`${sourceLabel}${d}`);
   for (const r of list) {
-    // Web + chat rows carry their own date (page / conversation date), so
-    // the run date isn't appended to them.
-    const noRunDate = r.kind === "web" || r.kind === "chat";
-    lines.push(`[${r.index}] ${resourceLabel(r)}${noRunDate ? "" : d}`);
+    // A web row carries no date (a page, not a corpus record); a chat
+    // row carries its conversation's date, not the run's.
+    const chatDate = r.kind === "chat" ? chatRefDate(r) : "";
+    const date = r.kind === "web" ? "" : r.kind === "chat" ? (chatDate ? ` · ${chatDate}` : "") : d;
+    lines.push(`[${r.index}] ${resourceLabel(r, conversations)}${date}`);
   }
   return lines.join("\n");
 }
@@ -594,53 +636,18 @@ function confirmedChatSource(applied, picksInFlight, rows) {
   return rows.find((o) => o.bound)?.run_id || null;
 }
 
-// The empty-transcript copy, by what the vault can actually answer.
-// Honesty is the whole job here: a fast ingest publishes
-// TEXT only, so promising facts/entities at that moment would make the
-// first answer look broken. Falls back to the generic invitation when
-// readiness is unknown (standalone renders, tests).
+// The empty-transcript copy, by what the chat's source can search right
+// now (./chatReadiness). Honesty is the whole job here: promising facts or
+// entities the source can't search yet would make the first answer look
+// broken. Falls back to the generic invitation when that isn't known
+// (standalone renders, tests).
 function ReadinessBeat({ readiness }) {
-  const tier = readiness?.tier;
-  const generic = (
-    <>
-      Talk about anything — ideas, what's on your mind, or what's
-      in your processed data. The chatbot looks things up in your data
-      when a question needs it, with numbered references back to
-      the records.
-    </>
-  );
-  if (tier !== "fast" && tier !== "full") {
-    return <div data-testid="chatbot-helper-beat-generic">{generic}</div>;
-  }
-  const { fileName, fileCount = 0, deepPassRunning } = readiness;
-  // "notes" / "notes and 2 others" — names the file the user just added
-  // (tree display convention, no extension) without pretending a
-  // multi-file vault is a single one.
-  const subject = fileCount > 1
-    ? `${fileName} and ${fileCount - 1} other${fileCount - 1 === 1 ? "" : "s"}`
-    : fileName;
-  if (tier === "fast") {
-    return (
-      <div data-testid="chatbot-helper-beat-fast">
-        <strong>
-          {subject
-            ? `${subject} ${fileCount > 1 ? "are" : "is"} ready.`
-            : "Your first file is ready."}
-        </strong>{" "}
-        You can ask about what's in the text right now, with numbered
-        references back to the source.{" "}
-        {deepPassRunning
-          ? "Facts, entities and patterns are still being extracted — deeper questions get better answers once that finishes."
-          : "Facts, entities and patterns are extracted in a later pass."}
-      </div>
-    );
-  }
+  const { kind, headline, body } = readinessMessage(readiness);
   return (
-    <div data-testid="chatbot-helper-beat-full">
-      <strong>Your vault is ready.</strong>{" "}
-      Facts, entities and patterns from across your files are searchable
-      now, not just the raw text — answers come back with numbered
-      references to the records they came from.
+    <div data-testid={`chatbot-helper-beat-${kind}`}>
+      {headline && <strong>{headline}</strong>}
+      {headline && " "}
+      {body}
     </div>
   );
 }
@@ -667,19 +674,18 @@ export default function ChatbotHelper({
   // pops open once the first file is fast-ingested). Bumped once, so a later
   // user-minimize sticks. Default 0 = never auto-open (standalone/tests).
   openSignal = 0,
-  // Vault chat-readiness for the first-file beats:
-  // { tier: "empty" | "fast" | "full", fileName, fileCount,
-  //   deepPassRunning }. The panel popping open IS the fast beat — this
-  //   says out loud what that moment means, and what it does NOT yet
-  //   mean (fast publishes text only; facts/entities land later).
+  // What the chat's source can search, for the empty-transcript message:
+  // { availability, fileName, fileCount, deepPassRunning, isFile } (see
+  // ./chatReadiness).
   readiness = null,
-  // Grounded first questions, `[{ id, text }]`. Empty until
-  // extraction has published something to ground them in — App owns that
-  // rule. `suggestionsSource` is the chat source they were read from
-  // (`set:vault` or `file:<key>`); the panel shows them only while it is
-  // confirmed bound to that source.
+  // Example questions, `[{ id, text }]`, read by App for the source this
+  // panel reports through `onSourceChange`; `suggestionsSource` is that
+  // source, and they show only while the chat is confirmed on it.
   suggestions = EMPTY_SUGGESTIONS,
   suggestionsSource = null,
+  // Told the source the chat is confirmed to answer from (null while that
+  // isn't known), so App reads what that source can search.
+  onSourceChange = () => {},
   // Attestation is a non-blocking visibility signal surfaced by the
   // top-bar indicator, not a send gate — the real per-connection
   // guarantee is enforced at the transport layer. So the chat panel
@@ -740,6 +746,10 @@ export default function ChatbotHelper({
   // can't learn to parrot it as prose. New turns append; nothing is
   // ever wiped on send.
   const [turns, setTurns] = useState([]);
+  // Counts the transcripts loaded into `turns`, and whether a load is
+  // pending (see resolveTurnResources).
+  const transcriptRef = useRef(0);
+  const transcriptLoadingRef = useRef(false);
   // The corpus run the sidecar bound this session to (the resolved
   // vectors.db's run dir = run_id). null until the first `chatbot_bound`
   // arrives, or when no processed run exists. Drives which entry the
@@ -839,6 +849,11 @@ export default function ChatbotHelper({
   const confirmedSource = confirmedChatSource(
     appliedBinding, picksInFlight, runOptions,
   );
+  useEffect(() => {
+    onSourceChange(confirmedSource);
+  }, [confirmedSource, onSourceChange]);
+  // App reads the chips for the source reported above; this also covers
+  // the render in between, while a switch is still on its way up.
   const shownSuggestions =
     suggestionsSource && suggestionsSource === confirmedSource
       ? suggestions
@@ -906,8 +921,16 @@ export default function ChatbotHelper({
   // id once resolved — the turn may no longer be last if the user sent
   // another message. A resolver failure falls back to the raw resource
   // so the row still renders.
-  function resolveTurnResources(turnId, raw, runId) {
+  function resolveTurnResources(turnId, raw, runId, transcript = transcriptRef.current) {
     if (!resolveResource || !Array.isArray(raw) || raw.length === 0) return;
+    // Turn ids restart in every conversation, so a reply that lands after
+    // a switch would patch the other conversation's turn of the same id:
+    // it is dropped once a different transcript is loaded. While a load
+    // is pending, the turns shown are the old conversation's but saves
+    // already go to the new one, so nothing is committed then either.
+    // `transcript` is the transcript `raw` was read from: by default the
+    // one loaded now; a caller holding an earlier render's turns passes
+    // that render's.
     Promise.all(
       raw.map((r) =>
         // Web + chat citations aren't run-tree vault records — nothing
@@ -920,6 +943,7 @@ export default function ChatbotHelper({
               .catch(() => r),
       ),
     ).then((resolved) => {
+      if (transcriptRef.current !== transcript || transcriptLoadingRef.current) return;
       setTurns((prev) =>
         prev.map((t) =>
           t.id === turnId ? { ...t, resources: resolved } : t,
@@ -927,6 +951,26 @@ export default function ChatbotHelper({
       );
     });
   }
+
+  // A finished job can renumber the pages a citation points into (a
+  // reconsolidation reorders a set's facts, patterns and insights). Each
+  // job ends with `runs-changed`, after its pages are published, so the
+  // finished turns re-resolve their labels then, not on every progress
+  // tick. The turn in flight resolves its own when it completes.
+  // The callback is bound to this render's turns and to the transcript
+  // they came from: run after a newer transcript is applied but before
+  // it renders, its results are dropped instead of landing on the new
+  // conversation's turns of the same ids.
+  const relabelTurnsRef = useRef(null);
+  const renderedTranscript = transcriptRef.current;
+  relabelTurnsRef.current = () => {
+    turns.forEach((t) => {
+      if (t.status === STATUS.streaming) return;
+      if (Array.isArray(t.resources) && t.resources.length > 0) {
+        resolveTurnResources(t.id, t.resources, t.runId || null, renderedTranscript);
+      }
+    });
+  };
 
   // One click path for every citation surface (in-prose [N] and the
   // resources list): a web citation opens its page in the system
@@ -943,10 +987,7 @@ export default function ChatbotHelper({
     // 20-char id the sidecar stamped; fall back to parsing it out of
     // record_id (chat:<cid>@<turn>).
     if (r && r.kind === "chat") {
-      const cid = r.cid
-        || (typeof r.record_id === "string"
-            ? r.record_id.replace(/^chat:/, "").split("@")[0]
-            : "");
+      const cid = chatCid(r);
       if (cid) navigateToConversation(cid, chatTurnId(r));
       return;
     }
@@ -1109,7 +1150,10 @@ export default function ChatbotHelper({
   useEffect(() => {
     let unlisten;
     let cancelled = false;
-    listen("runs-changed", () => refreshRuns()).then((u) => {
+    listen("runs-changed", () => {
+      refreshRuns();
+      relabelTurnsRef.current?.();
+    }).then((u) => {
       if (cancelled) {
         u();
         return;
@@ -1181,6 +1225,8 @@ export default function ChatbotHelper({
     });
     // Always replace the transcript (a switch from a non-empty thread
     // to an empty one must CLEAR, not keep the prior thread's turns).
+    transcriptRef.current += 1;
+    transcriptLoadingRef.current = false;
     setTurns(restored);
     const maxId = restored.reduce(
       (m, t) => (typeof t.id === "number" && t.id > m ? t.id : m),
@@ -1328,12 +1374,17 @@ export default function ChatbotHelper({
   // thread is empty or its turns predate run-pinning (keeps the
   // current/default binding rather than forcing an unknown one).
   // `runPicked` is false only when that turn recorded its source as not
-  // picked by hand; older turns recorded nothing and count as a pick.
+  // picked by hand; older turns recorded nothing and count as a pick. A
+  // turn answered unpicked with no source (before the vault had one)
+  // counts too: it reopens on the default, not on whatever was last picked.
   function lastSourceOf(turns) {
     const rows = Array.isArray(turns) ? turns : [];
     for (let i = rows.length - 1; i >= 0; i--) {
-      if (rows[i] && rows[i].runId) {
-        return { runId: rows[i].runId, runPicked: rows[i].runPicked !== false };
+      if (rows[i] && (rows[i].runId || rows[i].runPicked === false)) {
+        return {
+          runId: rows[i].runId || null,
+          runPicked: rows[i].runPicked !== false,
+        };
       }
     }
     return { runId: null, runPicked: true };
@@ -1346,6 +1397,7 @@ export default function ChatbotHelper({
   function loadAndBindConversation(id) {
     setActiveConvId(id);
     activeConvIdRef.current = id;
+    transcriptLoadingRef.current = true;
     return Promise.resolve(invoke("chatbot_load_conversation", { id }))
       .then((saved) => {
         applyLoadedTranscript(saved, { resume: false, restorePanel: false });
@@ -1476,7 +1528,7 @@ export default function ChatbotHelper({
     requestConfirm({
       title: "Delete conversation?",
       message:
-        `“${meta.alias || meta.display_label || meta.name}” (last active ` +
+        `“${convoTitle(meta)}” (last active ` +
         `${convoLastDate(meta)}) and its full history will be ` +
         `permanently removed. This can't be undone.`,
       confirmLabel: "Yes, delete",
@@ -2106,7 +2158,7 @@ export default function ChatbotHelper({
                     // `display_label` (`Conversation N · Mon Day`) —
                     // NOT the bare dir-tail perma-id. The immutable
                     // #<short_id> stays on line 2 as the stable identity.
-                    title: a.alias || a.display_label || a.name,
+                    title: convoTitle(a),
                     date: convoLastDate(a),
                     shortId: a.short_id,
                   }
@@ -2144,12 +2196,12 @@ export default function ChatbotHelper({
                   />
                 ) : (
                   <MetaRow
-                    title={c.alias || c.display_label || c.name}
+                    title={convoTitle(c)}
                     date={convoLastDate(c)}
                     shortId={c.short_id}
                     active={c.id === activeConvId}
                     onClick={() => switchConversation(c.id)}
-                    titleAttr={`${c.alias || c.display_label || c.name} · #${c.short_id} · last active ${convoLastDate(c)}`}
+                    titleAttr={`${convoTitle(c)} · #${c.short_id} · last active ${convoLastDate(c)}`}
                     testId={`chatbot-helper-threadrow-name-${c.id}`}
                   />
                 )}
@@ -2200,7 +2252,7 @@ export default function ChatbotHelper({
                 data-testid="chatbot-helper-suggestions"
               >
                 <div className="chatbot-helper-suggestions-label">
-                  Try asking:
+                  {COPY.tryAsking}
                 </div>
                 {shownSuggestions.map((sg) => (
                   <button
@@ -2415,8 +2467,10 @@ export default function ChatbotHelper({
                         // branch to the browser inside openResource.
                         onOpen={() => openResource(r, t.runId || null)}
                         // The date line is the corpus-processed day —
-                        // meaningless for a web page; omit it there.
-                        date={r.kind === "web" ? "" : refDate}
+                        // meaningless for a web page; omit it there. A
+                        // chat row shows its conversation's date.
+                        date={r.kind === "web" ? "" : r.kind === "chat" ? chatRefDate(r) : refDate}
+                        conversations={conversations}
                       />
                     ))}
                   </ol>
@@ -2446,7 +2500,7 @@ export default function ChatbotHelper({
             {t.status === STATUS.done && t.a && (
               <MessageCopy
                 text={buildReplyCopyText(
-                  view.answer, view.resources, sourceLabel, refDate,
+                  view.answer, view.resources, sourceLabel, refDate, conversations,
                 )}
                 ts={t.ts}
                 copyTestId="chatbot-helper-copy-a"

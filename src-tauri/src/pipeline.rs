@@ -596,11 +596,14 @@ pub(crate) fn handle_hosted_job_event(
                 let proc2 = Arc::clone(proc_slot);
                 let cid2 = cid.to_string();
                 std::thread::spawn(move || {
-                    push_run_available_to_chatbot(&proc2, &cid2);
+                    // The vault first: an unpicked chat then never binds
+                    // the job's file on the way (that push is dropped as
+                    // "already bound").
                     {
                         use tauri::Manager;
                         follow_vault_after_job(app2.state::<AppState>().inner());
                     }
+                    push_run_available_to_chatbot(&proc2, &cid2);
                     auto_chain_after_completion(&app2, &cid2);
                     let _ = app2.emit("runs-changed", &cid2);
                 });

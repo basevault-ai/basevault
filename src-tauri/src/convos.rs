@@ -514,25 +514,23 @@ pub(crate) fn create_convo() -> String {
     name
 }
 
-/// Restore a reopened conversation's source: a hand pick as the pick, any
-/// other source as the reopened default; the other slot is cleared.
-/// `None`/empty leaves both. Returns whether either changed.
+/// Restore a reopened conversation's source: a hand pick as the pick;
+/// any other source clears the pick, so the chat is on the default
+/// ("Vault - everything"). No source and `run_picked` false (its last turn
+/// was answered unpicked before the vault had a source) clears it too.
+/// No source otherwise (a scope-only call) leaves the pick. Returns
+/// whether it changed.
 pub(crate) fn restore_source(state: &AppState, run_id: Option<String>, run_picked: bool) -> bool {
-    let Some(v) = run_id
+    let run = run_id
         .map(|r| r.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
+        .filter(|s| !s.is_empty());
+    if run.is_none() && run_picked {
         return false;
-    };
-    let (pick, reopened) = if run_picked {
-        (Some(v), None)
-    } else {
-        (None, Some(v))
-    };
+    }
+    let pick = run.filter(|_| run_picked);
     let mut sel = state.chatbot_selected_run.lock().unwrap();
-    let mut reo = state.chatbot_reopened_run.lock().unwrap();
-    let changed = *sel != pick || *reo != reopened;
-    (*sel, *reo) = (pick, reopened);
+    let changed = *sel != pick;
+    *sel = pick;
     changed
 }
 
@@ -541,8 +539,8 @@ pub(crate) fn restore_source(state: &AppState, run_id: Option<String>, run_picke
 /// the gate-1 Q1 default: a switched-into thread points "talking about"
 /// at its most-recent turn's pinned run, freely changeable after;
 /// `None`/empty leaves the binding). A run that was never picked by hand
-/// (`run_picked` false) is restored as the default, not as a pick, so it
-/// gives way to the vault once consolidation lands.
+/// (`run_picked` false) is not restored: the conversation opens on the
+/// default, "Vault - everything".
 ///
 /// An IN-PLACE rebind (#1177): with a live host, a real change sends
 /// one `rebind` frame carrying the new `convo_dir` (+ the corpus fields

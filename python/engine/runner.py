@@ -166,6 +166,7 @@ _ltrace("runner_module_loaded")
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -379,11 +380,10 @@ class RunState:
         self.lock = threading.Lock()
         # Held from a tracker snapshot through its publication, so ticks
         # from concurrent completions reach the UI and the call log in
-        # snapshot order (re-entrant: emit() may announce a new total).
+        # snapshot order.
         self.emit_lock = threading.RLock()
         self.completed = 0
         self.stage = "init"
-        self.announced_total = 0  # most recent total emitted to the UI
         # In-flight call count = begins minus ends. Used by the UI's
         # "X calls in progress" header — CURRENTLY-IN-FLIGHT, not
         # cumulative. Incremented at attempt start, decremented at
@@ -630,40 +630,6 @@ class RunState:
                 json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
             tmp.replace(path)
 
-    def update_run_progress(
-        self,
-        stage: str,
-        total: int,
-        *,
-        in_flight_calls: int | None = None,
-        eta_seconds: float | None = None,
-        stage_eta_seconds: float | None = None,
-        elapsed_in_stage: float | None = None,
-    ) -> None:
-        """Tick update — called from emit() after each LLM call.
-
-        `total` is the pipeline-cumulative est_calls sum across all
-        registered stages. `in_flight_calls` is the currently-in-flight
-        count. Issue #209 cleanup: `completed` and `bar_position` are NO
-        LONGER written here — the UI's "completed" comes from the rust
-        derive's leaf count."""
-        if self.run_state is None:
-            return
-        progress: dict = {
-            "stage": stage,
-            "total": total,
-        }
-        if in_flight_calls is not None:
-            progress["in_flight_calls"] = in_flight_calls
-        if eta_seconds is not None:
-            progress["eta_seconds"] = eta_seconds
-        if stage_eta_seconds is not None:
-            progress["stage_eta_seconds"] = stage_eta_seconds
-        if elapsed_in_stage is not None:
-            progress["elapsed_in_stage"] = elapsed_in_stage
-        with self.run_state_lock:
-            self.run_state["progress"] = progress
-
     def set_run_warnings(self, warnings: dict) -> None:
         """Attach a warnings dict to the in-memory run state. Post-#165
         the rollup writer reads `run_state["warnings"]` and includes it
@@ -897,30 +863,12 @@ class RunState:
 
     # ── Progress ─────────────────────────────────────────────────────
 
-    def emit_total(self, total: int) -> None:
-        """Emit an `estimate_updated` event so the UI's denominator
-        widens when the tracker grows (halve cascades, mid-run
-        re-estimates)."""
-        with self.emit_lock:
-            self._emit_total_locked(total)
-
-    def _emit_total_locked(self, total: int) -> None:
-        self.announced_total = total
-        payload = {"stage": "estimate_updated", "total": total}
-        if self.progress_tracker is not None:
-            snap = self.progress_tracker.snapshot()
-            payload["eta_seconds"] = snap["eta_seconds"]
-        try:
-            _progress_out(payload)
-        except BrokenPipeError:
-            pass
-
     def emit(self) -> None:
         """Emit a progress event after an LLM call (or at a stage
         boundary). The payload carries stage / completed / total /
         in_flight_calls / eta fields; `completed` and `total` come from
         the same tracker snapshot, and the snapshot is published before
-        any later one (`emit_lock`). `bar_position` is not emitted."""
+        any later one (`emit_lock`)."""
         with self.emit_lock:
             self._emit_locked()
 
@@ -932,7 +880,6 @@ class RunState:
                 _progress_out({"stage": self.stage})
             except BrokenPipeError:
                 pass
-            self.update_run_progress(self.stage, self.announced_total)
             return
 
         # Numerator and denominator from ONE snapshot: the tracker keeps
@@ -941,34 +888,16 @@ class RunState:
         snap = self.progress_tracker.snapshot()
         total = snap["total_calls_pipeline"]
         completed = snap["completed_calls_pipeline"]
-        in_flight = self.in_flight_calls
-        # Keep announced_total in sync — anything that grew past the
-        # last announced total triggers an estimate_updated emission so
-        # the frontend's denominator widens with the work.
-        if total > self.announced_total:
-            self.emit_total(total)
         # snapshot()'s `current` picks the latest in-flight stage, which
         # for entities_dedupe-inside-entities is the SUB-stage, not the
         # user-visible one. `self.stage` is the source of truth for the
         # visible label.
-        visible_stage = self.stage
-        visible_stage_state = self.progress_tracker._stages.get(visible_stage)
-        if visible_stage_state is not None:
-            visible_stage_elapsed = visible_stage_state.elapsed()
-        else:
-            visible_stage_elapsed = 0.0
-        visible_stage_eta = (
-            self.progress_tracker.estimate_stage_seconds(visible_stage)
-            if visible_stage_state is not None else 0.0
-        )
         payload = {
-            "stage": visible_stage,
+            "stage": self.stage,
             "completed": completed,
             "total": total,
-            "in_flight_calls": in_flight,
+            "in_flight_calls": self.in_flight_calls,
             "eta_seconds": snap["eta_seconds"],
-            "stage_eta_seconds": visible_stage_eta,
-            "elapsed_in_stage": visible_stage_elapsed,
         }
         try:
             _progress_out(payload)
@@ -983,14 +912,6 @@ class RunState:
             emit_cycle_event("progress_tick", payload, state=self.log_state)
         except Exception:
             pass
-        # Update in-memory progress mirror.
-        self.update_run_progress(
-            self.stage, total,
-            in_flight_calls=in_flight,
-            eta_seconds=snap["eta_seconds"],
-            stage_eta_seconds=visible_stage_eta,
-            elapsed_in_stage=visible_stage_elapsed,
-        )
 
     def settle_progress(self) -> None:
         """End of a successful run: collapse every registered stage to
@@ -1016,18 +937,6 @@ class RunState:
                 self.progress_tracker.mark_stage_finished(s)
         self.progress_tracker.mark_stage_started(stage)
 
-    def record_call_duration(
-        self,
-        stage: str,
-        duration_seconds: float,
-        completion_tokens: int = 0,
-    ) -> None:
-        """Legacy hook — feeds live (duration, completion_tokens) to the
-        tracker so both sec/call and sec/token coefficients refine."""
-        if self.progress_tracker is None:
-            return
-        self.progress_tracker.record_call(
-            stage, duration_seconds, completion_tokens)
 
 
 # ── Legacy module-level shims ────────────────────────────────────────────
@@ -1263,7 +1172,6 @@ class _KernelLiveProgressHook:
                 run.progress_tracker.record_call(
                     stage_label(execution_env.phase.name()),
                     response.duration or 0.0,
-                    response.completion_tokens or 0,
                     cache_key=(
                         call_cache_key(call, execution_env)
                         if call is not None else None
@@ -1636,6 +1544,7 @@ def _start_consolidation_progress(rs, mode, spec, is_local: bool) -> None:
         historical_durations=load_historical_durations(
             skip_path=rs.run_dir / "llm-calls.jsonl"),
         parallelism_per_stage=parallelism,
+        local=is_local,
     )
     rs.stage_model_map = _resolve_stage_model_map_for_run(mode, spec)
     _seed_tracker_from_prior_cycles(rs, rs.run_dir, spec.model())
@@ -1682,7 +1591,7 @@ def _credited_leaf_ends(jsonl_path: "Path") -> list[dict]:
     `0001` across cycles, which would otherwise pair one cycle's end
     with another's begin or demote a new call as an old retry parent.
 
-    Returns `[{"stage", "model", "dur_ms", "ct", "cache_key"}]` in file
+    Returns `[{"stage", "model", "dur_ms", "cache_key"}]` in file
     order; empty for a fresh run."""
     if not jsonl_path.exists():
         return []
@@ -1732,14 +1641,10 @@ def _credited_leaf_ends(jsonl_path: "Path") -> list[dict]:
             seen_keys.add(key)
         else:
             key = None
-        ct = ev.get("completion_tokens") or 0
-        if not isinstance(ct, (int, float)) or ct < 0:
-            ct = 0
         out.append({
             "stage": tracker_stage(b["stage"]),
             "model": b.get("model"),
             "dur_ms": ev.get("duration_ms"),
-            "ct": int(ct),
             "cache_key": key,
         })
     return out
@@ -1750,12 +1655,12 @@ def _bootstrap_per_stage_from_jsonl(
 ) -> dict[str, dict]:
     """Per-stage seed for the ProgressTracker on resume.
 
-    Returns `{stage: {"count": int, "samples": list[(dur_s, tokens)],
+    Returns `{stage: {"count": int, "samples": list[dur_s],
     "model": str | None}}` over `_credited_leaf_ends`, the same units
     the live hook credits, so a resumed run's seed matches what a fresh
-    run would have counted. Samples carry both duration and
-    completion_tokens so the resumed tracker has the prior session's
-    sec/call + sec/token data. Empty dict for a fresh run.
+    run would have counted. Samples carry the prior session's call
+    durations, which the resumed tracker prices with. Empty dict for a
+    fresh run.
     """
     out: dict[str, dict] = {}
     for leaf in _credited_leaf_ends(jsonl_path):
@@ -1763,8 +1668,9 @@ def _bootstrap_per_stage_from_jsonl(
             leaf["stage"], {"count": 0, "samples": [], "model": leaf["model"]})
         slot["count"] += 1
         dur_ms = leaf["dur_ms"]
-        if isinstance(dur_ms, (int, float)) and dur_ms > 0:
-            slot["samples"].append((dur_ms / 1000.0, leaf["ct"]))
+        if (isinstance(dur_ms, (int, float)) and math.isfinite(dur_ms)
+                and dur_ms > 0):
+            slot["samples"].append(dur_ms / 1000.0)
         if leaf["model"] and not slot.get("model"):
             slot["model"] = leaf["model"]
     return out
@@ -2243,8 +2149,8 @@ def run(
 
         def _c_reemit_total(remaining: int) -> None:
             # Same shape as the full-job seam's _reemit_total: refine the
-            # in-flight stage's estimate, then re-announce the pipeline
-            # total so the denominator tracks the real work.
+            # in-flight stage's estimate; the caller's next emit() carries
+            # the new pipeline total.
             if rs.progress_tracker is None:
                 return
             cur_stage = rs.stage
@@ -2256,8 +2162,6 @@ def run(
             rs.progress_tracker.register_stage(
                 cur_stage, cur_model,
                 completed_in_stage + max(0, remaining))
-            rs.emit_total(
-                rs.progress_tracker.compute_pipeline_total_calls())
 
         from engine.phases.stage_run import StageRunContext as _CStageRunContext
         from engine.job_cancel import RunCancelled as _CRunCancelled
@@ -2266,7 +2170,7 @@ def run(
             _c_seam = _CStageRunContext(
                 run_dir=rs.run_dir, mode=_mode_for_cfg, resume_from="start",
                 log_write=rs.log_write, log_stage=rs.log_stage,
-                emit=rs.emit, emit_total=rs.emit_total,
+                emit=rs.emit,
                 reemit_total=_c_reemit_total,
                 progress_tracker=rs.progress_tracker, live_hook=_c_live_hook,
                 mark_run_terminal=rs.mark_run_terminal,
@@ -2302,23 +2206,20 @@ def run(
     # again at the ingest tracker registration (same `calls_per_stage`
     # dict, no recomputation). Post-ingest, `_estimate_per_stage` re-
     # estimates with REAL parsed Documents and supersedes the pre-scan
-    # via `register_stage`'s `max(new_est, completed_calls)`. Once the
-    # tracker has live samples, `_emit()` takes over with the
-    # historical-median-blended ETA.
+    # via `register_stage`'s `max(new_est, completed_calls)`.
     #
-    # `historical_durations` + `stage_model_map` are loaded HERE
-    # (before the preflight emit) so `estimate_pipeline` can use the
-    # same token-aware per-call computation the live tracker applies
-    # moments later. Without this, preflight uses FALLBACK constants
-    # (token-blind) and the tracker uses historical-blended (token-
-    # aware); for models whose historicals diverge from the FALLBACK
-    # assumption, the two produce wildly different eta values (issue
-    # #394 — TEE-mix kimi-k2-6 run showed 173s preflight → 1225s
-    # ingest, 7× jump with the call-count denominator stable). The
-    # tracker init block below reuses both values so the historicals
-    # don't get walked twice.
+    # The preflight's time remaining is the tracker's own price for
+    # those calls: the same history and the same formula the run's
+    # tracker uses once it exists, so the first tick and the ticks
+    # after it agree. The run's tracker is created further down (after
+    # resume seeding is possible), so a pricing-only tracker with the
+    # same history and parallelism prices the preflight; the
+    # historicals are loaded once and reused below.
     from engine.phases.ingestion import pipeline_stats_from_paths
     from engine.progress import (
+        PARALLELISM_LOCAL_OVERRIDE as _PAR_LOCAL_PRE,
+        PARALLELISM_PER_STAGE as _PAR_PRE,
+        ProgressTracker as _PricingTracker,
         estimate_pipeline,
         load_historical_durations as _load_hist_pre,
     )
@@ -2327,33 +2228,37 @@ def run(
     _pre_stage_model_map = _resolve_stage_model_map_for_run(
         _mode_for_cfg, _spec_for_cfg)
     _pre_stats = pipeline_stats_from_paths(paths)
-    _pre = estimate_pipeline(
-        _pre_stats,
-        is_local=(mode_str == "local"),
-        historical_durations=_pre_hist_durations,
-        stage_model_map=_pre_stage_model_map,
-    )
+    _pre = estimate_pipeline(_pre_stats)
     _tracker_stages = _job_tracker_stages(job_type)
     _pre_estimate = {
         k: v for k, v in _pre.calls_per_stage.items() if k in _tracker_stages}
     _preflight_total_est = sum(_pre_estimate.values())
-    _preflight_eta = sum(
-        v for k, v in _pre.seconds_per_stage.items() if k in _tracker_stages)
+    _pricing = _PricingTracker(
+        historical_durations=_pre_hist_durations,
+        parallelism_per_stage=(
+            {s: _PAR_LOCAL_PRE for s in _PAR_PRE}
+            if mode_str == "local" else dict(_PAR_PRE)),
+        local=(mode_str == "local"),
+    )
+    for _st, _n in _pre_estimate.items():
+        if _n > 0:
+            _pricing.register_stage(
+                _st, _pre_stage_model_map.get(_st, "?"), _n)
+    _preflight_eta = _pricing.compute_total_eta_seconds()
     # Companion `progress_tick` for the preflight stage. Without this,
     # derive_run_state's `latest_stage_from_begin` is None and the
     # bar falls back to `cycle_start_stage = "init"` → label
     # "Initializing pipeline". With it, the bar reads the more honest
     # "Verifying inference environment" while attestation + imports
-    # run. Total + ETA come straight off `_pre` so the chip's
-    # denominator AND its remaining-time label are both grounded in
-    # the same single estimate from the moment the run row appears.
+    # run. The total is `_pre`'s call counts and the ETA is the pricing
+    # tracker's price for them, so the chip's denominator AND its
+    # remaining-time label come from the same estimate from the moment
+    # the run row appears.
     emit_cycle_event("progress_tick", {
         "stage": rs.stage,
         "total": _preflight_total_est,
         "in_flight_calls": 0,
         "eta_seconds": _preflight_eta,
-        "stage_eta_seconds": 0.0,
-        "elapsed_in_stage": 0.0,
     }, state=rs.log_state)
 
     # Preflight emit — config.json is on disk now, so this print is
@@ -2614,7 +2519,6 @@ def run(
     #      sessions instead of resetting to 0/total.
     # No-op for non-resume runs (file doesn't exist or is empty).
     rs.completed = _bootstrap_completed_from_jsonl(out_dir / "llm-calls.jsonl")
-    rs.announced_total = 0
     if is_resume and (_bootstrap_max_id > 0 or rs.completed > 0):
         rs.log_write(
             f"Resume bootstrap: call_id counter advanced past "
@@ -2649,6 +2553,7 @@ def run(
     rs.progress_tracker = ProgressTracker(
         historical_durations=_hist_durations,
         parallelism_per_stage=_stage_parallelism,
+        local=(mode == Mode.LOCAL),
     )
     rs.progress_tracker.restrict_to(_tracker_stages)
     rs.stage_model_map = (
@@ -2884,8 +2789,8 @@ def run(
     def _reemit_total(remaining: int):
         """Refine the CURRENT stage's call count: `remaining` is
         what's left from now until end of this stage. Update the
-        tracker's stage est_calls = completed_in_stage + remaining,
-        then re-emit the pipeline-cumulative total.
+        tracker's stage est_calls = completed_in_stage + remaining.
+        The caller's next emit() carries the new pipeline total.
 
         Pre-PR semantic: `_completed + remaining` was emitted as the
         "total" — but `remaining` was per-stage, so the bar denominator
@@ -2895,15 +2800,8 @@ def run(
         insights + actions still needed to run.
 
         Now: tracker accumulates est_calls across all stages, and the
-        emitted total is the sum.
+        ticked total is the sum.
         """
-        if rs.progress_tracker is None:
-            revised = rs.completed + remaining
-            rs.emit_total(revised)
-            rs.log_write(
-                f"Revised estimate: {revised} ({rs.completed} done + "
-                f"{remaining} remaining)")
-            return
         cur_stage = rs.stage
         cur_model = rs.stage_model_map.get(cur_stage, "?")
         with rs.progress_tracker._lock:
@@ -2912,7 +2810,6 @@ def run(
         rs.progress_tracker.register_stage(
             cur_stage, cur_model, completed_in_stage + max(0, remaining))
         new_total = rs.progress_tracker.compute_pipeline_total_calls()
-        rs.emit_total(new_total)
         rs.log_write(
             f"Revised estimate (stage={cur_stage}): pipeline total "
             f"{new_total}; stage='{cur_stage}' est now "
@@ -2930,7 +2827,7 @@ def run(
         run_dir=rs.run_dir, mode=mode, resume_from=resume_from,
         dump=_dump, log_write=rs.log_write, log_stage=rs.log_stage,
         reemit_total=_reemit_total, emit=rs.emit, live_hook=_live_hook,
-        emit_total=rs.emit_total, progress_tracker=rs.progress_tracker,
+        progress_tracker=rs.progress_tracker,
         mark_run_terminal=rs.mark_run_terminal,
         record_embeddings_result=rs.record_embeddings_result,
         # THE env, created by the runner without knowing the job: every
@@ -3141,9 +3038,8 @@ def run(
     # Done event. `completed` here is the python wrapper-attempt count
     # — kept for backward compat with shell readers that grep this
     # line, but the UI's `completed` is already at parity with the
-    # leaf count via rust derive when status flips to "completed". No
-    # `bar_position` in the payload — JSX hard-clamps pct to 100 on
-    # status==completed (issue #209).
+    # leaf count via rust derive when status flips to "completed". JSX
+    # hard-clamps pct to 100 on status==completed.
     _progress_out({
         "stage": "done",
         "completed": rs.completed,

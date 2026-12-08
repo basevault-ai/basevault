@@ -37,9 +37,9 @@ that the carry lanes reject are triaged by ``triage_dirty_facts`` —
 quote still verbatim in the new text → kept deterministically with a
 rewritten offset; quote gone → revalidation CANDIDATE, judged by the
 extraction LLM against the new text (fresh backing quote required,
-identity preserved). Candidates the LLM does not revalidate are
-SUPERSEDED, never deleted: ``invalidated_at``/``invalidated_by``
-stamped, record retained for point-in-time reads.
+identity preserved). A fact the new text no longer supports (quote
+gone, or not revalidated by the LLM) is deleted: it is not written to
+the run's facts.
 """
 from __future__ import annotations
 
@@ -171,6 +171,14 @@ def diff_documents(all_docs: list, prior_doc_sha: dict) -> dict[str, str]:
     return out
 
 
+def no_longer_supported(obj: dict) -> bool:
+    """A fact line saved, before such facts were deleted, for a fact its
+    source no longer supported (``invalidated_at`` set). Older vaults
+    still hold them: readers of saved facts skip them, and the carries
+    and the consolidation copy leave them out of the files they write."""
+    return bool(obj.get("invalidated_at"))
+
+
 def _fact_fids(line: str) -> set[str]:
     """Every file_id a persisted fact line cites in its evidence."""
     try:
@@ -216,6 +224,8 @@ def carry_prior_facts(clean_fids: set[str], facts_dirs: list[Path],
                         obj = json.loads(line)
                     except ValueError:
                         keep.append(line)
+                        continue
+                    if no_longer_supported(obj):
                         continue
                     obj["lineage"] = "same"
                     keep.append(json.dumps(obj, ensure_ascii=False))
@@ -776,6 +786,8 @@ def carry_remapped_facts(remap: dict[str, list[dict]], clean_fids: set[str],
                     obj = json.loads(line)
                 except ValueError:
                     continue
+                if no_longer_supported(obj):
+                    continue
                 ok = True
                 spans = obj.get("evidence") or []
                 new_spans = []
@@ -1134,6 +1146,13 @@ def marked_context_for_split(old_doc: str, split_text: str,
         _old_window(old_doc, split_text, index), split_text)
 
 
+def removed_old_ranges(old: str, new: str) -> list[tuple[int, int]]:
+    """The ``old`` char ranges the diff to ``new`` removed: each DELETED
+    run and the OLD side of each EDITED one."""
+    return [(o_s, o_e) for tag, o_s, o_e, _n_s, _n_e in diff_align(old, new)
+            if tag != "equal" and o_e > o_s]
+
+
 def changed_new_ranges(old_doc: str, split_text: str,
                        index: LongestFragmentIndex | None = None,
                        old_window: str | None = None
@@ -1213,16 +1232,15 @@ def triage_dirty_facts(dirty_fids: set[str], remap: dict,
       model invalidates must never be written live). → ``same``.
     - **DELETED** — the fact has NO surviving evidence (every dirty-cited
       quote gone and nothing remaps): silent delete. → ``deleted``
-      (the caller ghosts it — ``invalidated_at``/``invalidated_by`` in
-      THIS job, filtered from the live set, not carried forward).
+      (the caller leaves it out of the run's facts).
     - **ALTERED** — anything in between (some quote edited, or a mix of
       survivors and losses): revalidation CANDIDATE for the LLM, keyed
       by the first dirty document it cites, carrying each dirty quote's
       ``before``/``after`` for the verdict. → ``candidates``.
 
-    Already-invalidated facts are SKIPPED entirely (bi-temporal history
-    lives in the job that killed them; it is not dragged forward). So
-    are legacy id-less facts (no identity to preserve — they re-extract).
+    Lines an older vault saved for facts no longer supported are SKIPPED
+    (``no_longer_supported``). So are legacy id-less facts (no identity
+    to preserve — they re-extract).
 
     ``new_docs_by_fid`` maps fid → [(origin_char, content)] over the new
     version's Documents. Returns ``(same: {fid: [record]}, candidates:
@@ -1285,8 +1303,8 @@ def triage_dirty_facts(dirty_fids: set[str], remap: dict,
                     obj = json.loads(line)
                 except ValueError:
                     continue
-                if obj.get("invalidated_at"):
-                    continue  # history stays in its killing job
+                if no_longer_supported(obj):
+                    continue
                 spans = obj.get("evidence") or []
                 if all(_span_remappable(ev, clean_fids, remap)
                        for ev in spans):

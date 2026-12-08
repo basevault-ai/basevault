@@ -113,7 +113,7 @@ class EntityGroupingPhase(Phase):
         # on the consolidation path, the set-vault dir (`prior_state_dirs`).
         prior_entities = prior_entities_for_dirs(
             prior_dirs_from_data(self._data, "entities"))
-        # A deleted fact is ghosted out of facts_by_topic, so an entity that
+        # A deleted fact is not in facts_by_topic, so an entity that
         # lost a supporting fact reads as unaffected via evidence_fact_refs.
         # Mark entities a deleted fact named as affected so they re-summarize
         # instead of carrying a description grounded in the removed fact.

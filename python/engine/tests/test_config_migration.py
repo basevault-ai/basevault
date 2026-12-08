@@ -10,7 +10,8 @@ Verifies the ladder in `llm.resolve_stage_models_from_config`:
   3. neither set (or tee_model is a retired preset id) → ship default
      (see _DEFAULT_STAGE_MODELS — extract+entities on deepseek-v4-1-flash
      reasoning OFF, entities_dedupe on gemma4-31b reasoning OFF,
-     patterns/insights/actions on glm-5-3 reasoning OFF).
+     timeprop/patterns/actions on glm-5-3 reasoning OFF, insights on
+     glm-5-3 reasoning ON).
 
 No live LLM calls. Run with:
     cd engine && pytest tests/test_config_migration.py -v
@@ -36,14 +37,15 @@ class TestFreshInstall:
         assert m["extract"]["reasoning"] is False
         assert m["entities"]["model"] == "deepseek-v4-1-flash"
         assert m["entities"]["reasoning"] is False
-        # Synthesis stages run reasoning OFF: gemma on dedupe (best merge
-        # correctness; its multi-hour merge hang was reasoning-ON only),
-        # glm-5-3 on the tail (its "off" is the reasoning_effort=low floor).
+        # gemma on dedupe (best merge correctness; its multi-hour merge hang
+        # was reasoning-ON only); glm-5-3 on timeprop and the tail at its
+        # reasoning_effort=low floor, except insights with reasoning ON.
         assert m["entities_dedupe"]["model"] == "gemma4-31b"
         assert m["entities_dedupe"]["reasoning"] is False
-        for stage in ("patterns", "insights", "actions"):
+        for stage in ("timeprop", "patterns", "actions"):
             assert m[stage] == {"model": "glm-5-3", "reasoning": False}, stage
-        # Image + date stages on deepseek-v4-1-flash, reasoning OFF.
+        assert m["insights"] == {"model": "glm-5-3", "reasoning": True}
+        # Image stage on deepseek-v4-1-flash, reasoning OFF.
         assert m["vision"] == {"model": "deepseek-v4-1-flash", "reasoning": False}
 
     def test_ship_default_matches_module_constant(self):

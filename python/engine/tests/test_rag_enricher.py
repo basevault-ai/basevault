@@ -771,6 +771,36 @@ def test_build_action_text_resolves_positional_insight_refs():
 # enriched prefix is dropped.
 
 
+def test_a_second_same_name_file_reads_with_its_own_name():
+    """The key a second file with the same name is given never reaches the
+    model: its chunks and its document card name the file as the person
+    knows it."""
+    doc = Document(id="ledger (2).md", source_path="/in/b/ledger.md",
+                   source_type=SourceType.MD_FILE, content="# March\n\nRye.",
+                   title="ledger", date="2025-01-15", file_id="ledger (2).md")
+    view = build_graph_view(
+        docs=[doc], facts_by_topic={}, entities_output=None,
+        patterns_by_topic=None, insight_output=None, action_list=None,
+    )
+    assert build_chunk_display(view.chunks[0]).startswith("Source: ledger.md\n")
+    assert build_document_display(doc, view, 2000).startswith("File: ledger.md\n")
+    assert "\nFile: ledger.md | " in build_document_text(doc, view, 2000)
+
+
+def test_only_a_files_own_numbered_keys_read_with_its_name():
+    from engine.rag_enricher import display_file_id as show
+    assert show("ledger.md (2)", "/in/b/ledger.md") == "ledger.md"  # older form
+    assert show("j-2024.json (2)", "/in/b/j.json") == "j-2024.json"
+    assert show("j (2)-2024.json", "/in/b/j.json") == "j-2024.json"
+    assert show("box (2).zip::a (2).txt", "/in/b/box.zip") == "box.zip::a (2).txt"
+    # A real name with a number in it is the file's own.
+    assert show("ledger (2)-draft.md", "/in/c/ledger (2)-draft.md") \
+        == "ledger (2)-draft.md"
+    assert show("notes (2).md", "/in/c/notes (2).md") == "notes (2).md"
+    # Only JSON (Day One) files split by year.
+    assert show("notes (2)-2024.md", "/in/b/notes.md") == "notes (2)-2024.md"
+
+
 def test_chunk_display_drops_enriched_prefix_keeps_section_and_body():
     """Chunk display carries a Source line (file_id — basename or
     corpus-relative subpath), the Section line + the raw chunk text and
@@ -993,6 +1023,104 @@ def test_fact_records_carry_source_file_id():
         insight_output=None, action_list=None, card_chars=8192 * 3)
     facts = [r for r in plan.records if r.kind == "fact"]
     assert facts and all(r.file_id == "health-journal.txt" for r in facts)
+
+
+def test_fact_records_carry_fact_id():
+    """A fact record carries the fact's own fact_id, so a citation can
+    find the fact on its page by identity. A legacy fact without one
+    gets no key."""
+    from engine.phases.embeddings import build_embeddings_plan
+
+    doc = _doc("# Health\n\nI ran 5k. I swam 1k.", file_id="health-journal.txt")
+    ran = _fact(
+        "ran 5k",
+        evidence=[_ev("ran 5k", file_path="health-journal.txt", file_offset=11)],
+    )
+    ran.fact_id = "fact-0123abcd4567"
+    swam = _fact(
+        "swam 1k",
+        evidence=[_ev("swam 1k", file_path="health-journal.txt", file_offset=20)],
+    )
+    plan = build_embeddings_plan(
+        docs=[doc], facts_by_topic={"health": [ran, swam]},
+        entities_output=None, patterns_by_topic=None,
+        insight_output=None, action_list=None, card_chars=8192 * 3)
+    extra = {r.record_id: r.extra for r in plan.records if r.kind == "fact"}
+    assert extra["health:0"]["fact_id"] == "fact-0123abcd4567"
+    assert "fact_id" not in extra["health:1"]
+
+
+def test_pattern_insight_action_records_carry_their_ids():
+    """Pattern, insight and action records carry their item's id, as a
+    fact record carries its fact_id, so a citation can find the item on
+    its page by identity. An item without one gets no key."""
+    from engine.phases.embeddings import build_embeddings_plan
+
+    doc = _doc("# Health\n\nI ran 5k.", file_id="health-journal.txt")
+    fact = _fact("ran 5k",
+                 evidence=[_ev("ran 5k", file_path="health-journal.txt", file_offset=11)])
+    pat, pat_old = _pattern("runs", source_facts=[(0, 0.9)]), _pattern("old", source_facts=[(0, 0.9)])
+    pat.id = "pattern-aaa"
+    cross, crit = _insight("cross", [("health", 0, 0.8)]), _insight("crit", [("health", 0, 0.8)])
+    crit.id = "insight-ccc"
+    act, act_old = _action("rest", [("critical", 0, 0.7)]), _action("old", [("critical", 0, 0.7)])
+    act.id = "action-eee"
+    plan = build_embeddings_plan(
+        docs=[doc], facts_by_topic={"health": [fact]}, entities_output=None,
+        patterns_by_topic={"health": [pat, pat_old]},
+        insight_output=InsightOutput(cross_domain=[cross], critical=[crit]),
+        action_list=[act, act_old], card_chars=8192 * 3)
+    extra = {(r.kind, r.record_id): r.extra for r in plan.records}
+    assert extra[("pattern", "health:0")]["pattern_id"] == "pattern-aaa"
+    assert extra[("insight", "critical:0")]["insight_id"] == "insight-ccc"
+    assert extra[("action", "0")]["action_id"] == "action-eee"
+    assert "pattern_id" not in extra[("pattern", "health:1")]
+    assert "insight_id" not in extra[("insight", "cross_domain:0")]
+    assert "action_id" not in extra[("action", "1")]
+
+
+def test_records_carry_their_page_number_without_changing_what_is_embedded():
+    """Given the run's numbers, each fact, pattern, insight and action
+    record carries its item's page number in ``extra``. Text, display
+    text and fingerprint are the same as without numbers, so a renumber
+    never re-embeds."""
+    from engine.chatbot import record_fingerprint
+    from engine.phases.embeddings import build_embeddings_plan
+
+    doc = _doc("# Health\n\nI ran 5k.", file_id="health-journal.txt")
+    fact = _fact("ran 5k",
+                 evidence=[_ev("ran 5k", file_path="health-journal.txt", file_offset=11)])
+    fact.fact_id = "fact-111"
+    pat, pat_old = _pattern("runs", source_facts=[(0, 0.9)]), _pattern("old", source_facts=[(0, 0.9)])
+    pat.id, pat_old.id = "pattern-aaa", "pattern-bbb"
+    cross, crit = _insight("cross", [("health", 0, 0.8)]), _insight("crit", [("health", 0, 0.8)])
+    cross.id, crit.id = "insight-ccc", "insight-ddd"
+    act = _action("rest", [("critical", 0, 0.7)])
+    act.id = "action-eee"
+    numbers = {("fact", "health", "fact-111"): 4, ("fact", "sport", "fact-111"): 7,
+               ("pattern", "health", "pattern-aaa"): 2,
+               ("pattern", "health", "pattern-bbb"): 1, ("insight", "", "insight-ddd"): 2,
+               ("action", "", "action-eee"): 1}
+
+    def plan(numbers):
+        return build_embeddings_plan(
+            docs=[doc], facts_by_topic={"health": [fact]}, entities_output=None,
+            patterns_by_topic={"health": [pat, pat_old]},
+            insight_output=InsightOutput(cross_domain=[cross], critical=[crit]),
+            action_list=[act], card_chars=8192 * 3, numbers=numbers).records
+
+    numbered, plain = plan(numbers), plan(None)
+    got = {(r.kind, r.record_id): r.extra.get("number") for r in numbered}
+    assert got[("fact", "health:0")] == 4
+    # Also listed on the Sport page: the row answers to that number too.
+    assert [r.extra.get("numbers") for r in numbered if r.kind == "fact"] == [{"health": 4, "sport": 7}]
+    assert got[("pattern", "health:0")] == 2 and got[("pattern", "health:1")] == 1
+    assert got[("insight", "critical:0")] == 2
+    assert got[("insight", "cross_domain:0")] is None  # not in the numbers: no number
+    assert got[("action", "0")] == 1
+    assert all("number" not in r.extra and "numbers" not in r.extra for r in plain)
+    assert [(r.text, r.display_text, record_fingerprint(r)) for r in numbered] == \
+        [(r.text, r.display_text, record_fingerprint(r)) for r in plain]
 
 
 def test_fact_display_strips_kind_brackets_and_patterns_name_list():
@@ -1917,3 +2045,132 @@ def test_dedup_chunk_fact_edge_uses_canonical_id():
     }
     # Exactly the canonical fact id; no alias.
     assert fact_endpoints == {"health:0"}
+
+
+def test_grouping_only_entities_get_rows_with_their_file():
+    """A file job that ran entity grouping but no summaries (the default)
+    still embeds the entities its tree shows, each stamped with the file
+    its facts quote, so the vault can search them before consolidation.
+    Nothing else's text changes. An entity whose facts quote two files
+    gets no file: it stays with its job."""
+    from engine.phases.embeddings import build_embeddings_plan
+    from engine.phases.entities import _Group
+
+    docs = [_doc("# Bridge\n\nMarisol re-ran the load calc.", file_id="bridge.md"),
+            _doc("# Orchard\n\nPriya met Marisol.", file_id="orchard.md")]
+    calc = _fact("Marisol Okafor re-ran the load calculation",
+                 evidence=[_ev("re-ran the load calc", file_path="bridge.md")])
+    met = _fact("Priya met Marisol Okafor at the barn",
+                evidence=[_ev("Priya met Marisol", file_path="orchard.md")])
+    facts = {"work": [calc, met]}
+    groups = [
+        _Group(gid="g1", canonical_name="Ruth Abernathy", entity_type="person",
+               aliases={"Ruth Abernathy"},
+               mention_count=1, topics={"work"}, evidence_fact_refs=[("work", 0)]),
+        _Group(gid="g2", canonical_name="Marisol Okafor", entity_type="person",
+               mention_count=2, topics={"work"},
+               evidence_fact_refs=[("work", 0), ("work", 1)]),
+    ]
+    kw = dict(docs=docs, facts_by_topic=facts, entities_output=None,
+              patterns_by_topic=None, insight_output=None, action_list=None,
+              card_chars=8192 * 3)
+    without = build_embeddings_plan(**kw)
+    plan = build_embeddings_plan(**kw, entity_groups=groups)
+
+    ents = {r.record_id: r for r in plan.records if r.kind == "entity"}
+    assert set(ents) == {"ruth-abernathy", "marisol-okafor"}
+    ruth = ents["ruth-abernathy"]
+    assert ruth.file_id == "bridge.md"
+    assert ruth.display_text == "Ruth Abernathy\nperson"
+    # Embedded with what grouping knows: name, type, count, and its facts.
+    assert "Ruth Abernathy" in ruth.text
+    assert "re-ran the load calculation" in ruth.text
+    assert ruth.extra["mention_count"] == 1
+    assert ents["marisol-okafor"].file_id == ""
+    # Every other record is exactly as without the entities.
+    others = lambda p: [(r.kind, r.record_id, r.text) for r in p.records if r.kind != "entity"]
+    assert others(plan) == others(without)
+    # A run with summarized entities uses those, never the grouping.
+    summarized = EntitiesOutput(entities=[_entity("ruth", "Ruth A.", [("work", 0)])])
+    both = build_embeddings_plan(**{**kw, "entities_output": summarized}, entity_groups=groups)
+    assert [r.record_id for r in both.records if r.kind == "entity"] == ["ruth"]
+
+
+def test_a_split_journal_is_one_file_for_its_entities():
+    """One input split into documents by year has a key per document. A
+    person in both years is still that one file's entity: it takes the
+    smallest key, which the input's reload and Remove clear. Two different
+    inputs stay "cross-file": no file, so the row stays with the job."""
+    from engine.phases.embeddings import _entity_file_id, build_embeddings_plan
+    from engine.phases.entities import _Group
+
+    def doc(key, src):
+        return Document(id=key, source_path=src, source_type=SourceType.MD_FILE,
+                        content=f"# {key}\n\nAda visited.", title=key,
+                        date="2025-01-01", file_id=key)
+
+    docs = [doc("journal#2025", "/in/journal.json"), doc("journal#2024", "/in/journal.json")]
+    facts = {"life": [
+        _fact("Ada visited in spring", evidence=[_ev("Ada visited", file_path="journal#2025")]),
+        _fact("Ada visited in autumn", evidence=[_ev("Ada visited", file_path="journal#2024")]),
+    ]}
+    ada = _Group(gid="g1", canonical_name="Ada Lovell", entity_type="person",
+                 mention_count=2, topics={"life"},
+                 evidence_fact_refs=[("life", 0), ("life", 1)])
+    plan = build_embeddings_plan(
+        docs=docs, facts_by_topic=facts, entities_output=None,
+        patterns_by_topic=None, insight_output=None, action_list=None,
+        card_chars=8192 * 3, entity_groups=[ada])
+    [row] = [r for r in plan.records if r.kind == "entity"]
+    assert row.file_id == "journal#2024"
+    # Its facts' keys are among that input's: Remove clears them together.
+    assert {r.file_id for r in plan.records if r.kind == "fact"} == {"journal#2024", "journal#2025"}
+
+    # The same two documents from two different inputs: no single file.
+    two = [doc("journal#2025", "/in/a.json"), doc("journal#2024", "/in/b.json")]
+    rec = EntityRecord(canonical_id="ada-lovell", canonical_name="Ada Lovell",
+                       entity_type="person", evidence_fact_refs=[("life", 0), ("life", 1)])
+    assert _entity_file_id(rec, facts, two) == ""
+    assert _entity_file_id(rec, facts, docs) == "journal#2024"
+
+
+def test_marker_lists_only_the_entity_rows_written_into_the_vault(tmp_path, monkeypatch):
+    """`vault_entities` names the entities whose rows were written and copied
+    with their file: not one whose embedding failed, not one spanning files
+    (it stays in the job's db)."""
+    from engine import vault as vault_dbs
+    from engine.models import Mode
+    from engine.phases.embeddings import (
+        build_embeddings_plan, embedding_spec_for_run, persist_embeddings)
+    from engine.phases.entities import _Group
+
+    copied: list[str] = []
+    monkeypatch.setattr(vault_dbs, "propagate_file", lambda file_id, records, *a, **k:
+                        copied.extend(r.record_id for r in records if r.kind == "entity"))
+    docs = [Document(id=k, source_path=f"/in/{k}", source_type=SourceType.MD_FILE,
+                     content=f"# {k}\n\nAda and Bo met.", title=k,
+                     date="2025-01-01", file_id=k) for k in ("a.md", "b.md")]
+    facts = {"life": [
+        _fact("Ada met Bo", evidence=[_ev("Ada and Bo met", file_path="a.md")]),
+        _fact("Bo met Cy", evidence=[_ev("Ada and Bo met", file_path="b.md")]),
+    ]}
+
+    def group(gid, name, refs):
+        return _Group(gid=gid, canonical_name=name, entity_type="person",
+                      mention_count=len(refs), topics={"life"}, evidence_fact_refs=refs)
+
+    plan = build_embeddings_plan(
+        docs=docs, facts_by_topic=facts, entities_output=None,
+        patterns_by_topic=None, insight_output=None, action_list=None,
+        card_chars=8192 * 3,
+        entity_groups=[group("g1", "Ada Lovell", [("life", 0)]),
+                       group("g2", "Cy Reed", [("life", 1)]),
+                       group("g3", "Bo Tan", [("life", 0), ("life", 1)])])
+    dim = embedding_spec_for_run(Mode.TEE).embedding_dim
+    # Cy's embedding failed: no pair for it.
+    pairs = [(r, [0.1] * dim) for r in plan.records
+             if not (r.kind == "entity" and r.record_id == "cy-reed")]
+    res = persist_embeddings(plan, pairs, tmp_path / "vectors.db", mode=Mode.TEE)
+    assert res.counts["entity"] == 3
+    assert res.vault_entities == ["ada-lovell"]
+    assert copied == ["ada-lovell"]

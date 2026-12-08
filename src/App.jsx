@@ -29,18 +29,20 @@ import {
   PatternsView,
   InsightsView,
   ActionsView,
+  factDisplayOrder,
+  insightNumber,
+  titleCaseSlug,
 } from "./RunViews";
 import {
   renderVaultFiles,
-  computeFactAnchorsForTopic,
-  computePatternAnchorsForTopic,
 } from "./obsidianRenderer";
 import { providerDisplayName, modelDisplayName } from "./teeProviders";
 import {
   validateInputs, ACCEPTED_FAMILIES, MAX_FILE_SIZE_TEXT,
 } from "./validateInputs";
-import { suggestFirstQuestions } from "./firstQuestions";
+import { exampleQuestions } from "./firstQuestions";
 import { localModeUsable } from "./localUsable";
+import { displayFileId, setVaultInputs } from "./fileNames";
 import "./App.css";
 
 // ── DEV TRACING ──────────────────────────────────────────────────────────
@@ -571,19 +573,23 @@ function vaultDocumentSource(relPath, from) {
     .then((source) => (typeof source === "string" && source) || `file:file-${m[1]}`);
 }
 
+// The citation kinds whose page rows carry their item's id (the
+// resource's `<kind>_id`).
+const ITEM_ID_KINDS = new Set(["fact", "pattern", "insight", "action"]);
+
+// A plain run id, as opposed to a set:, file: or new: source.
+function isRunSource(runId) {
+  return !/^(set|file|new):/.test(runId);
+}
+
 // Parse a chatbot citation ({kind, record_id}) into the deterministic
-// part of its run-view target: the file relPath plus, where the anchor
-// scheme is positional (insight/action) or file-level (entity/chunk),
-// the anchor. record_id formats are minted by the embeddings stage.
+// part of its run-view target: the file relPath plus, for a chunk, its
+// offset anchor. record_id formats are minted by the embeddings stage.
 //
-// fact / pattern anchors are NOT positional: the rendered markdown uses
-// the type-scoped scheme (obsidianRenderer.computeFact/PatternAnchors —
-// `emotion-3`, not `fact-15`), so record_id's raw index cannot be
-// turned into an anchor without the topic's ordered item list. Those
-// come back with anchor "" (opens the file head — never blank) plus
-// `topic`/`idx` so `resolveCitation` can upgrade them. chunk has no
-// per-stride anchor in the input file (only fact-evidence offsets get
-// `^offset-N`), so it is also file-level. relPath is left
+// fact / pattern / insight / action come back with anchor "" (the page
+// head): record_id's index counts the engine's list, not the page's, so
+// only the item's id (resolveCitation's `itemId`) names a row. fact /
+// pattern carry `topic` for the page and its label. relPath is left
 // un-normalized — handleMarkdownNavigate runs normalizeNavRelPath.
 // Returns null for an unknown kind / malformed id so the click no-ops
 // rather than jumping somewhere wrong.
@@ -622,21 +628,19 @@ export function resourceNavTarget(kind, recordId) {
     const idx = Number(recordId.slice(sep + 1));
     if (!topic || !Number.isInteger(idx)) return null;
     const dir = kind === "fact" ? "1-facts" : "3-patterns";
-    return { relPath: `${dir}/${topic}`, anchor: "", topic, idx };
+    return { relPath: `${dir}/${topic}`, anchor: "", topic };
   }
   if (kind === "insight") {
     const sep = recordId.lastIndexOf(":");
     if (sep < 0) return null;
-    const scope = recordId.slice(0, sep);
     const idx = Number(recordId.slice(sep + 1));
     if (!Number.isInteger(idx)) return null;
-    const slug = scope === "cross_domain" ? "cross-domain" : scope;
-    return { relPath: "4-insights", anchor: `${slug}-${idx + 1}`, scope, idx };
+    return { relPath: "4-insights", anchor: "" };
   }
   if (kind === "action") {
     const idx = Number(recordId);
     if (!Number.isInteger(idx)) return null;
-    return { relPath: "5-actions", anchor: `action-${idx + 1}`, idx };
+    return { relPath: "5-actions", anchor: "" };
   }
   if (kind === "entity") {
     return { relPath: `2-entities/${recordId}`, anchor: "" };
@@ -733,73 +737,81 @@ function _citationData(runId, key, fetcher) {
   return _citationDataCache.get(ck);
 }
 
-// Resolve a citation to its real navigation anchor + a human label
-// (`kind · topic · title`). Upgrades fact/pattern to the exact
-// type-scoped markdown anchor by loading the bound run's ordered topic
-// list and reusing the canonical obsidianRenderer scheme — no
-// re-derivation, no schema change. Every failure path (run not loaded,
-// fetch error, index past end, unknown kind) degrades to the
-// deterministic file-level target with a record_id label, so a
-// citation is legible and never lands blank.
-export async function resolveCitation(runId, kind, recordId, invoke) {
+// Resolve a citation to its real navigation anchor + a human label.
+// A fact, pattern, insight or action is labelled with the number and
+// title its page shows (`Finance fact 12 · …`, `Insight 5 · …`), found
+// by id in the list the page reads, numbered by the page's own helpers.
+// Every failure path (run not loaded, fetch
+// error, unknown kind, item not found) degrades to the deterministic
+// file-level target with a record_id label, so a citation is legible
+// and never lands blank.
+//
+// A fact, pattern, insight or action citation that carries its item's
+// id (`itemId`) lands on the row with that id: each page marks its rows
+// with their items' ids, and the scroll looks the anchor up there.
+// Without an id it opens the page at its head. The record_id's index is
+// never used: it counts the engine's list and can name another row.
+export async function resolveCitation(runId, kind, recordId, invoke, itemId) {
   const base = resourceNavTarget(kind, recordId);
   if (!base) return null;
   const out = {
     relPath: base.relPath,
     anchor: base.anchor,
-    label: `${kind} · ${recordId}`,
+    label: `${kind} · ${displayFileId(recordId)}`,
   };
   // Carry the chunk's source char-offset through so the input view can
   // anchor + highlight the grounded passage (set by resourceNavTarget's
   // chunk branch; absent for every other kind).
   if (base.chunkOffset != null) out.chunkOffset = base.chunkOffset;
-  // Set-source turns (#618: chat bound to a live per-set DB) have no
-  // run dir behind them — the enrichment path below indexes into a
-  // run's topic lists, so degrade to the deterministic file-level
-  // target for set:/file: sources. Follow-up: resolve via the jobs
-  // tracker (record file_id → its current job) for full enrichment.
-  if (!runId || runId.startsWith("set:") || runId.startsWith("file:")
-      || runId.startsWith("new:")) return out;
+  if (itemId && ITEM_ID_KINDS.has(kind)) out.anchor = itemId;
+  // An id-less item has nothing to find its number and title by.
+  if (ITEM_ID_KINDS.has(kind) && !itemId) return out;
+  if (!runId) return out;
+  // A run's stage data never changes; a set's or file's does at each
+  // ingestion and consolidation, so its labels read it fresh.
+  const read = (key, cmd, args) => (isRunSource(runId)
+    ? _citationData(runId, key, () => invoke(cmd, { source: runId, ...args }))
+    : invoke(cmd, { source: runId, ...args }));
+  const indexOfId = (list) => (Array.isArray(list)
+    ? list.findIndex((x) => x?.id === itemId) : -1);
   try {
-    if (kind === "fact" || kind === "pattern") {
-      const cmd = kind === "fact"
-        ? "read_run_facts_for_topic"
-        : "read_run_patterns_for_topic";
-      const list = await _citationData(
-        runId, `${kind}:${base.topic}`,
-        () => invoke(cmd, { runId, topic: base.topic }),
-      );
-      if (Array.isArray(list) && base.idx < list.length) {
-        const item = list[base.idx];
-        const anchors = kind === "fact"
-          ? computeFactAnchorsForTopic(list)
-          : computePatternAnchorsForTopic(list);
-        out.anchor = anchors[base.idx] || "";
-        const title = kind === "fact"
-          ? item?.summary
-          : item?.name || item?.description;
-        out.label = `${kind} · ${base.topic} · ${title || recordId}`;
-      } else {
-        // Index past the topic list (e.g. an empty topic in this run):
-        // keep the file-head target, but carry the record_id so the
-        // row isn't a bare "kind · topic" with no handle.
-        out.label = `${kind} · ${recordId}`;
+    if (kind === "fact") {
+      const list = await read(`fact:${base.topic}`, "read_source_facts_for_topic",
+        { topic: base.topic });
+      // The first row on the page with this id: where the scroll lands.
+      const order = Array.isArray(list) ? factDisplayOrder(list) : [];
+      const pos = order.findIndex((i) => list[i]?.id === itemId);
+      if (pos >= 0) {
+        out.label = `${titleCaseSlug(base.topic)} fact ${pos + 1} · ${
+          list[order[pos]].summary || recordId}`;
+      }
+    } else if (kind === "pattern") {
+      const list = await read(`pattern:${base.topic}`, "read_source_patterns_for_topic",
+        { topic: base.topic });
+      const i = indexOfId(list);
+      if (i >= 0) {
+        out.label = `${titleCaseSlug(base.topic)} pattern ${i + 1} · ${
+          list[i].name || list[i].description || recordId}`;
       }
     } else if (kind === "insight") {
-      const ins = await _citationData(
-        runId, "insights", () => invoke("read_run_insights", { runId }),
-      );
-      const list = base.scope === "cross_domain"
-        ? ins?.cross_domain : ins?.critical;
-      const title = list?.[base.idx]?.name || list?.[base.idx]?.description;
-      out.label = `insight · ${title || recordId}`;
+      const ins = await read("insights", "read_source_insights", {});
+      const cross = ins?.cross_domain || [];
+      for (const [scope, list] of [["cross_domain", cross], ["critical", ins?.critical]]) {
+        const i = indexOfId(list);
+        if (i >= 0) {
+          out.label = `Insight ${insightNumber(scope, i, cross.length)} · ${
+            list[i].name || list[i].description || recordId}`;
+          break;
+        }
+      }
     } else if (kind === "action") {
-      const act = await _citationData(
-        runId, "actions", () => invoke("read_run_actions", { runId }),
-      );
-      const title = act?.actions?.[base.idx]?.recommendation;
-      out.label = `action · ${title || recordId}`;
+      const act = await read("actions", "read_source_actions", {});
+      const i = indexOfId(act?.actions);
+      if (i >= 0) {
+        out.label = `Action ${i + 1} · ${act.actions[i].recommendation || recordId}`;
+      }
     } else if (kind === "entity") {
+      if (!isRunSource(runId)) return out;
       const ents = await _citationData(
         runId, "entities", () => invoke("read_run_entities", { runId }),
       );
@@ -808,8 +820,8 @@ export async function resolveCitation(runId, kind, recordId, invoke) {
       const ent = Array.isArray(ents?.entities)
         ? ents.entities.find((e) => e?.canonical_id === recordId) : null;
       out.label = `entity · ${ent?.canonical_name || recordId}`;
-    } else if (kind === "chunk") {
-      out.label = `chunk · ${base.relPath.replace(/^0-inputs\//, "")}`;
+    } else if (kind === "chunk" && isRunSource(runId)) {
+      out.label = `chunk · ${displayFileId(base.relPath.replace(/^0-inputs\//, ""))}`;
     }
   } catch {
     // Keep the deterministic file-level target + record_id label.
@@ -820,6 +832,9 @@ export async function resolveCitation(runId, kind, recordId, invoke) {
 export default function App() {
   const [mode, setMode] = useState("local");
   const [inputs, setInputs] = useState([]);
+  // Bumped once a Remove's cascade has finished (see the chat's
+  // availability read).
+  const [removals, setRemovals] = useState(0);
   // Mirrors `inputs` for callbacks that need the current list without
   // re-creating per change (stageCandidates) — lets duplicate / new
   // detection run as a pure pre-state read instead of a side effect
@@ -1388,6 +1403,10 @@ export default function App() {
           runId: navRunId,
           relPath: normalized,
           anchor: anchor || "",
+          // Each link or citation click is its own request: clicking the
+          // same target again re-runs the scroll to it (history still
+          // de-dupes on file + anchor).
+          navRequest: seq,
           // Only chunk citations carry this; it tells the input view to
           // mark + highlight the grounded passage at this source offset.
           ...(chunkOffset != null ? { chunkOffset } : {}),
@@ -2585,6 +2604,7 @@ export default function App() {
         // no pipeline-progress bumps refreshTick — without this explicit
         // bump the now-deleted set-vault would linger until app restart.
         refreshRuns();
+        setRemovals((n) => n + 1);
         setRefreshTick((t) => t + 1);
       },
     });
@@ -3124,29 +3144,21 @@ export default function App() {
     invoke("set_export_menu_enabled", { enabled: !!vaultExportSource }).catch(() => {});
   }, [vaultExportSource]);
 
-  // Grounded first questions for the cold-start chat. Reuses
-  // `vaultExportSource` — already resolved above as "the source that has
-  // readable extracted data" (consolidated set, or the single member
-  // file below the gate), which is exactly the grounding requirement.
-  // GROUNDED-AND-LATE by construction: no source, or a source whose
-  // entities stage hasn't published, yields no suggestions rather than a
-  // guess the vault can't answer.
+  // What the chat's source can search right now, and the example
+  // questions built from it (./chatReadiness, ./firstQuestions). The chat
+  // panel reports the source it is confirmed to answer from (`chatSource`;
+  // null while a switch is in flight), and both are read for exactly that
+  // source, so a chip always names something the chat can find.
   //
-  // The questions are tagged with the source they were read from. The
-  // chat panel shows them only while it is bound to that same source, so
-  // a chat pointed at a different file can't be handed (and send) names
-  // from another corpus.
-  //
-  // A read is settled per (source, published generation). The generation
-  // is the set of completed pipeline jobs: a source keeps its token across
-  // a rebuild (a member deleted, the set reconsolidated), so the token
-  // alone would keep suggesting names the rebuild removed. A NULL doc
-  // means the entities stage hasn't published yet and a later tick
-  // retries; a real doc settles the key for good, even when it yields no
-  // questions (a vault of one-mention entities must not re-read a large
-  // JSON on every tick). Any key change clears the old questions up
-  // front: the new read can return null or fail, and stale questions
-  // would describe a corpus that no longer exists.
+  // A read is settled per (source, published generation, removals). The
+  // generation is the set of completed pipeline jobs: each job publishes
+  // what it adds when it completes, and a source keeps its token across a
+  // rebuild. `removals` counts finished Removes, which take a file's
+  // records out of the vault with no job completing. An entities doc that comes
+  // back null (not published yet) leaves the key unsettled, so a later
+  // tick retries; the message and the other chips show meanwhile. Any key change clears the old answer up front: the new
+  // read can fail, and stale chips would describe another corpus.
+  const [chatSource, setChatSource] = useState(null);
   const publishedGeneration = runs
     .filter(
       (r) => (r.job_kind ?? "pipeline") === "pipeline" && r.status === "completed",
@@ -3154,47 +3166,56 @@ export default function App() {
     .map((r) => r.run_id)
     .sort()
     .join("|");
-  const questionsKey = vaultExportSource
-    ? `${vaultExportSource}#${publishedGeneration}`
+  const availabilityKey = chatSource
+    ? `${chatSource}#${publishedGeneration}#${removals}`
     : null;
-  const [firstQuestions, setFirstQuestions] = useState({
-    key: null, source: null, items: [],
+  const [sourceState, setSourceState] = useState({
+    key: null, source: null, availability: null, items: [],
   });
-  const questionsReadForRef = useRef(null);
-  const issueQuestionsRead = useLiveResult(questionsKey);
+  const availabilityReadForRef = useRef(null);
+  const issueAvailabilityRead = useLiveResult(availabilityKey);
   useEffect(() => {
-    if (questionsReadForRef.current !== questionsKey) {
-      // Functional so an already-empty list doesn't churn a re-render on
-      // every tick of an unsettled source.
-      setFirstQuestions((prev) =>
-        prev.items.length ? { key: null, source: null, items: [] } : prev,
+    if (availabilityReadForRef.current !== availabilityKey) {
+      setSourceState((prev) =>
+        prev.key ? { key: null, source: null, availability: null, items: [] } : prev,
       );
     }
-    if (!questionsKey) {
-      questionsReadForRef.current = null;
+    if (!availabilityKey) {
+      availabilityReadForRef.current = null;
       return;
     }
-    if (questionsReadForRef.current === questionsKey) return;
-    const source = vaultExportSource;
-    const live = issueQuestionsRead();
-    invokeRead("read_source_entities", { source })
-      .then((ents) => {
-        if (!live() || ents == null) return;
-        questionsReadForRef.current = questionsKey;
-        setFirstQuestions({
-          key: questionsKey, source, items: suggestFirstQuestions(ents),
-        });
-      })
-      .catch(() => {});
-  }, [questionsKey, vaultExportSource, refreshTick, issueQuestionsRead]);
-  // Forward the questions only on a render where they belong to the
-  // CURRENT key. The clearing above runs in an effect, after the render
-  // in which the key changed; without this the chat would get one render
-  // of questions from the corpus that was just replaced.
-  const currentQuestions =
-    firstQuestions.key && firstQuestions.key === questionsKey
-      ? firstQuestions
-      : { source: null, items: [] };
+    if (availabilityReadForRef.current === availabilityKey) return;
+    const source = chatSource;
+    const live = issueAvailabilityRead();
+    // A file picked by hand is named in its generic question.
+    const fileName = source.startsWith("file:")
+      ? source.slice("file:".length).replace(/^file-/, "")
+      : "";
+    (async () => {
+      const availability = await invokeRead("source_availability", { source });
+      const entitiesDoc = availability?.entities
+        ? await invokeRead("read_source_entities", { source })
+        : null;
+      if (!live() || !availability) return;
+      if (!(availability.entities && entitiesDoc == null)) {
+        availabilityReadForRef.current = availabilityKey;
+      }
+      setSourceState({
+        key: availabilityKey,
+        source,
+        availability,
+        items: exampleQuestions({ availability, entitiesDoc, fileName }),
+      });
+    })().catch(() => {});
+  }, [availabilityKey, chatSource, refreshTick, issueAvailabilityRead]);
+  // Forward the answer only on a render where it belongs to the CURRENT
+  // key. The clearing above runs in an effect, after the render in which
+  // the key changed; without this the chat would get one render of chips
+  // from the source it just left.
+  const currentSource =
+    sourceState.key && sourceState.key === availabilityKey
+      ? sourceState
+      : { source: null, availability: null, items: [] };
 
   // ── Derived UI state ──────────────────────────────────────────────────────
   const modeAvailable = {
@@ -3409,13 +3430,15 @@ export default function App() {
   // vector store). Not on the vault tree: that tree also shows the
   // in-flight `stages-new` overlay, which a cancel discards and which
   // chat can't search yet.
+  const pickedFile = currentSource.source?.startsWith("file:");
   const chatReadiness = {
-    tier: vaultReadiness.readyCount === 0
-      ? "empty"
-      : vaultExportSource === "set:vault" ? "full" : "fast",
-    fileName: vaultReadiness.firstReadyName,
-    fileCount: vaultReadiness.readyCount,
+    availability: currentSource.availability,
+    fileName: pickedFile
+      ? displayBasename(currentSource.source.slice("file:".length).replace(/^file-/, ""))
+      : vaultReadiness.firstReadyName,
+    fileCount: pickedFile ? 1 : vaultReadiness.readyCount,
     deepPassRunning: vaultRunningStages.length > 0,
+    isFile: pickedFile,
   };
 
   return (
@@ -3733,8 +3756,9 @@ export default function App() {
           onOpenChange={setChatOpen}
           openSignal={chatOpenSignal}
           readiness={chatReadiness}
-          suggestions={currentQuestions.items}
-          suggestionsSource={currentQuestions.source}
+          suggestions={currentSource.items}
+          suggestionsSource={currentSource.source}
+          onSourceChange={setChatSource}
           // Attestation does not gate chat send — it's a non-blocking
           // visibility signal on the top-bar indicator, so no mode /
           // attestation props are threaded down here.
@@ -3753,7 +3777,10 @@ export default function App() {
             })
           }
           resolveResource={(resource, runId) =>
-            resolveCitation(runId, resource.kind, resource.record_id, invokeRead)
+            resolveCitation(
+              runId, resource.kind, resource.record_id, invokeRead,
+              resource[`${resource.kind}_id`],
+            )
           }
           onOpenResource={(resolved, runId) => {
             if (resolved?.relPath) {
@@ -4533,6 +4560,7 @@ function VaultPane({
           : [];
       const map = {};
       for (const r of rows) map[r.source_path] = r;
+      setVaultInputs(rows);
       setEnrich(map);
       setHeadings((prev) => ({
         ...prev,
@@ -6003,9 +6031,11 @@ function MarkdownPreview({
     let firstHit = false;
     let lastTarget = -1;
     const apply = () => {
-      const el = root.querySelector(
-        `[id="${anchor.replace(/"/g, '\\"')}"]`,
-      );
+      const quoted = `"${anchor.replace(/"/g, '\\"')}"`;
+      // A fact, pattern, insight or action citation's anchor is the
+      // item's id, on its row.
+      const el = root.querySelector(`[id=${quoted}]`)
+        || root.querySelector(`[data-item-id=${quoted}]`);
       if (!el) return;
       const target = computeTarget(el);
       if (!firstHit) {
@@ -6072,6 +6102,7 @@ function MarkdownPreview({
     selectedFile?.relPath,
     selectedFile?.anchor,
     selectedFile?.runId,
+    selectedFile?.navRequest,
   ]);
   useEffect(() => {
     pendingApplyRef.current?.();
@@ -6297,7 +6328,7 @@ function MarkdownPreview({
           ›
         </button>
       </div>
-      <span className="pane-title">{displayBasename(selectedFile.relPath)}</span>
+      <span className="pane-title">{displayFileId(displayBasename(selectedFile.relPath))}</span>
       {searchOpen && (
         <div className="md-search-bar">
           <input
@@ -6698,7 +6729,7 @@ export function RunProgress({ run, reducedMotion, compact = false }) {
   //
   //   1. ONE pct: `progressChipPct` is the single source for both the
   //      bar width and the chip text. Don't inline a divide, don't read
-  //      pct from another field (`bar_position` stays out).
+  //      pct from another field.
   //   2. Honest counts: the chip's `done / total` are the tick's own
   //      numbers (one tracker snapshot), never clipped to each other.
   //   3. Never done early: while running pct < 100 and done < total.

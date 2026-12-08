@@ -739,3 +739,33 @@ def test_full_driver_seeds_fast_marker(tmp_path, monkeypatch):
                       / "phase_3_marker.json").read_text())
     assert out["splits"][0]["id"] == "x::split_00"
     assert "chunks" in out
+
+
+def test_timeprop_batches_pack_by_count_tokens_and_skip_empty(monkeypatch):
+    """The packing run_main sends, and the progress plan counts: a batch
+    ends at 5 splits or 40,000 tokens; a split with no text is skipped."""
+    from engine.phases.timeprop import timeprop_batches
+
+    monkeypatch.setattr("engine.tokens.count_tokens",
+                        lambda s: 20_000 if "FAT" in s else 100)
+    thin = [_doc(i) for i in range(12)]
+    assert [len(b) for b in timeprop_batches(thin)] == [5, 5, 2]
+    fat = [_doc(i, content="FAT") for i in range(3)]
+    assert [len(b) for b in timeprop_batches(fat)] == [2, 1]
+    assert timeprop_batches([_doc(0, content=""), _doc(1)]) == [[_doc(1)]]
+
+
+def test_the_plan_counts_timeprop_calls_from_the_splits(monkeypatch):
+    """After splitting, timeprop's planned calls are its packed batches:
+    12 thin splits are 3 calls, not the default 1."""
+    from types import SimpleNamespace
+
+    from engine.models import Mode
+    from engine.phases.extraction import _estimate_per_stage
+
+    monkeypatch.setattr("engine.tokens.count_tokens", lambda s: 100)
+    monkeypatch.setattr("engine.phases.extraction._topics_for_run",
+                        lambda: ["work"])
+    per_stage = _estimate_per_stage(
+        SimpleNamespace(mode=Mode.TEE), [_doc(i) for i in range(12)])
+    assert per_stage["timeprop"] == 3

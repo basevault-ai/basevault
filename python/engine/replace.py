@@ -12,8 +12,7 @@ completed; then ``finish`` gives B A's set memberships and removes A
 through the existing delete cascade. Until then both files answer, and a
 set holding both does not consolidate (``consolidation_held``).
 
-Document keys come from the file name, so a B named like A, or like any
-other loaded file, is refused.
+A B named like A, or like any other loaded file, is refused.
 
 A's source file is never touched; neither is anything outside the vault
 dir.
@@ -39,11 +38,11 @@ _COPY_TRIES = 3
 def successor_file_ids(old_fids: list[str], old_name: str,
                        new_name: str) -> dict[str, str]:
     """Map each document key minted from ``old_name`` to the key the
-    same document gets under ``new_name``. Keys are minted by ingestion
-    as the basename, ``<basename>::<inner path>`` (archives), or the
-    per-year Day One form; any key not derivable from the old name is
-    left out (its document then ingests as new — cost, never a wrong
-    carry)."""
+    same document gets under ``new_name`` (each a file's key,
+    ``vault.file_key``). Keys are minted by ingestion as the file's key,
+    ``<key>::<inner path>`` (archives), or the per-year Day One form; any
+    key not derivable from the old one is left out (its document then
+    ingests as new — cost, never a wrong carry)."""
     from engine.phases.ingestion import _split_dayone_file_id
     out: dict[str, str] = {}
     for fid in old_fids:
@@ -335,11 +334,11 @@ def consolidation_held(members) -> bool:
 
 
 def check(old: str, new: str, inputs: list[str],
-          dirs: dict[str, Path] | None = None) -> tuple[Path, dict]:
+          dirs: dict[str, Path] | None = None) -> Path:
     """Whether B could replace A, given the loaded files ``inputs``;
     writes nothing. Raises ``Refused`` as ``prepare`` would; otherwise
-    returns A's completed ``stages`` and the map of A's document keys to
-    B's."""
+    returns A's completed ``stages``."""
+    from engine import vault
     if dirs is None:
         dirs = _dirs_by_source()
     a, b = Path(old).name, Path(new).name
@@ -351,10 +350,9 @@ def check(old: str, new: str, inputs: list[str],
         raise Refused(f"{b} cannot be read")
     if any(p["old"] == old for p in pending()):
         raise Refused(f"{a} is already reloading from another file")
-    # Document keys come from the file name, so B must not share one with
-    # any other loaded file (removing one would remove the other's rows).
-    # Checked first: the two refusals below let the caller load B from
-    # scratch in A's place instead, which needs B's own keys free too.
+    # B is not offered as a successor when its name is one another loaded
+    # file's documents use. Checked first: the two refusals below let the
+    # caller load B from scratch in A's place instead.
     taken = "a loaded file already uses the name {} for its documents"
     if any(_claims(k, b, {b}) for k in _occupied_keys(
             [x for x in inputs if x != old], dirs)):
@@ -368,11 +366,11 @@ def check(old: str, new: str, inputs: list[str],
     stages = a_dir / "stages" if a_dir else None
     if stages is None or not stages.is_dir():
         raise Refused(f"{a} has not finished loading yet", code="not_finished")
-    fids = successor_file_ids(_published_fids(stages), a, b)
+    fids = successor_file_ids(_published_fids(stages), vault.file_key(a_dir), b)
     claimed = {b} | set(fids.values())
     if any(_claims(k, b, claimed) for k in _occupied_keys(inputs, dirs)):
         raise Refused(taken.format(b))
-    return stages, fids
+    return stages
 
 
 def prepare(old: str, new: str) -> dict:
@@ -386,18 +384,25 @@ def prepare(old: str, new: str) -> dict:
     new = str(Path(new).expanduser())
     inputs = [x for x in vault._read(vault._config_path()).get(vault.FILE_LIST_KEY) or []
               if isinstance(x, str)]
-    stages, fids = check(old, new, inputs)
+    stages = check(old, new, inputs)
+    # Any state B has is left over from an earlier attempt: B is not
+    # loaded. B's dir is allocated first: its name is the key A's
+    # documents are re-keyed to.
+    stale = vault.file_state_dir(new, create=False)
+    if stale is not None:
+        shutil.rmtree(stale)
+    b_dir = vault.file_state_dir(new)
+    fids = successor_file_ids(_published_fids(stages),
+                              vault.file_key(stages.parent),
+                              vault.file_key(b_dir))
     r = _Rekey(fids, old, new, Path(old).stem, Path(new).stem)
     tmp = vault.vault_dir() / f".replace-{uuid.uuid4().hex}"
     try:
         _carry(stages, tmp, r)
-        # Any state B has is left over from an earlier attempt: B is not
-        # loaded.
-        stale = vault.file_state_dir(new, create=False)
-        if stale is not None:
-            shutil.rmtree(stale)
-        b_dir = vault.file_state_dir(new)
         os.replace(tmp, b_dir / vault.PRIOR)
+    except BaseException:
+        shutil.rmtree(b_dir, ignore_errors=True)
+        raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     m = b_dir / (MARKER + ".tmp")

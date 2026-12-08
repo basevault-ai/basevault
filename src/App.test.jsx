@@ -289,11 +289,8 @@ describe("App — run history list", () => {
 
   // Bar fill width = round(done / total * 100). Issue #209
   // pinned this as the source of truth for both the bar and the chip
-  // text — they're the same fraction stated two ways. `bar_position`
-  // (computed by the python tracker) is now only a fallback for the
-  // pre-tick window where `total === 0`; once total lands, the
-  // rust-derived leaf count drives both. Wall-clock progression
-  // between ticks does not advance the fill.
+  // text — they're the same fraction stated two ways. Wall-clock
+  // progression between ticks does not advance the fill.
   it("bar fill width = done / total", async () => {
     const FAKE_NOW = Date.parse("2026-04-29T12:00:30Z");
     const realNow = Date.now;
@@ -313,9 +310,6 @@ describe("App — run history list", () => {
               stage: "insights",
               completed: 25,
               total: 50,
-              // bar_position carried in the payload but no longer
-              // drives pct — the fill comes from completed/total.
-              bar_position: 0.42,
               eta_seconds: 60,
             },
           },
@@ -399,9 +393,8 @@ describe("App — attaching to an active run", () => {
     expect(screen.getByText(/Extracting facts/)).toBeTruthy();
     // Counts ("X% completed (N / M estimated tasks)") sit on their
     // own DOM node (.progress-counts). pct and the call ratio share
-    // a denominator: bar_position is `completed / total` on the
-    // runner side, so the parens reading is the same fact stated
-    // two ways. The denominator is the runner's est_calls sum (a
+    // a denominator: pct is `completed / total`, so the parens
+    // reading is the same fact stated two ways. The denominator is the runner's est_calls sum (a
     // moving target — refines as stages register / re-estimate /
     // halve), so the label reads "estimated tasks" to make that
     // explicit.
@@ -469,13 +462,8 @@ describe("App — attaching to an active run", () => {
             completed: 55,
             total: 130,
             in_flight_calls: 4,
-            // bar_position no longer drives pct (issue #209) — pct
-            // derives from completed/total to keep bar and chip
-            // agreeing by construction. 55/130 ≈ 42%.
-            bar_position: 0.42,
+            // pct derives from completed/total: 55/130 ≈ 42%.
             eta_seconds: 220,
-            stage_eta_seconds: 70,
-            elapsed_in_stage: 30,
           },
           provider: "tinfoil",
         },
@@ -625,12 +613,6 @@ describe("App — attaching to an active run", () => {
                 completed: c.completed,
                 total: c.total,
                 retries: c.retries,
-                // Set bar_position to a deliberately-wrong value to
-                // prove pct doesn't sneak back in from this field
-                // when total > 0. If a regression makes bar_position
-                // drive pct again, the assertion below will fail
-                // (0.123 → 12%, none of the chip Y/Z values match).
-                bar_position: 0.123,
               },
             },
           ],
@@ -665,7 +647,6 @@ describe("App — attaching to an active run", () => {
               stage: "extract",
               completed: 17,
               total: 60,
-              bar_position: 0.999, // adversarial
             },
           },
         ],
@@ -675,8 +656,7 @@ describe("App — attaching to an active run", () => {
       const { pct } = parseChip(counts.textContent);
       const fillPct = parseFloat(fill.style.width);
       expect(fillPct).toBe(pct);
-      // Sanity: 17/60 = 28.33% → 28%. NOT 99% (what bar_position
-      // would have produced pre-fix).
+      // Sanity: 17/60 = 28.33% → 28%.
       expect(pct).toBe(28);
     });
   });
@@ -748,7 +728,6 @@ describe("App — attaching to an active run", () => {
             stage: "extract",
             completed: 1,
             total: 100,
-            bar_position: 0.05,
             eta_seconds: 356,
           },
         },
@@ -778,7 +757,6 @@ describe("App — attaching to an active run", () => {
             completed: 50,
             total: 130,
             in_flight_calls: 5,
-            bar_position: 0.32,
             eta_seconds: 220,
           },
         },
@@ -2041,6 +2019,66 @@ describe("App — auto-expand-while-ingesting is keyed by full path", () => {
   });
 });
 
+describe("App — a second file with the same name", () => {
+  it("is cited and opened under its own name, never its internal key", async () => {
+    const handlers = {};
+    vi.mocked(listen).mockImplementation(async (evt, fn) => {
+      handlers[evt] = fn;
+      return () => {};
+    });
+    await renderApp({
+      runs: [],
+      config: { vault_files: ["/x/a/ledger.md", "/x/b/ledger.md"] },
+      override: (cmd) => {
+        if (cmd === "list_vault_inputs")
+          return [
+            { source_path: "/x/a/ledger.md", name: "ledger.md",
+              file_key: "file-ledger.md", ready: true },
+            { source_path: "/x/b/ledger.md", name: "ledger.md",
+              file_key: "file-ledger (2).md", ready: true },
+          ];
+        if (cmd === "list_source_tree" || cmd === "list_vault_input_sections")
+          return [];
+        if (cmd === "chatbot_list_runs")
+          return [{ run_id: "set:vault", label: "Vault - everything", bound: true }];
+        return undefined;
+      },
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-input-path="/x/b/ledger.md"]')).toBeTruthy());
+    {
+      const pill = screen.queryByTestId("chatbot-helper-pill");
+      if (pill) await userEvent.click(pill);
+    }
+    await waitFor(() => expect(handlers["chatbot-event"]).toBeTruthy());
+    act(() => {
+      handlers["chatbot-event"]({
+        payload: { event: "chatbot_bound", run: "set:vault" },
+      });
+    });
+    await userEvent.type(screen.getByTestId("chatbot-helper-input"), "the mixer?");
+    await userEvent.click(screen.getByTestId("chatbot-helper-send"));
+    act(() => {
+      handlers["chatbot-event"]({ payload: { event: "chatbot_chunk", delta: "See [1]" } });
+    });
+    act(() => {
+      handlers["chatbot-event"]({
+        payload: {
+          event: "chatbot_done",
+          resources: [{ index: 1, kind: "chunk", record_id: "ledger (2).md@0" }],
+        },
+      });
+    });
+    const openBtn = await screen.findByTestId("chatbot-helper-resource-open-1");
+    await waitFor(() =>
+      expect(openBtn.textContent.replace(/\u00a0/g, " ")).toContain("chunk · ledger.md@0"));
+    await userEvent.click(openBtn);
+    await waitFor(() =>
+      expect(document.querySelector(".md-pane-header .pane-title")?.textContent)
+        .toBe("ledger.md"));
+  });
+});
+
 describe("App — run tree surfaces 0-inputs file sizes", () => {
   // The Rust list_run_tree attaches `size_bytes` only to leaves under
   // 0-inputs/. The React TreeNode must render that as a `.tree-size`
@@ -2753,15 +2791,12 @@ describe("normalizeNavRelPath", () => {
 });
 
 describe("resourceNavTarget", () => {
-  // record_id formats are minted by the embeddings stage. fact/pattern
-  // anchors are NOT positional (type-scoped in the rendered markdown),
-  // so the deterministic target leaves anchor "" + carries topic/idx
-  // for resolveCitation to upgrade. chunk DOES carry a positional
-  // anchor: its source char-offset (`<file>@<offset>`), surfaced as
-  // the same `offset-<N>` scheme the input view uses for fact-evidence
-  // back-links, so a chunk citation scrolls to the grounded passage
-  // instead of the file top. insight/action anchors are positional
-  // and final here.
+  // record_id formats are minted by the embeddings stage. Their index
+  // never becomes an anchor for fact/pattern/insight/action (only the
+  // item's id does, in resolveCitation), so those leave anchor "".
+  // chunk DOES carry a positional anchor: its source char-offset
+  // (`<file>@<offset>`), surfaced as the same `offset-<N>` scheme the
+  // input view uses for fact-evidence back-links.
   it("maps a chunk id to the input file at its source char-offset", () => {
     expect(resourceNavTarget("chunk", "notes.txt@1024")).toEqual({
       relPath: "0-inputs/notes.txt",
@@ -2779,28 +2814,26 @@ describe("resourceNavTarget", () => {
 
   it("maps fact / pattern ids to the topic file, anchor deferred", () => {
     expect(resourceNavTarget("fact", "work:0")).toEqual({
-      relPath: "1-facts/work", anchor: "", topic: "work", idx: 0,
+      relPath: "1-facts/work", anchor: "", topic: "work",
     });
     expect(resourceNavTarget("pattern", "health:4")).toEqual({
-      relPath: "3-patterns/health", anchor: "", topic: "health", idx: 4,
+      relPath: "3-patterns/health", anchor: "", topic: "health",
     });
   });
 
-  it("maps insight ids (scope:idx) with the cross_domain slug fix", () => {
+  it("maps insight / action ids to their page head, never a positional anchor", () => {
     expect(resourceNavTarget("insight", "cross_domain:0")).toEqual({
-      relPath: "4-insights", anchor: "cross-domain-1",
-      scope: "cross_domain", idx: 0,
+      relPath: "4-insights", anchor: "",
     });
     expect(resourceNavTarget("insight", "critical:2")).toEqual({
-      relPath: "4-insights", anchor: "critical-3",
-      scope: "critical", idx: 2,
+      relPath: "4-insights", anchor: "",
+    });
+    expect(resourceNavTarget("action", "3")).toEqual({
+      relPath: "5-actions", anchor: "",
     });
   });
 
-  it("maps action / entity ids", () => {
-    expect(resourceNavTarget("action", "3")).toEqual({
-      relPath: "5-actions", anchor: "action-4", idx: 3,
-    });
+  it("maps entity ids", () => {
     expect(resourceNavTarget("entity", "alice-smith")).toEqual({
       relPath: "2-entities/alice-smith", anchor: "",
     });
@@ -2819,7 +2852,7 @@ describe("resourceNavTarget", () => {
 
   it("tolerates a topic that itself contains a colon (rsplit on last)", () => {
     expect(resourceNavTarget("fact", "a:b:7")).toEqual({
-      relPath: "1-facts/a:b", anchor: "", topic: "a:b", idx: 7,
+      relPath: "1-facts/a:b", anchor: "", topic: "a:b",
     });
   });
 
@@ -2843,56 +2876,94 @@ describe("resolveCitation", () => {
   // resolver's fetch cache is module-scoped + keyed by (runId, kind,
   // topic), immutable per run by design, so collisions would mask the
   // per-test mock.
-  it("upgrades a fact to the real type-scoped anchor + a titled label", async () => {
-    const facts = [
+  it("an id-less fact opens its page head in every source, never a row picked by index", async () => {
+    // The run's topic list puts a different fact at index 2 than the one
+    // cited, so an index lookup would land on (and label) the wrong row.
+    const invoke = vi.fn().mockResolvedValue([
       { item_type: "emotion", summary: "felt uneasy" },
       { item_type: "decision", summary: "chose to leave" },
       { item_type: "emotion", summary: "relief afterwards" },
-    ];
-    const invoke = vi.fn().mockResolvedValue(facts);
-    const r = await resolveCitation("run-fact", "fact", "work:2", invoke);
-    expect(invoke).toHaveBeenCalledWith("read_run_facts_for_topic", {
-      runId: "run-fact", topic: "work",
-    });
-    // facts[2] is the 2nd "emotion" → emotion-2, NOT fact-3.
-    expect(r).toEqual({
-      relPath: "1-facts/work",
-      anchor: "emotion-2",
-      label: "fact · work · relief afterwards",
-    });
+    ]);
+    for (const source of ["run-fact", "set:vault", "file:file-notes.txt"]) {
+      expect(await resolveCitation(source, "fact", "work:2", invoke))
+        .toEqual({ relPath: "1-facts/work", anchor: "", label: "fact · work:2" });
+    }
+    expect(invoke).not.toHaveBeenCalled();
   });
 
-  it("upgrades a pattern with the kind-slug counter scheme", async () => {
-    const pats = [
-      { kind: "Recurring Theme", name: "overwork" },
-      { kind: "Recurring Theme", name: "burnout cycle" },
+  // Stage data whose positions disagree with the cited record_ids: an
+  // index lookup would land on, and label, a different item.
+  const shuffledRun = (cmd) => {
+    if (cmd === "read_source_patterns_for_topic")
+      return Promise.resolve([
+        { id: "pattern-b", name: "burnout cycle" },
+        { id: "pattern-a", name: "overwork" },
+      ]);
+    if (cmd === "read_source_insights")
+      return Promise.resolve({
+        cross_domain: [{ id: "insight-x", name: "sleep and work" }],
+        critical: [{ id: "insight-c2", name: "second" }, { id: "insight-c1", name: "core tension" }],
+      });
+    if (cmd === "read_source_actions")
+      return Promise.resolve({ actions: [
+        { id: "action-2", recommendation: "rest" },
+        { id: "action-1", recommendation: "ship it" },
+      ] });
+    if (cmd === "read_run_entities")
+      return Promise.resolve({
+        subject: "e1",
+        entities: [{ canonical_id: "e1", canonical_name: "Alice" }],
+        relations: [],
+      });
+    return Promise.resolve(null);
+  };
+
+  it("a pattern, insight or action with its id lands on that id and is labelled with its page number, in any source", async () => {
+    // Insight numbers run on from cross-domain into critical.
+    const cases = [
+      ["pattern", "work:0", "pattern-a", "3-patterns/work", "Work pattern 2 · overwork"],
+      ["insight", "critical:0", "insight-c1", "4-insights", "Insight 3 · core tension"],
+      ["insight", "cross_domain:0", "insight-x", "4-insights", "Insight 1 · sleep and work"],
+      ["action", "0", "action-1", "5-actions", "Action 2 · ship it"],
     ];
-    const invoke = vi.fn().mockResolvedValue(pats);
-    const r = await resolveCitation("run-fact", "pattern", "work:1", invoke);
-    expect(r.anchor).toBe("recurring-theme-2");
-    expect(r.label).toBe("pattern · work · burnout cycle");
+    for (const [kind, rid, id, relPath, label] of cases) {
+      for (const source of ["set:vault", "file:file-notes.txt", `run-id-${kind}-${id}`]) {
+        const invoke = vi.fn(shuffledRun);
+        expect(await resolveCitation(source, kind, rid, invoke, id))
+          .toEqual({ relPath, anchor: id, label });
+        expect(invoke.mock.calls[0][1].source).toBe(source);
+      }
+    }
   });
 
-  it("labels insight/action/entity from their run data, anchor unchanged", async () => {
-    const invoke = vi.fn((cmd) => {
-      if (cmd === "read_run_insights")
-        return Promise.resolve({ critical: [{ name: "core tension" }] });
-      if (cmd === "read_run_actions")
-        return Promise.resolve({ actions: [{}, {}, {}, { recommendation: "ship it" }] });
-      if (cmd === "read_run_entities")
-        return Promise.resolve({
-          subject: "e1",
-          entities: [{ canonical_id: "e1", canonical_name: "Alice" }],
-          relations: [],
-        });
-      return Promise.resolve(null);
-    });
-    expect(await resolveCitation("r", "insight", "critical:0", invoke))
-      .toEqual({ relPath: "4-insights", anchor: "critical-1",
-        label: "insight · core tension" });
-    expect(await resolveCitation("r", "action", "3", invoke))
-      .toEqual({ relPath: "5-actions", anchor: "action-4",
-        label: "action · ship it" });
+  it("an id missing from the page keeps the record label; a set re-reads, a run reads once", async () => {
+    const invoke = vi.fn(shuffledRun);
+    expect(await resolveCitation("set:vault", "action", "0", invoke, "action-gone"))
+      .toEqual({ relPath: "5-actions", anchor: "action-gone", label: "action · 0" });
+    await resolveCitation("set:vault", "action", "0", invoke, "action-1");
+    expect(invoke).toHaveBeenCalledTimes(2);
+    const runInvoke = vi.fn(shuffledRun);
+    await resolveCitation("run-once", "action", "0", runInvoke, "action-1");
+    await resolveCitation("run-once", "action", "0", runInvoke, "action-2");
+    expect(runInvoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("an id-less pattern, insight or action opens its page head, never a row picked by index", async () => {
+    const cases = [
+      ["pattern", "work:0", "3-patterns/work"],
+      ["insight", "critical:0", "4-insights"],
+      ["action", "0", "5-actions"],
+    ];
+    for (const [kind, rid, relPath] of cases) {
+      const invoke = vi.fn(shuffledRun);
+      expect(await resolveCitation(`run-noid-${kind}`, kind, rid, invoke))
+        .toEqual({ relPath, anchor: "", label: `${kind} · ${rid}` });
+      expect(invoke).not.toHaveBeenCalled();
+    }
+  });
+
+  it("labels an entity from its run data", async () => {
+    const invoke = vi.fn(shuffledRun);
     expect(await resolveCitation("r", "entity", "e1", invoke))
       .toEqual({ relPath: "2-entities/e1", anchor: "",
         label: "entity · Alice" });
@@ -2912,6 +2983,30 @@ describe("resolveCitation", () => {
     expect(r).toEqual({
       relPath: "1-facts/work", anchor: "", label: "fact · work:5",
     });
+  });
+
+  it("a fact with its id lands on the row with that id, labelled with its number in the page's order", async () => {
+    // The page lists facts newest first, undated last; a repeated id is
+    // numbered (and scrolled to) at its first row there, not in the file.
+    const facts = [
+      { id: "fact-aaa", occurred_at: "2025-01-01", summary: "old" },
+      { id: "fact-bbb", occurred_at: "2025-03-01", summary: "mid" },
+      { id: "fact-ccc", summary: "undated" },
+      { id: "fact-bbb", occurred_at: "2025-06-01", summary: "newest copy" },
+    ];
+    const reads = (cmd) => Promise.resolve(cmd === "read_source_facts_for_topic" ? facts : null);
+    const cases = [
+      ["fact-bbb", "Work fact 1 · newest copy"],
+      ["fact-aaa", "Work fact 3 · old"],
+      ["fact-ccc", "Work fact 4 · undated"],
+      ["fact-zzz", "fact · work:0"],
+    ];
+    for (const [id, label] of cases) {
+      for (const source of ["set:vault", "file:file-notes.txt", `run-fact-${id}`]) {
+        expect(await resolveCitation(source, "fact", "work:0", vi.fn(reads), id))
+          .toEqual({ relPath: "1-facts/work", anchor: id, label });
+      }
+    }
   });
 
   it("returns null for a malformed id and a file label with no run", async () => {
@@ -3011,6 +3106,131 @@ describe("App — chat chunk citation anchors the grounded passage (#536)", () =
     // The header before the passage is NOT inside the highlight.
     const mark = document.querySelector("mark.cited-chunk#offset-13");
     expect(mark.textContent).not.toContain("HEADER LINE");
+  });
+
+  it("a fact citation lands on and highlights the row carrying its fact id, not the row at its record index", async () => {
+    const handlers = {};
+    vi.mocked(listen).mockImplementation(async (evt, fn) => {
+      handlers[evt] = fn;
+      return () => {};
+    });
+    // The record id work:0 would name the FIRST row; the cited fact is the second.
+    const facts = [
+      { type: "event", summary: "Paid the oven repair", id: "fact-aaa" },
+      { type: "event", summary: "Refunded the March invoice", id: "fact-bbb" },
+    ];
+    await renderApp({
+      runs: [run],
+      override: (cmd, args) => {
+        if (cmd === "list_run_tree") return [];
+        if (cmd === "read_run_facts") return [];
+        if (cmd === "read_source_facts_for_topic" && args.topic === "work") return facts;
+        if (cmd === "chatbot_list_runs") return [
+          { run_id: run.run_id, label: "notes", store_path: "/p", bound: true },
+        ];
+        return undefined;
+      },
+    });
+
+    await userEvent.click(document.querySelector(`[data-run-id="${run.run_id}"]`));
+    {
+      const pill = screen.queryByTestId("chatbot-helper-pill");
+      if (pill) await userEvent.click(pill);
+    }
+    await waitFor(() => expect(handlers["chatbot-event"]).toBeTruthy());
+    act(() => {
+      handlers["chatbot-event"]({ payload: { event: "chatbot_bound", run: run.run_id } });
+    });
+    await userEvent.type(screen.getByTestId("chatbot-helper-input"), "the refund?");
+    await userEvent.click(screen.getByTestId("chatbot-helper-send"));
+    act(() => {
+      handlers["chatbot-event"]({ payload: { event: "chatbot_chunk", delta: "Per [1]" } });
+    });
+    act(() => {
+      handlers["chatbot-event"]({
+        payload: {
+          event: "chatbot_done",
+          resources: [{ index: 1, kind: "fact", record_id: "work:0", fact_id: "fact-bbb" }],
+        },
+      });
+    });
+
+    await userEvent.click(await screen.findByTestId("chatbot-helper-resource-open-1"));
+
+    await waitFor(() => {
+      const row = document.querySelector('[data-item-id="fact-bbb"]');
+      expect(row).toBeTruthy();
+      expect(row.classList.contains("transient-highlight")).toBe(true);
+    });
+    expect(document.querySelector('[data-item-id="fact-aaa"]').classList
+      .contains("transient-highlight")).toBe(false);
+
+    // Clicking the SAME citation again (after scrolling away) jumps
+    // again, without adding a history entry.
+    const row = document.querySelector('[data-item-id="fact-bbb"]');
+    row.classList.remove("transient-highlight");
+    await userEvent.click(screen.getByTestId("chatbot-helper-resource-open-1"));
+    await waitFor(() =>
+      expect(row.classList.contains("transient-highlight")).toBe(true));
+    expect(document.querySelector(".md-nav-btn[aria-label=\"Back\"]").disabled).toBe(true);
+  });
+
+  it("an action citation lands on and highlights the row carrying its action id, not the row at its record index", async () => {
+    const handlers = {};
+    vi.mocked(listen).mockImplementation(async (evt, fn) => {
+      handlers[evt] = fn;
+      return () => {};
+    });
+    // The record id 0 would name the FIRST action; the cited one is the second.
+    const actions = { actions: [
+      { recommendation: "Rest more", id: "action-aaa", source_insights: [] },
+      { recommendation: "Ship the draft", id: "action-bbb", source_insights: [] },
+    ] };
+    await renderApp({
+      runs: [run],
+      override: (cmd) => {
+        if (cmd === "list_run_tree") return [];
+        if (cmd === "read_run_facts") return [];
+        if (cmd === "read_source_actions" || cmd === "read_run_actions") return actions;
+        if (cmd === "chatbot_list_runs") return [
+          { run_id: run.run_id, label: "notes", store_path: "/p", bound: true },
+        ];
+        return undefined;
+      },
+    });
+
+    await userEvent.click(document.querySelector(`[data-run-id="${run.run_id}"]`));
+    {
+      const pill = screen.queryByTestId("chatbot-helper-pill");
+      if (pill) await userEvent.click(pill);
+    }
+    await waitFor(() => expect(handlers["chatbot-event"]).toBeTruthy());
+    act(() => {
+      handlers["chatbot-event"]({ payload: { event: "chatbot_bound", run: run.run_id } });
+    });
+    await userEvent.type(screen.getByTestId("chatbot-helper-input"), "what next?");
+    await userEvent.click(screen.getByTestId("chatbot-helper-send"));
+    act(() => {
+      handlers["chatbot-event"]({ payload: { event: "chatbot_chunk", delta: "Per [1]" } });
+    });
+    act(() => {
+      handlers["chatbot-event"]({
+        payload: {
+          event: "chatbot_done",
+          resources: [{ index: 1, kind: "action", record_id: "0", action_id: "action-bbb" }],
+        },
+      });
+    });
+
+    await userEvent.click(await screen.findByTestId("chatbot-helper-resource-open-1"));
+
+    await waitFor(() => {
+      const row = document.querySelector('[data-item-id="action-bbb"]');
+      expect(row).toBeTruthy();
+      expect(row.classList.contains("transient-highlight")).toBe(true);
+    });
+    expect(document.querySelector('[data-item-id="action-aaa"]').classList
+      .contains("transient-highlight")).toBe(false);
   });
 
   it("cross-run: a chunk citation switches to the bound run AND lands the file populated (not empty)", async () => {
@@ -8514,47 +8734,44 @@ describe("App — empty-vault expectations", () => {
   });
 });
 
-// ── First-file readiness beats, end to end ──────────────────────────
-// The unit tests pin the beat COPY and the suggestion GENERATOR; these
-// pin the wiring between them — VaultPane derives the tier from what it
-// already fetched, App forwards it, the chat panel says it. A break
-// anywhere in that chain shows up here as a missing beat.
-describe("App — first-file readiness reaches the chat panel", () => {
-  // A vault with one fast-ingested file and, optionally, a published
-  // consolidated layer.
-  // `promoted` is whether the consolidation has been PROMOTED (the
-  // backend's export source is then `set:vault`); `consolidated` is what
-  // the vault tree shows, which also includes an in-flight overlay.
-  function vaultStub({
-    consolidated = [],
-    promoted = consolidated.length > 0,
-    entities = null,
-  } = {}) {
-    const source = promoted ? "set:vault" : "file:file-notes.md";
+// ── Readiness message and example chips, end to end ─────────────────
+// The unit tests pin the COPY and the chip PICKING; these pin the wiring:
+// the chat panel reports its source, App reads what that source can
+// search, and the panel says it and offers chips for it.
+describe("App — what the chat's source can search reaches the chat panel", () => {
+  const NOTHING = { text: false, facts: false, entities: false, synthesis: false, topic: null };
+  const TEXT = { ...NOTHING, text: true };
+  const FACTS = { ...TEXT, facts: true, topic: "logistics" };
+  const ALL = { ...FACTS, entities: true, patterns: true, synthesis: true };
+  const BOB = {
+    entities: [{
+      canonical_name: "Bob Baker", entity_type: "person",
+      mention_count: 12, topics: [],
+    }],
+  };
+  // The chat source list with `bound` as the default (marked) row.
+  function chatRows(bound = "set:vault") {
+    return ["set:vault", "file:file-notes.md"].map((run_id) => ({
+      run_id, label: run_id, store_path: "/s", bound: run_id === bound,
+      created_at: "", short_id: "",
+    }));
+  }
+  // One vault file; `availability` per source, `entities` for any source.
+  function vaultStub({ availability = { "set:vault": TEXT }, entities = null, bound } = {}) {
     return (cmd, args) => {
       if (cmd === "list_vault_inputs")
         return [{
           source_path: "/u/notes.md", ready: true, file_key: "file-notes.md",
         }];
-      if (cmd === "list_source_tree")
-        return args?.source === "set:vault" ? consolidated : [];
-      if (cmd === "vault_export_source") return source;
-      if (cmd === "chatbot_list_runs") return [chatRow(source)];
+      if (cmd === "chatbot_list_runs") return chatRows(bound);
       // A cold host: the next send binds the list's marked row.
       if (cmd === "chatbot_applied_binding")
         return { live: false, announced: false, run: null };
+      if (cmd === "source_availability") return availability[args?.source] ?? NOTHING;
       if (cmd === "read_source_entities") return entities;
       return undefined;
     };
   }
-  // The chat source list with `source` as the default (bound) row.
-  function chatRow(source) {
-    return {
-      run_id: source, label: source, store_path: "/s", bound: true,
-      created_at: "", short_id: "",
-    };
-  }
-  // Capture the listeners a test drives by hand.
   function captureListeners() {
     const h = {};
     vi.mocked(listen).mockImplementation(async (evt, fn) => {
@@ -8563,313 +8780,150 @@ describe("App — first-file readiness reaches the chat panel", () => {
     });
     return h;
   }
+  const chips = () => screen.queryByTestId("chatbot-helper-suggestions")?.textContent ?? "";
+  const CONFIG = { vault_files: ["/u/notes.md"], mode: "local" };
 
-  const NODE = { rel_path: "1-facts", name: "Facts", children: [] };
-
-  it("fast tier: the panel opens and scopes the claim to the file's text", async () => {
-    await renderApp({
-      config: { vault_files: ["/u/notes.md"], mode: "local" },
-      override: vaultStub(),
-    });
+  it("text: names the file, claims text only, offers the generic question", async () => {
+    await renderApp({ config: CONFIG, override: vaultStub() });
     const beat = await screen.findByTestId("chatbot-helper-beat-fast");
-    // Named with the SAME display convention as the tree row
-    // (`displayBasename` drops the normalized `.md`), so the beat and
-    // the file the user is watching fill in agree on what it's called.
+    // Named as the tree row names it (`displayBasename` drops `.md`).
     expect(beat.textContent).toContain("notes is ready.");
+    await waitFor(() => expect(chips()).toContain("What is the data in my vault about?"));
+    expect(chips()).not.toContain("What do I know about");
+    // Entities are read only when the source has them.
+    expect(invoke).not.toHaveBeenCalledWith("read_source_entities", expect.anything());
   });
 
-  it("full tier: a published consolidated layer upgrades the beat", async () => {
+  it("facts: says they are searchable and offers their top topic", async () => {
     await renderApp({
-      config: { vault_files: ["/u/notes.md"], mode: "local" },
-      override: vaultStub({ consolidated: [NODE] }),
+      config: CONFIG,
+      override: vaultStub({ availability: { "set:vault": FACTS }, entities: BOB }),
     });
-    const beat = await screen.findByTestId("chatbot-helper-beat-full");
-    expect(beat.textContent).toContain("Facts, entities and patterns");
-    expect(screen.queryByTestId("chatbot-helper-beat-fast")).toBeNull();
+    const beat = await screen.findByTestId("chatbot-helper-beat-processed");
+    expect(beat.textContent).toContain("Facts are ready.");
+    await waitFor(() => expect(chips()).toContain("What does my data say about logistics?"));
+    // The vault holds no entities yet: no name is offered.
+    expect(chips()).not.toContain("Bob Baker");
   });
 
-  it("suggests nothing while only the fast layer exists (grounded-and-late)", async () => {
-    // A fast ingest publishes text, not entities — read_source_entities
-    // comes back empty, so the composer stays unscaffolded rather than
-    // offering a question the vault can't answer yet.
+  it("everything: the full message and a top entity", async () => {
     await renderApp({
-      config: { vault_files: ["/u/notes.md"], mode: "local" },
-      override: vaultStub({ entities: null }),
+      config: CONFIG,
+      override: vaultStub({ availability: { "set:vault": ALL }, entities: BOB }),
+    });
+    await screen.findByTestId("chatbot-helper-beat-full");
+    await waitFor(() => expect(chips()).toContain("What do I know about Bob Baker?"));
+    expect(invoke).toHaveBeenCalledWith("read_source_entities", { source: "set:vault" });
+  });
+
+  it("reads for the source the chat answers from: a file picked by hand", async () => {
+    await renderApp({
+      config: CONFIG,
+      override: vaultStub({
+        bound: "file:file-notes.md",
+        availability: { "set:vault": ALL, "file:file-notes.md": TEXT },
+        entities: BOB,
+      }),
     });
     await screen.findByTestId("chatbot-helper-beat-fast");
+    await waitFor(() => expect(chips()).toContain("What is notes.md about?"));
+    expect(chips()).not.toContain("Bob Baker");
+    expect(invoke).toHaveBeenCalledWith("source_availability", { source: "file:file-notes.md" });
+  });
+
+  it("re-reads when a job completes, and drops what the source no longer holds", async () => {
+    const on = captureListeners();
+    let availability = { "set:vault": ALL };
+    let entities = BOB;
+    let jobs = [{ run_id: "2026-11-01T00-00-00Z-aaaa", job_kind: "pipeline", status: "completed" }];
+    await renderApp({
+      config: CONFIG,
+      override: (cmd, args) => {
+        if (cmd === "list_runs") return jobs;
+        return vaultStub({ availability, entities })(cmd, args);
+      },
+    });
+    await waitFor(() => expect(chips()).toContain("Bob Baker"));
+
+    // A rebuild completes under the same source: Bob is gone, Carol is in.
+    entities = { entities: [{ ...BOB.entities[0], canonical_name: "Carol Diaz" }] };
+    jobs = [...jobs, { run_id: "2026-11-02T00-00-00Z-bbbb", job_kind: "pipeline", status: "completed" }];
+    await act(async () => {
+      on["pipeline-progress"]({ payload: {} });
+    });
+    await waitFor(() => expect(chips()).toContain("Carol Diaz"));
+    expect(chips()).not.toContain("Bob Baker");
+
+    // The read fails outright after the next job: nothing stale stays up.
+    availability = null;
+    jobs = [...jobs, { run_id: "2026-11-03T00-00-00Z-cccc", job_kind: "pipeline", status: "completed" }];
+    await act(async () => {
+      on["pipeline-progress"]({ payload: {} });
+    });
+    await waitFor(() => expect(screen.queryByTestId("chatbot-helper-suggestions")).toBeNull());
+  });
+
+  it("re-reads once a Remove finishes: a removed file's text is not offered", async () => {
+    let availability = { "set:vault": TEXT };
+    await renderApp({
+      config: CONFIG,
+      override: (cmd, args) => {
+        // The cascade takes the file's records out; no job completes.
+        if (cmd === "delete_ingested_file") availability = {};
+        return vaultStub({ availability })(cmd, args);
+      },
+    });
+    await waitFor(() => expect(chips()).toContain("What is the data in my vault about?"));
+    const row = await waitFor(() => {
+      const r = document.querySelector('.input-row[data-input-path$="/notes.md"]');
+      expect(r).toBeTruthy();
+      return r;
+    });
+    fireEvent.contextMenu(row);
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Remove" }));
+    await userEvent.click(screen.getByRole("button", { name: "Yes, remove" }));
+    await screen.findByTestId("chatbot-helper-beat-generic");
     expect(screen.queryByTestId("chatbot-helper-suggestions")).toBeNull();
   });
 
-  it("suggests grounded questions once entities are published", async () => {
-    await renderApp({
-      config: { vault_files: ["/u/notes.md"], mode: "local" },
-      override: vaultStub({
-        consolidated: [NODE],
-        entities: {
-          entities: [
-            {
-              canonical_name: "Bob Baker", entity_type: "person",
-              mention_count: 12, topics: ["housing"],
-            },
-          ],
-        },
-      }),
-    });
-    const chips = await screen.findByTestId("chatbot-helper-suggestions");
-    expect(chips.textContent).toContain("What do I know about Bob Baker?");
-    expect(chips.textContent).toContain("What does my data say about housing?");
-  });
-
   it("retries the entities read until the stage publishes, then settles", async () => {
-    // `refreshTick` fires on every pipeline-progress event. A null doc
-    // means extraction hasn't published yet, so a later tick must retry
-    // — but once a real doc lands, that source is settled even if it
-    // yields no questions, or a long run re-reads a large JSON forever.
     let progressHandler = null;
     vi.mocked(listen).mockImplementation(async (evt, fn) => {
       if (evt === "pipeline-progress") progressHandler = fn;
       return () => {};
     });
-    let entities = null; // stage not published yet
+    let entities = null; // listed as available, doc not readable yet
     await renderApp({
-      config: { vault_files: ["/u/notes.md"], mode: "local" },
+      config: CONFIG,
       override: (cmd, args) => {
         if (cmd === "read_source_entities") return entities;
-        return vaultStub({ consolidated: [NODE] })(cmd, args);
+        return vaultStub({ availability: { "set:vault": ALL } })(cmd, args);
       },
     });
     await waitFor(() => expect(progressHandler).toBeTruthy());
     const reads = () =>
-      vi.mocked(invoke).mock.calls.filter((c) => c[0] === "read_source_entities")
-        .length;
+      vi.mocked(invoke).mock.calls.filter((c) => c[0] === "read_source_entities").length;
     await waitFor(() => expect(reads()).toBeGreaterThan(0));
-
-    // Still unpublished: a tick retries rather than giving up.
+    // The message and the other chips don't wait for the entities.
+    await screen.findByTestId("chatbot-helper-beat-full");
+    await waitFor(() => expect(chips()).toContain("What does my data say about logistics?"));
+    expect(chips()).not.toContain("Bob Baker");
     const before = reads();
     await act(async () => {
       progressHandler({ payload: {} });
     });
     await waitFor(() => expect(reads()).toBeGreaterThan(before));
 
-    // Published, but too thin to ground a question — still settles.
-    entities = { entities: [{ canonical_name: "X", entity_type: "person", mention_count: 1 }] };
+    entities = BOB;
     await act(async () => {
       progressHandler({ payload: {} });
     });
-    await waitFor(() => expect(reads()).toBeGreaterThan(before + 1));
+    await waitFor(() => expect(chips()).toContain("Bob Baker"));
     const settled = reads();
     await act(async () => {
       progressHandler({ payload: {} });
     });
-    await act(async () => {
-      progressHandler({ payload: {} });
-    });
     expect(reads()).toBe(settled);
-    expect(screen.queryByTestId("chatbot-helper-suggestions")).toBeNull();
-  });
-
-  it("drops chips from the previous corpus when the source switches", async () => {
-    // The chips are grounded in ONE source. When the vault's readable
-    // source changes (single file below the gate → consolidated set, or
-    // one corpus replaced by another), the new source's entities read
-    // can come back null (stage not published) or fail outright. If the
-    // old chips survive that window they are questions about data the
-    // user is no longer looking at — a cross-corpus leak, not a stale
-    // cosmetic. They must clear on the switch and only come back once
-    // the NEW source grounds them.
-    const on = captureListeners();
-    const progressHandler = (p) => on["pipeline-progress"](p);
-    // Rust emits `runs-changed` when a job finishes; the chat re-reads its
-    // source list then, and its default binding follows the vault.
-    const jobFinished = async () => {
-      await act(async () => {
-        on["runs-changed"]?.({ payload: {} });
-        progressHandler({ payload: {} });
-      });
-    };
-    let source = "file:file-notes.md";
-    let entities = {
-      entities: [{
-        canonical_name: "Bob Baker", entity_type: "person",
-        mention_count: 12, topics: ["housing"],
-      }],
-    };
-    await renderApp({
-      config: { vault_files: ["/u/notes.md"], mode: "local" },
-      override: (cmd, args) => {
-        if (cmd === "vault_export_source") return source;
-        if (cmd === "chatbot_list_runs") return [chatRow(source)];
-        if (cmd === "read_source_entities") {
-          if (entities === "boom") throw new Error("read failed");
-          return entities;
-        }
-        return vaultStub()(cmd, args);
-      },
-    });
-    const chips = await screen.findByTestId("chatbot-helper-suggestions");
-    expect(chips.textContent).toContain("Bob Baker");
-
-    // The set consolidates: the readable source switches, and its
-    // entities stage hasn't published yet (null).
-    source = "set:vault";
-    entities = null;
-    await jobFinished();
-    await waitFor(() => {
-      expect(screen.queryByTestId("chatbot-helper-suggestions")).toBeNull();
-    });
-
-    // Same guarantee when the read outright FAILS rather than returning
-    // null — the catch path must not leave the old corpus's chips up.
-    source = "file:file-other.md";
-    entities = "boom";
-    await jobFinished();
-    expect(screen.queryByTestId("chatbot-helper-suggestions")).toBeNull();
-
-    // Grounded again once the NEW source publishes.
-    entities = {
-      entities: [{
-        canonical_name: "Carol Diaz", entity_type: "person",
-        mention_count: 9, topics: ["work"],
-      }],
-    };
-    await jobFinished();
-    const fresh = await screen.findByTestId("chatbot-helper-suggestions");
-    expect(fresh.textContent).toContain("Carol Diaz");
-    expect(fresh.textContent).not.toContain("Bob Baker");
-  });
-
-  it("full tier waits for promotion: an in-flight overlay stays fast, then upgrades", async () => {
-    // The vault tree shows a consolidation's stages as they publish to the
-    // overlay, before the set-wide records are searchable. The beat must
-    // not announce the full layer off that tree.
-    const on = captureListeners();
-    let promoted = false;
-    await renderApp({
-      config: { vault_files: ["/u/notes.md"], mode: "local" },
-      override: (cmd, args) =>
-        vaultStub({ consolidated: [NODE], promoted })(cmd, args),
-    });
-    await screen.findByTestId("chatbot-helper-beat-fast");
-    expect(screen.queryByTestId("chatbot-helper-beat-full")).toBeNull();
-
-    // The consolidation finishes and promotes: now it is searchable.
-    promoted = true;
-    await act(async () => {
-      on["pipeline-progress"]({ payload: {} });
-    });
-    await screen.findByTestId("chatbot-helper-beat-full");
-  });
-
-  it("full tier never appears for an overlay that is then cancelled", async () => {
-    const on = captureListeners();
-    let consolidated = [NODE]; // overlay visible mid-consolidation
-    await renderApp({
-      config: { vault_files: ["/u/notes.md"], mode: "local" },
-      override: (cmd, args) =>
-        vaultStub({ consolidated, promoted: false })(cmd, args),
-    });
-    await screen.findByTestId("chatbot-helper-beat-fast");
-    // Cancel discards the overlay; nothing was ever promoted.
-    consolidated = [];
-    await act(async () => {
-      on["pipeline-progress"]({ payload: {} });
-    });
-    await waitFor(() =>
-      expect(screen.getByTestId("chatbot-helper-beat-fast")).toBeTruthy(),
-    );
-    expect(screen.queryByTestId("chatbot-helper-beat-full")).toBeNull();
-  });
-
-  it("re-reads suggestions when a rebuild republishes under the same source", async () => {
-    // Deleting a member reconsolidates the vault under the SAME
-    // `set:vault` token. The rebuilt entities must replace the old ones,
-    // or the chat keeps suggesting a name the vault no longer holds.
-    const on = captureListeners();
-    let entities = {
-      entities: [{
-        canonical_name: "Bob Baker", entity_type: "person",
-        mention_count: 12, topics: [],
-      }],
-    };
-    let jobs = [{
-      run_id: "2026-11-01T00-00-00Z-aaaa", job_kind: "pipeline",
-      status: "completed",
-    }];
-    await renderApp({
-      config: { vault_files: ["/u/notes.md"], mode: "local" },
-      override: (cmd, args) => {
-        if (cmd === "read_source_entities") return entities;
-        if (cmd === "list_runs") return jobs;
-        return vaultStub({ consolidated: [NODE] })(cmd, args);
-      },
-    });
-    const chips = await screen.findByTestId("chatbot-helper-suggestions");
-    expect(chips.textContent).toContain("Bob Baker");
-
-    // The rebuild completes: a new finished job, and Bob is gone.
-    entities = {
-      entities: [{
-        canonical_name: "Carol Diaz", entity_type: "person",
-        mention_count: 9, topics: [],
-      }],
-    };
-    jobs = [
-      ...jobs,
-      { run_id: "2026-11-02T00-00-00Z-bbbb", job_kind: "pipeline", status: "completed" },
-    ];
-    await act(async () => {
-      on["pipeline-progress"]({ payload: {} });
-    });
-    await waitFor(() =>
-      expect(screen.getByTestId("chatbot-helper-suggestions").textContent)
-        .toContain("Carol Diaz"),
-    );
-    expect(screen.getByTestId("chatbot-helper-suggestions").textContent)
-      .not.toContain("Bob Baker");
-  });
-
-  it("hands the chat questions only for the source they were read from", async () => {
-    // The vault's questions, but the chat is answering from one file: the
-    // chips must not appear, since a click would send vault names there.
-    await renderApp({
-      config: { vault_files: ["/u/notes.md"], mode: "local" },
-      override: (cmd, args) => {
-        if (cmd === "chatbot_list_runs")
-          return [
-            { ...chatRow("set:vault"), bound: false },
-            chatRow("file:file-notes.md"),
-          ];
-        return vaultStub({
-          consolidated: [NODE],
-          entities: {
-            entities: [{
-              canonical_name: "Bob Baker", entity_type: "person",
-              mention_count: 12, topics: [],
-            }],
-          },
-        })(cmd, args);
-      },
-    });
-    await screen.findByTestId("chatbot-helper-beat-full");
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("read_source_entities", {
-        source: "set:vault",
-      }),
-    );
-    expect(screen.queryByTestId("chatbot-helper-suggestions")).toBeNull();
-  });
-
-  it("reads entities from the resolved vault source, not a guessed path", async () => {
-    await renderApp({
-      config: { vault_files: ["/u/notes.md"], mode: "local" },
-      override: vaultStub({ consolidated: [NODE] }),
-    });
-    await screen.findByTestId("chatbot-helper-beat-full");
-    await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("read_source_entities", {
-        source: "set:vault",
-      });
-    });
   });
 });
 

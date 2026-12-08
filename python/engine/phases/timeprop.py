@@ -201,6 +201,35 @@ def _begins_new_file(doc: Document) -> bool:
     return 0 in _inner_file_starts(doc)
 
 
+def timeprop_batches(docs: list[Document]) -> list[list[Document]]:
+    """The splits with text, in order, packed into one batch per timeprop
+    call: a batch ends at `_SPLITS_PER_CALL` splits, at
+    `_BATCH_TOKEN_CAP` tokens, or before a split that opens a bundled
+    inner file (so batches don't straddle files where it's cheap to
+    avoid; correctness still comes from the mid-batch reset marker, not
+    from this alignment). The progress plan counts timeprop's calls
+    with this same function."""
+    from engine.tokens import count_tokens
+
+    batches: list[list[Document]] = []
+    cur: list[Document] = []
+    cur_tokens = 0
+    for d in docs:
+        if not d.content:
+            continue
+        n = count_tokens(d.content)
+        if cur and (len(cur) >= _SPLITS_PER_CALL
+                    or cur_tokens + n > _BATCH_TOKEN_CAP
+                    or _begins_new_file(d)):
+            batches.append(cur)
+            cur, cur_tokens = [], 0
+        cur.append(d)
+        cur_tokens += n
+    if cur:
+        batches.append(cur)
+    return batches
+
+
 def _batch_prompt(docs: list[Document], start: int, carry: str,
                   prior_dates: dict[str, dict] | None = None) -> str:
     from engine.incremental import payload_fence
@@ -382,29 +411,8 @@ class TimePropPhase(Phase):
         # Split dirtiness the splitter handed us (before timeprop).
         splits_diff = self._state.get("splits_diff") or {}
 
-        from engine.tokens import count_tokens
-
-        batches: list[list] = []
-        cur: list = []
-        cur_tokens = 0
-        for d in docs:
-            n = count_tokens(d.content)
-            # Break the batch before a split that opens a bundled inner file
-            # so batches don't straddle files where it's cheap to avoid
-            # (correctness still comes from the mid-batch reset marker, not
-            # from this alignment).
-            if cur and (len(cur) >= _SPLITS_PER_CALL
-                        or cur_tokens + n > _BATCH_TOKEN_CAP
-                        or _begins_new_file(d)):
-                batches.append(cur)
-                cur, cur_tokens = [], 0
-            cur.append(d)
-            cur_tokens += n
-        if cur:
-            batches.append(cur)
-
         c0 = 0
-        for batch in batches:
+        for batch in timeprop_batches(docs):
             rows, carry = self._run_batch(
                 execution_env, batch, c0, carry, prior_dates=prior_dates)
             for j, doc in enumerate(batch):

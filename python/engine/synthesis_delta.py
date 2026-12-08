@@ -121,7 +121,7 @@ def topic_is_affected(items) -> bool:
     """A topic re-synthesizes (patterns/insights/actions) when any of its
     facts changed this run. All-unchanged → the topic carries its prior
     output. (Deleted-only topics — a fact removed with none added/edited —
-    are a known residual: ghosts don't ride ``facts_by_topic``.)"""
+    are a known residual: deleted facts aren't in ``facts_by_topic``.)"""
     return any(is_changed_fact(it) for it in items or ())
 
 

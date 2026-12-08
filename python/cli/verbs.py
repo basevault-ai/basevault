@@ -94,7 +94,7 @@ def _stream_runner(argv: list[str],
         if stage in _FINAL_STAGES:
             final = ev
             continue
-        if stage and stage != last_stage and stage != "estimate_updated":
+        if stage and stage != last_stage:
             last_stage = stage
             print(f"  stage: {stage}", flush=True)
     code = proc.wait()
@@ -245,7 +245,7 @@ def reload_from(file_ref: str, source: str, mode: str | None = None,
         print(f"basevault: no such file: {source}", file=sys.stderr)
         return 2
     from engine import vault
-    if vault.file_state_dir(str(target), create=False) is None:
+    if not vault.file_published(str(target)):
         print(f"basevault: not a loaded file: {file_ref} — use `load` for a "
               f"new file", file=sys.stderr)
         return 2

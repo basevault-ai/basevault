@@ -42,32 +42,16 @@ pub(crate) fn overlay_derived_dynamic_fields(
             prog.insert("eta_seconds".into(), serde_json::Value::Number(n));
         }
     }
-    if let Some(bp) = derived.progress.bar_position {
-        if let Some(n) = serde_json::Number::from_f64(bp) {
-            prog.insert("bar_position".into(), serde_json::Value::Number(n));
-        }
-    }
-    // Surface the latest tick's wall-clock + per-stage timing fields
-    // so the JSX can interpolate `bar_position` over elapsed time
-    // between ticks. Single-call stages don't fan out begin/end events
-    // — the bar would freeze on the last tick's value for the entire
-    // call without the `bar_position_at` anchor + `stage_eta_seconds`
-    // for client-side time extrapolation.
+    // Surface the latest tick's wall-clock so the JSX can count
+    // eta_seconds down between ticks. Single-call stages don't fan out
+    // begin/end events — the time remaining would freeze on the last
+    // tick's value for the entire call without the `bar_position_at`
+    // anchor.
     if let Some(ts) = &derived.progress.bar_position_at {
         prog.insert(
             "bar_position_at".into(),
             serde_json::Value::String(ts.clone()),
         );
-    }
-    if let Some(seta) = derived.progress.stage_eta_seconds {
-        if let Some(n) = serde_json::Number::from_f64(seta) {
-            prog.insert("stage_eta_seconds".into(), serde_json::Value::Number(n));
-        }
-    }
-    if let Some(eis) = derived.progress.elapsed_in_stage {
-        if let Some(n) = serde_json::Number::from_f64(eis) {
-            prog.insert("elapsed_in_stage".into(), serde_json::Value::Number(n));
-        }
     }
     // Carry over any progress fields the record already carries that
     // derivation doesn't know about. Only fill missing keys;

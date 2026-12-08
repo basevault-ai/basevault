@@ -29,6 +29,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { invokeRead } from "./singleFlight";
 import { useLiveResult } from "./useLiveResult";
 import { prettyDate } from "./dateFormat";
+import { displayFileId } from "./fileNames";
 
 // ── Tiny helpers ───────────────────────────────────────────────────────────
 
@@ -45,7 +46,7 @@ const STAGE_DIRS = {
 //   `cross-domain`  → "Cross-Domain"
 //   `mental_health` → "Mental Health"
 //   `open_loop`     → "Open Loop"
-function titleCaseSlug(slug) {
+export function titleCaseSlug(slug) {
   if (!slug) return "";
   return slug
     .split("_")
@@ -88,6 +89,18 @@ function reverseChronIndices(items, keyOf) {
       return a.key < b.key ? 1 : -1;
     })
     .map((e) => e.i);
+}
+
+// A topic page's facts in display order (indices into `facts`): newest
+// first, undated last. The engine numbers facts the same way
+// (engine/item_numbers.py); a shared fixture holds the two together.
+export function factDisplayOrder(facts) {
+  return reverseChronIndices(facts, factDateKey);
+}
+
+// An insight's number: one count across cross-domain, then critical.
+export function insightNumber(kind, idx, crossCount) {
+  return (kind === "cross_domain" ? idx : crossCount + idx) + 1;
 }
 
 // Pull (topic, fact_idx) out of a fact ref, tolerating both the array
@@ -377,10 +390,10 @@ function linkifyInsightRefs(text, { insights, runId, onNavigate }) {
 // can fade the whole block when a wikilink lands here. Heading id =
 // the type-scoped anchor; the visible bracket prefix is suppressed
 // (MarkdownView strips the same `[fact-1]` prefix from rendered text).
-function Section({ anchor, level = 2, displayNum, title, meta, children }) {
+function Section({ anchor, itemId, level = 2, displayNum, title, meta, children }) {
   const Tag = `h${level}`;
   return (
-    <section className="md-section" id={anchor || undefined}>
+    <section className="md-section" id={anchor || undefined} data-item-id={itemId || undefined}>
       <Tag id={anchor || undefined} className={`md-h md-h${level} md-section-heading`}>
         {displayNum != null && (
           <span className="md-h-num">{displayNum}</span>
@@ -473,10 +486,10 @@ function ProvRowLeaf({ quote, filename, navTarget, onNavigate, clickable = true 
       tabIndex={interactive ? 0 : undefined}
       onClick={interactive ? navigate : undefined}
       onKeyDown={interactive ? onKeyDown : undefined}
-      title={filename}
+      title={displayFileId(filename)}
     >
       <em className="prov-quote">{`"${quote}"`}</em>
-      <span className="prov-file">{filename}</span>
+      <span className="prov-file">{displayFileId(filename)}</span>
     </div>
   );
 }
@@ -684,7 +697,7 @@ function FactSourceBlock({ runId, evidence, onNavigate }) {
             {filename && (
               <p className="prov-fact-source-header md-p">
                 <strong>Source:</strong>{" "}
-                <span className="prov-fact-source-filename">{filename}</span>
+                <span className="prov-fact-source-filename">{displayFileId(filename)}</span>
               </p>
             )}
             {quote && (
@@ -696,7 +709,7 @@ function FactSourceBlock({ runId, evidence, onNavigate }) {
                 tabIndex={navTarget ? 0 : undefined}
                 onClick={navTarget ? navigate : undefined}
                 onKeyDown={navTarget ? onKeyDown : undefined}
-                title={navTarget ? `Open ${filename}` : undefined}
+                title={navTarget ? `Open ${displayFileId(filename)}` : undefined}
               >
                 {quote}
               </blockquote>
@@ -995,10 +1008,7 @@ export function FactsView({ runId, topic, refreshTick, onNavigate }) {
   // Display the facts newest-first. Anchors + cited-by stay keyed by the
   // original JSONL index (computeFactAnchors above runs on `facts`), so
   // reordering the render sequence here never moves a wikilink target.
-  const displayOrder = useMemo(
-    () => reverseChronIndices(facts, factDateKey),
-    [facts],
-  );
+  const displayOrder = useMemo(() => factDisplayOrder(facts), [facts]);
   const citedByMap = useMemo(() => buildFactsCitedBy(patternsAll), [patternsAll]);
   const patternAnchorsByTopic = useMemo(() => {
     const out = {};
@@ -1109,7 +1119,7 @@ export function FactsView({ runId, topic, refreshTick, onNavigate }) {
             return !vid || !localPatIds.has(vid);
           });
         return (
-          <Section key={idx} anchor={anchor} displayNum={pos + 1} title={title} meta={meta}>
+          <Section key={idx} anchor={anchor} itemId={fact.id} displayNum={pos + 1} title={title} meta={meta}>
             {ents.length > 0 ? (
               <p className="md-p">
                 <strong>Entities:</strong>{" "}
@@ -1638,7 +1648,7 @@ export function PatternsView({ runId, topic, refreshTick, onNavigate }) {
           .filter(Boolean);
 
         return (
-          <Section key={idx} anchor={anchor} displayNum={idx + 1} title={pat.name} meta={meta}>
+          <Section key={idx} anchor={anchor} itemId={pat.id} displayNum={idx + 1} title={pat.name} meta={meta}>
             {pat.description ? <p className="md-p">{pat.description}</p> : null}
             {childItems.length > 0 && (
               <Provenance
@@ -1766,7 +1776,7 @@ export function InsightsView({ runId, refreshTick, onNavigate }) {
     // `[N]` enumeration, the action-body insight refs, and the run tree's
     // running scan-index. The anchor stays per-scope (`critical-1`) as a
     // stable navigation id — only the displayed count is continuous.
-    const displayNum = (kind === "cross_domain" ? idx : cross.length + idx) + 1;
+    const displayNum = insightNumber(kind, idx, cross.length);
     const collapseKey =
       kind === "cross_domain" ? `prov-cross-${idx}` : `prov-crit-${idx}`;
     const domains = (ins.domains || []).join(", ") || "—";
@@ -1803,7 +1813,7 @@ export function InsightsView({ runId, refreshTick, onNavigate }) {
       .filter(Boolean);
 
     return (
-      <Section key={`${kind}-${idx}`} anchor={anchor} level={3} displayNum={displayNum} title={ins.name} meta={meta}>
+      <Section key={`${kind}-${idx}`} anchor={anchor} itemId={ins.id} level={3} displayNum={displayNum} title={ins.name} meta={meta}>
         {ins.description ? <p className="md-p">{ins.description}</p> : null}
         {ins.mechanism ? (
           <p className="md-p"><strong>Mechanism:</strong> {ins.mechanism}</p>
@@ -1996,7 +2006,7 @@ export function ActionsView({ runId, refreshTick, onNavigate }) {
       .filter(Boolean);
 
     return (
-      <Section key={idx} anchor={anchor} displayNum={idx + 1} title={action.recommendation} meta={meta}>
+      <Section key={idx} anchor={anchor} itemId={action.id} displayNum={idx + 1} title={action.recommendation} meta={meta}>
         {action.objective ? (
           <p className="md-p"><strong>Objective:</strong> {linkifyInsightRefs(action.objective, refCtx)}</p>
         ) : null}

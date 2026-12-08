@@ -10,7 +10,7 @@ grounded answer + citation surface already consume.
 A ``search`` call carries a list of lookups. Each lookup contributes
 its own filtered SELECT against the store (vector KNN when ``query`` is
 given, plain records SELECT when not). Across the list the results
-**union** by ``(kind, record_id)``; the merged set is ranked, trimmed to
+**union** by row (``row_key``); the merged set is ranked, trimmed to
 ``MAX_TOTAL_RESULTS``, and returned in one ordered list to the grounded
 turn — the model never sees the per-lookup boundary, just the merged
 context block. Ranking:
@@ -43,6 +43,7 @@ from engine.chatbot_tools import (
     ToolCallError,
     WEB_KIND,
 )
+from engine.item_numbers import matched_pages, with_matched_page
 from engine.models import Mode
 from engine.rag_vector_store import COSINE_JUNK_DISTANCE, StoredRecord, VectorStore
 from engine.retrieval import RetrievedRecord
@@ -65,6 +66,9 @@ _STAGE_RANK: dict[str, int] = {
     # source chunks. Distance still dominates for closest_match lookups.
     "chat": 7,
 }
+
+
+_KINDS_BY_STAGE = tuple(sorted(_STAGE_RANK, key=_STAGE_RANK.__getitem__))
 
 
 # Spread below which a top-k's distances are treated as a single tie:
@@ -205,7 +209,14 @@ def _dispatch_web_search(
     return out
 
 
-# A union entry keyed by ``(kind, record_id)``. Carries the record
+def row_key(rec: StoredRecord) -> tuple[str, str, str]:
+    """One stored row's identity in a turn's results. A vault db holds
+    each file's fact rows under that file's own ``topic:i`` labels, so
+    two files can share a label; the file keeps their rows apart."""
+    return (rec.kind, rec.file_id, rec.record_id)
+
+
+# A union entry keyed by ``row_key``. Carries the record
 # itself, the best (smallest) cosine distance observed across the
 # array's lookups (``None`` if every lookup that returned it was
 # filter-only), and whether ANY lookup that returned it carried a
@@ -284,12 +295,12 @@ def _dispatch_search(
             query_vectors[q] = v
     diag["distinct_queries"] = len(distinct_queries)
 
-    # Run every lookup, accumulating into a union keyed by (kind,
-    # record_id). The dispatcher does NOT trim per-lookup beyond the
+    # Run every lookup, accumulating into a union keyed by ``row_key``.
+    # The dispatcher does NOT trim per-lookup beyond the
     # validator-clamped ``count`` — the global cap fires once after the
     # union, so an array that asks for 5 + 5 + 5 with heavy overlap
     # still yields a tight final list.
-    union: dict[tuple[str, str], _UnionEntry] = {}
+    union: dict[tuple[str, str, str], _UnionEntry] = {}
     junk_dropped = 0
     degenerate_dropped = 0
     tied_dropped = 0
@@ -333,6 +344,7 @@ def _dispatch_search(
                 neighbor_ids=neighbor_ids,
                 exact_match=lk.exact_match,
                 file_ids=lk.source,
+                items=lk.items,
             )
             # Same failure, detected at the result: a non-discriminating
             # top-k (all distances tied) is insertion-order, not
@@ -360,7 +372,7 @@ def _dispatch_search(
                     junk_dropped += 1
                     lk_junk += 1
                     continue
-                key = (rec.kind, rec.record_id)
+                key = row_key(rec)
                 entry = union.get(key)
                 if entry is None:
                     entry = _UnionEntry(rec)
@@ -374,8 +386,8 @@ def _dispatch_search(
             lk_diag["kind_counts"] = kind_counts
             lk_diag["score_samples"] = _score_samples(kept_dists)
         else:
-            # Pull a generous slice — the salience sort below the union
-            # picks the per-stage-best entries. Trimming to `lk.count`
+            # Pull a generous slice, highest stage first — the salience
+            # sort below the union picks the per-stage-best entries. Trimming to `lk.count`
             # here (before the dispatcher's salience pass) would lock
             # in records-table insertion order and leave higher-salience
             # rows past the first `count` matches unseen. Cap at
@@ -388,7 +400,11 @@ def _dispatch_search(
                 neighbor_ids=neighbor_ids,
                 exact_match=lk.exact_match,
                 file_ids=lk.source,
+                items=lk.items,
+                kind_order=_KINDS_BY_STAGE,
             )
+            if lk.items:
+                recs = matched_pages(recs, lk.items)
             # Salience-sort this lookup's matches and keep `lk.count` —
             # the per-lookup cap survives as a "this lookup contributes
             # at most N salience-best rows to the union" semantics.
@@ -399,9 +415,11 @@ def _dispatch_search(
             kept = recs_sorted[: lk.count]
             kind_counts = {}
             for rec in kept:
-                key = (rec.kind, rec.record_id)
+                key = row_key(rec)
                 if key not in union:
                     union[key] = _UnionEntry(rec)
+                else:
+                    union[key].record = with_matched_page(union[key].record, rec)
                 kind_counts[rec.kind] = kind_counts.get(rec.kind, 0) + 1
             lk_diag["k_returned"] = len(kept)
             lk_diag["junk_dropped"] = 0
@@ -546,6 +564,7 @@ def _lookup_request_diag(lk: Lookup) -> dict:
         "has_neighbor_kinds": [k for (k, _r) in lk.has_neighbor],
         "exact_match_count": len(lk.exact_match),
         "source_count": len(lk.source),
+        "item_count": len(lk.items),
         "query_present": lk.query is not None,
         # Dispatch-outcome fields default to "did not happen" so the
         # marker builder can rely on every entry having these keys
